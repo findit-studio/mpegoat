@@ -199,7 +199,13 @@ fn m1_the_writer_allocates_nothing() {
           let patched = finished
             .patch()
             .map(|patch| fold(patch.offset(), patch.bytes()));
-          assert_eq!(finished.report().is_empty(), sink_kind == Sink::Seekable);
+          // Nothing to report but a sink that cannot seek, and the
+          // version 2.3 tag that unsynchronisation changed.
+          let misread = matches!(version, Id3v2Version::V3) && unsynchronisation;
+          assert_eq!(
+            finished.report().is_empty(),
+            sink_kind == Sink::Seekable && !misread
+          );
           (sum, finished.len(), patched)
         });
         assert_eq!(

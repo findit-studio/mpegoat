@@ -515,12 +515,16 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
 /// attached one of its codec, title and type — and FFmpeg hands the
 /// picture's bytes back as they were.
 ///
-/// **Named:** version 2.3 is read back here only with unsynchronisation
-/// off. The format unsynchronises a version 2.3 tag whole, its frames'
-/// sizes counting the bytes before the zeros went in; FFmpeg's reader
-/// takes each size as the bytes in the file (`id3v2.c` 995–1018), so it
-/// loses a frame's end to every zero put in. The `id3` crate reads such
-/// a tag as the format says (the laws in `tests/readers.rs`).
+/// **Named: FFmpeg misreads a version 2.3 tag that unsynchronisation
+/// changed, and the writer says so at open.** The format unsynchronises
+/// a version 2.3 tag whole, its frames' sizes counting the bytes before
+/// the zeros went in; FFmpeg's reader takes each size as the bytes in the
+/// file (`id3v2.c` 955, 1002–1019), so it loses a frame's end to every
+/// zero put in, and the frames after it with it. The same tag written so
+/// is reported ([`Uncarried::Id3v2Unsynchronised`]) — and no other of the
+/// four is — and FFmpeg does not read it back whole: were it ever to,
+/// this law fails, and the report's line has had its day. The `id3` crate
+/// reads such a tag as the format says (the laws in `tests/readers.rs`).
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f4_ffmpegs_demuxer_reads_back_the_tags() {
@@ -546,6 +550,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     .with_description("Front")];
   for (version, unsynchronisation) in [
     (Id3v2Version::V3, false),
+    (Id3v2Version::V3, true),
     (Id3v2Version::V4, false),
     (Id3v2Version::V4, true),
   ] {
@@ -568,14 +573,35 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       .with_text(&text)
       .with_pictures(&pictures)
       .with_chapters(&chapters);
-    let ours = corpus.put(
-      "ours.mp3",
-      &rewrite(&reference, &like(source, &xing).with_id3v2(tag)),
-    );
     let what = format!("{version:?}, unsynchronised: {unsynchronisation}");
+    let options = like(source, &xing).with_id3v2(tag);
+    let gapless = Gapless::new(xing.delay, xing.padding).expect("twelve bits each");
+    let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
+      writer.set_gapless(gapless)
+    });
+    let ours = corpus.put("ours.mp3", &stream);
 
     let probed = corpus.probe(&["-show_format", "-show_streams", "-show_chapters"], &ours);
     let tags = &probed["format"]["tags"];
+    if matches!(version, Id3v2Version::V3) && unsynchronisation {
+      // Named by the writer, and misread by FFmpeg.
+      assert_eq!(
+        finished.report().uncarried(),
+        [Uncarried::Id3v2Unsynchronised],
+        "{what}"
+      );
+      let chapters = probed["chapters"].as_array().map_or(0, Vec::len);
+      assert!(
+        tags["title"] != "Chirp ÿ\u{FFE0}" || chapters != 3,
+        "{what}: FFmpeg reads the tag whole, and the report still names it"
+      );
+      continue;
+    }
+    assert!(
+      finished.report().is_empty(),
+      "{what}: {:?}",
+      finished.report()
+    );
     for (name, value) in [
       ("title", "Chirp ÿ\u{FFE0}"),
       ("artist", "The Sweeps"),

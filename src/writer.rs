@@ -453,7 +453,14 @@ impl Writer {
     // Layer I and II streams are frames alone.
     let tagged = matches!(options.layer, Layer::III);
     let head = match options.id3v2 {
-      Some(tag) if tagged => tag.encode()?,
+      Some(tag) if tagged => {
+        let head = tag.encode()?;
+        // Written as the format has it, and misread by FFmpeg: named.
+        if tag.unsync_changes_whole() {
+          report.push(Uncarried::Id3v2Unsynchronised);
+        }
+        head
+      }
       Some(_) => {
         report.push(Uncarried::Id3v2);
         Head::none()

@@ -732,3 +732,63 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
     }]
   );
 }
+
+/// **W8 — a version 2.3 tag that unsynchronisation changed is reported at
+/// open, for FFmpeg misreads it.** The scheme puts a zero after a `0xFF`
+/// that would read as a sync word, and version 2.3 counts a frame's size
+/// before the zeros went in — which FFmpeg's reader does not (F4 holds
+/// FFmpeg to that). So a version 2.3 tag the scheme put a zero into is
+/// written as the format has it, and named in the report before a byte of
+/// it is yielded; a tag the scheme left as it was — no two of its bytes
+/// read as a sync word — is the same file as without, and is not named;
+/// nor is a version 2.4 tag, whose unsynchronisation FFmpeg reads right;
+/// nor a layer that carries no tag at all, which has its own name.
+#[test]
+fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
+  let bytes = |options: &Options<'_>| write(options, [], |_| {}).0;
+  // UTF-16 with its byte order mark, `FF FE`: a zero goes in.
+  let marked = [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte")];
+  // ISO-8859-1, and no `0xFF` in the tag: none does.
+  let plain = [TextFrame::new(FrameId::TIT2, "W8")];
+  for (text, version, on, named) in [
+    (&marked, mpegoat::Id3v2Version::V3, true, true),
+    (&marked, mpegoat::Id3v2Version::V3, false, false),
+    (&plain, mpegoat::Id3v2Version::V3, true, false),
+    (&marked, mpegoat::Id3v2Version::V4, true, false),
+    (&plain, mpegoat::Id3v2Version::V4, true, false),
+  ] {
+    let what = format!("{:?} in {version:?}, unsynchronised: {on}", text[0]);
+    let tag = Id3v2::new().with_version(version).with_text(text);
+    let options = Options::new(Layer::III).with_id3v2(tag.with_unsynchronisation(on));
+    let (writer, _) = Writer::open(&options).unwrap();
+    if named {
+      assert_eq!(
+        writer.report().uncarried(),
+        [Uncarried::Id3v2Unsynchronised],
+        "{what}"
+      );
+    } else {
+      assert!(writer.report().is_empty(), "{what}");
+    }
+    // Named exactly where the scheme changed the tag's bytes.
+    let without = bytes(&Options::new(Layer::III).with_id3v2(tag));
+    let with = bytes(&options);
+    let changed = with[10..] != without[10..];
+    if matches!(version, mpegoat::Id3v2Version::V3) {
+      assert_eq!(changed, named, "{what}");
+    }
+  }
+  assert_eq!(
+    Uncarried::Id3v2Unsynchronised.to_string(),
+    "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \
+     unsynchronisation in it, which FFmpeg's reader misreads"
+  );
+
+  // A layer that carries no tag: not carried, and nothing to misread.
+  let tag = Id3v2::new()
+    .with_version(mpegoat::Id3v2Version::V3)
+    .with_unsynchronisation(true)
+    .with_text(&marked);
+  let (writer, _) = Writer::open(&Options::new(Layer::II).with_id3v2(tag)).unwrap();
+  assert_eq!(writer.report().uncarried(), [Uncarried::Id3v2]);
+}

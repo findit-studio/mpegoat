@@ -56,6 +56,21 @@
 //! the content's length before the zeros. Both set the header's flag
 //! `0x80`.
 //!
+//! **FFmpeg misreads version 2.3's.** A version 2.3 frame's size is its
+//! content's before the zeros went in — the tag is one unit, and a reader
+//! takes the zeros out of all of it before it reads a frame. FFmpeg's
+//! reader takes the size for the frame's bytes in the file, and takes the
+//! zeros out of that many (`id3v2_parse`, `libavformat/id3v2.c` 955,
+//! 1002–1019 in FFmpeg 9.0.1): the frame the first zero falls in it reads
+//! cut short, and every frame after it from the wrong place, or not at
+//! all — a tag of two chapters and a title read back as no chapter and no
+//! title. mutagen, and a reader written to the format, read the same tag
+//! whole. Version 2.4's, a frame at a time, FFmpeg reads right. So a tag
+//! FFmpeg is to read is of version 2.4, or is written without; and a
+//! version 2.3 tag that unsynchronisation changed — it changes nothing
+//! where no two bytes read as a sync word — is reported by name
+//! ([`Uncarried::Id3v2Unsynchronised`](crate::Uncarried::Id3v2Unsynchronised)).
+//!
 //! # What is refused, by name
 //!
 //! [`Id3v2::encode`] refuses a tag before a byte of it exists
@@ -78,6 +93,10 @@ use core::fmt;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Id3v2Version {
   /// ID3v2.3: plain 32-bit frame sizes, ISO-8859-1 or UTF-16 text.
+  ///
+  /// Its unsynchronisation is of the whole tag, which FFmpeg's reader
+  /// misreads wherever it put a zero in
+  /// ([`Id3v2::with_unsynchronisation`]).
   V3,
   /// ID3v2.4: synchsafe frame sizes, UTF-8 text. FFmpeg's default
   /// (`id3v2_version`, `mp3enc.c` 511–512).
@@ -573,6 +592,15 @@ impl<'a> Id3v2<'a> {
   }
 
   /// Turns unsynchronisation on or off (consuming builder).
+  ///
+  /// **A version 2.3 tag written so is one FFmpeg misreads**, wherever
+  /// the scheme put a zero in: it reads the frame the zero falls in cut
+  /// short, and the frames after it from the wrong place or not at all
+  /// (see [the module](self#unsynchronisation)). A tag FFmpeg is to read
+  /// is of version 2.4 ([`Id3v2Version::V4`], the default), whose
+  /// unsynchronisation it reads right, or is written without. A stream
+  /// opened with a version 2.3 tag the scheme changed reports it
+  /// ([`Uncarried::Id3v2Unsynchronised`](crate::Uncarried::Id3v2Unsynchronised)).
   #[must_use]
   pub const fn with_unsynchronisation(mut self, on: bool) -> Self {
     self.unsynchronisation = on;
@@ -672,6 +700,14 @@ impl<'a> Id3v2<'a> {
   /// one unit.
   const fn unsync_whole(&self) -> bool {
     self.unsynchronisation && matches!(self.version, Id3v2Version::V3)
+  }
+
+  /// Whether this is a version 2.3 tag that unsynchronisation puts a zero
+  /// into: the tag FFmpeg's reader misreads (see [the module](self)). One
+  /// more count of the tag, made only of a version 2.3 tag that asks for
+  /// the scheme.
+  pub(crate) fn unsync_changes_whole(&self) -> bool {
+    self.unsync_whole() && self.body_len() != self.with_unsynchronisation(false).body_len()
   }
 
   /// The top-level frames: the text frames, the table of contents where

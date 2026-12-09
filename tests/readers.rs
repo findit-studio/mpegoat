@@ -466,8 +466,19 @@ fn r4_an_independent_reader_reads_back_the_tag() {
         .with_chapters(&chapters);
       let options = Options::new(Layer::III).with_id3v2(tag);
       let (stream, finished) = write(&options, made.iter().map(Vec::as_slice), |_| {});
-      assert!(finished.report().is_empty());
       let what = format!("{version:?}, unsynchronised: {unsynchronisation}");
+      // A version 2.3 tag the scheme changed is one FFmpeg misreads, and the
+      // report names it (W8). This reader is not FFmpeg: it reads the tag
+      // as it is written, which is what holds the bytes to the format.
+      if matches!(version, Id3v2Version::V3) && unsynchronisation {
+        assert_eq!(
+          finished.report().uncarried(),
+          [Uncarried::Id3v2Unsynchronised],
+          "{what}"
+        );
+      } else {
+        assert!(finished.report().is_empty(), "{what}");
+      }
 
       let read = id3::Tag::read_from2(Cursor::new(&stream))
         .unwrap_or_else(|error| panic!("{what}: the id3 crate does not read the tag: {error}"));
