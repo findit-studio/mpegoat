@@ -195,7 +195,102 @@ fn latin1(field: &mut [u8], text: &str) -> (bool, bool) {
 
 #[cfg(test)]
 mod tests {
+  use std::{string::String, vec::Vec};
+
+  use proptest::prelude::*;
+
   use super::*;
+
+  /// A field's text: ASCII, the rest of ISO-8859-1, characters past it,
+  /// and a NUL now and then, of any length about a field's.
+  fn text() -> impl Strategy<Value = String> {
+    let char = prop_oneof![
+      6 => (0x20u8..0x7F).prop_map(char::from),
+      3 => (0xA0u8..=0xFF).prop_map(char::from),
+      2 => prop_oneof![Just('☃'), Just('𝄞'), Just('Ā'), Just('日')],
+      1 => Just('\0'),
+    ];
+    proptest::collection::vec(char, 0..40).prop_map(String::from_iter)
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 6 } else { 1024 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    /// **T3 — every tag is its fields in ISO-8859-1, each in its place,
+    /// and every loss is reported by its field's name and no other.** Of
+    /// any five texts, track and genre: the tag opens with `TAG`; each
+    /// field, read back as a reader reads it — to its width or its first
+    /// zero — is the text's characters to as many as the field holds, a
+    /// `?` for each ISO-8859-1 has none for; a track takes the comment's
+    /// last two bytes, a zero before it; the genre is the last byte, 255
+    /// for none; and the report lists a field as cut exactly where its
+    /// text had more characters than its place, and as respelled exactly
+    /// where one of those written was not ISO-8859-1's — in the fields'
+    /// order.
+    #[test]
+    fn t3_every_tag_is_its_fields_and_its_losses(
+      texts in proptest::array::uniform5(text()),
+      track in proptest::option::of(1u8..=255),
+      genre in proptest::option::of(any::<u8>()),
+    ) {
+      let mut tag = Id3v1::new()
+        .with_title(&texts[0])
+        .with_artist(&texts[1])
+        .with_album(&texts[2])
+        .with_year(&texts[3])
+        .with_comment(&texts[4]);
+      if let Some(track) = track {
+        tag = tag.with_track(NonZeroU8::new(track).unwrap());
+      }
+      if let Some(genre) = genre {
+        tag = tag.with_genre(genre);
+      }
+      let mut report = Report::new();
+      let bytes = tag.encode(&mut report);
+
+      prop_assert_eq!(&bytes[..3], b"TAG");
+      let places = [
+        (Id3v1Field::Title, 3, 30),
+        (Id3v1Field::Artist, 33, 30),
+        (Id3v1Field::Album, 63, 30),
+        (Id3v1Field::Year, 93, 4),
+        (Id3v1Field::Comment, 97, if track.is_some() { 28 } else { 30 }),
+      ];
+      let mut losses = Vec::new();
+      for ((field, at, width), text) in places.into_iter().zip(&texts) {
+        let written: Vec<char> = text.chars().take(width).collect();
+        let expected: Vec<u8> = written
+          .iter()
+          .map(|&char| match char as u32 {
+            code @ 1..=0xFF => code as u8,
+            _ => b'?',
+          })
+          .collect();
+        let place = &bytes[at..at + width];
+        let end = place.iter().position(|&byte| byte == 0).unwrap_or(width);
+        prop_assert_eq!(&place[..end], &expected[..], "{:?}", field);
+        prop_assert!(place[end..].iter().all(|&byte| byte == 0), "{:?}", field);
+        if text.chars().count() > width {
+          losses.push(Uncarried::Id3v1Cut { field });
+        }
+        if written.iter().any(|&char| !(1..=0xFF).contains(&(char as u32))) {
+          losses.push(Uncarried::Id3v1Respelled { field });
+        }
+      }
+      prop_assert_eq!(report.uncarried(), &losses[..]);
+      match track {
+        Some(track) => prop_assert_eq!(&bytes[125..127], &[0, track][..]),
+        // No track: a reader takes one only from a zero and a byte that
+        // is not.
+        None => prop_assert!(bytes[125] != 0 || bytes[126] == 0),
+      }
+      prop_assert_eq!(bytes[127], genre.unwrap_or(0xFF));
+    }
+  }
 
   /// **T1 — a tag within its fields is written whole, and nothing is
   /// reported.**

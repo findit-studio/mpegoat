@@ -114,10 +114,10 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
-  let picture: Vec<u8> = (0..40_000u32)
+  let picture: Vec<u8> = (0..if cfg!(miri) { 3_000 } else { 40_000u32 })
     .map(|index| (index % 251) as u8 | 0xE0)
     .collect();
-  let frames: Vec<Vec<u8>> = (0..if cfg!(miri) { 60 } else { 5_000u64 })
+  let frames: Vec<Vec<u8>> = (0..if cfg!(miri) { 12 } else { 5_000u64 })
     .map(|index| {
       let rate = 1 + (index % 14) as u32;
       filled(
@@ -206,7 +206,7 @@ fn m1_the_writer_allocates_nothing() {
           asked, 0,
           "{what}: the writer asked for memory, first at\n{first}"
         );
-        assert!(sum != 0 && len > 40_000, "{what}");
+        assert!(sum != 0 && len > picture.len() as u64, "{what}");
         assert_eq!(patched.is_some(), sink_kind == Sink::Seekable, "{what}");
 
         // The adapter, into the caller's buffer.

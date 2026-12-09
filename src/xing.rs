@@ -690,7 +690,7 @@ mod tests {
 
   proptest! {
     #![proptest_config(ProptestConfig {
-      cases: if cfg!(miri) { 4 } else { 64 },
+      cases: if cfg!(miri) { 2 } else { 64 },
       failure_persistence: None,
       ..ProptestConfig::default()
     })]
@@ -701,7 +701,7 @@ mod tests {
     /// stream's sizes; it starts at zero and never falls.
     #[test]
     fn x2_the_bag_is_every_wantth_frames_count(
-      lens in proptest::collection::vec(24u64..1441, 0..if cfg!(miri) { 900 } else { 4000 }),
+      lens in proptest::collection::vec(24u64..1441, 0..if cfg!(miri) { 500 } else { 4000 }),
       xing in 169u64..1441,
     ) {
       let mut bag = Bag::new();
@@ -726,7 +726,7 @@ mod tests {
   /// one the stream passed.
   #[test]
   fn x3_the_bag_holds_400_counts_however_long_the_stream() {
-    let frames = if cfg!(miri) { 3_000 } else { 1_000_000 };
+    let frames = if cfg!(miri) { 1_300 } else { 1_000_000 };
     let mut bag = Bag::new();
     for frame in 1..=frames {
       bag.push(frame * 417);

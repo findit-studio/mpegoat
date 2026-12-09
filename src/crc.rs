@@ -624,6 +624,8 @@ mod simd {
 mod tests {
   use std::vec::Vec;
 
+  use proptest::prelude::*;
+
   use super::*;
 
   /// The definition: a bit at a time, with no table.
@@ -814,5 +816,43 @@ mod tests {
       }
     }
     assert_eq!(product ^ simd::x_pow_mod(32), 1 << 32);
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 4 } else { 512 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    /// **C6 — of any bytes, from any start, cut anywhere, every road
+    /// gives the definition's answer.** Any run of bytes to two thousand,
+    /// from any checksum already begun: the scalar road, the byte-wise,
+    /// the dispatched and the folding in portable arithmetic answer as
+    /// the definition does; and the run cut into any pieces and summed
+    /// piece by piece — as a writer sums a stream's frames — is the run
+    /// summed whole.
+    #[test]
+    fn c6_any_bytes_cut_anywhere_sum_to_the_definitions_answer(
+      bytes in proptest::collection::vec(any::<u8>(), 0..if cfg!(miri) { 200 } else { 2000 }),
+      start in any::<u16>(),
+      cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..8),
+    ) {
+      let expected = bitwise(start, &bytes);
+      prop_assert_eq!(scalar(start, &bytes), expected);
+      prop_assert_eq!(bytewise(start, &bytes), expected);
+      prop_assert_eq!(crc16(start, &bytes), expected);
+      if bytes.len() >= BLOCK {
+        prop_assert_eq!(simd::soft::crc16(start, &bytes), expected);
+      }
+      let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(bytes.len() + 1)).collect();
+      cuts.sort_unstable();
+      let (mut sum, mut from) = (start, 0);
+      for cut in cuts.into_iter().chain([bytes.len()]) {
+        sum = crc16(sum, &bytes[from..cut]);
+        from = cut;
+      }
+      prop_assert_eq!(sum, expected);
+    }
   }
 }

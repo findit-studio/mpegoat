@@ -322,7 +322,220 @@ impl FrameHeader {
 
 #[cfg(test)]
 mod tests {
+  use proptest::prelude::*;
+
   use super::*;
+
+  /// What the standard says of a header's 32 bits, written out apart from
+  /// the reader: the fields, or the first of them that names nothing, in
+  /// the order FFmpeg's reader checks them (`ff_mpa_check_header`,
+  /// `libavcodec/mpegaudiodecheader.h`).
+  #[derive(Debug, PartialEq, Eq)]
+  struct Stated {
+    version: Version,
+    layer: Layer,
+    protected: bool,
+    bit_rate: Option<u32>,
+    sample_rate: u32,
+    padding: bool,
+    mode: ChannelMode,
+    samples: u32,
+    frame_len: Option<u32>,
+  }
+
+  fn stated(bits: u32) -> Result<Stated, HeaderRefusal> {
+    let field = |shift: u32, width: u32| (bits >> shift) & ((1 << width) - 1);
+    if field(21, 11) != 0x7FF {
+      return Err(HeaderRefusal::Sync);
+    }
+    let version = match field(19, 2) {
+      0b11 => Version::Mpeg1,
+      0b10 => Version::Mpeg2,
+      0b00 => Version::Mpeg25,
+      _ => return Err(HeaderRefusal::Version),
+    };
+    let layer = match field(17, 2) {
+      0b11 => Layer::I,
+      0b10 => Layer::II,
+      0b01 => Layer::III,
+      _ => return Err(HeaderRefusal::Layer),
+    };
+    if field(12, 4) == 15 {
+      return Err(HeaderRefusal::BitRate);
+    }
+    if field(10, 2) == 3 {
+      return Err(HeaderRefusal::SampleRate);
+    }
+    // ISO/IEC 11172-3 table 2.4.2.3, and 13818-3's for the lower sampling
+    // frequencies, in kilobits a second.
+    let rates: [u32; 14] = match (version, layer) {
+      (Version::Mpeg1, Layer::I) => [
+        32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+      ],
+      (Version::Mpeg1, Layer::II) => [
+        32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+      ],
+      (Version::Mpeg1, Layer::III) => [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+      ],
+      (_, Layer::I) => [
+        32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+      ],
+      (_, _) => [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    };
+    let bit_rate = match field(12, 4) {
+      0 => None,
+      index => Some(rates[index as usize - 1] * 1000),
+    };
+    let sample_rate = match (version, field(10, 2)) {
+      (Version::Mpeg1, 0) => 44_100,
+      (Version::Mpeg1, 1) => 48_000,
+      (Version::Mpeg1, _) => 32_000,
+      (Version::Mpeg2, 0) => 22_050,
+      (Version::Mpeg2, 1) => 24_000,
+      (Version::Mpeg2, _) => 16_000,
+      (Version::Mpeg25, 0) => 11_025,
+      (Version::Mpeg25, 1) => 12_000,
+      (Version::Mpeg25, _) => 8_000,
+    };
+    let padding = field(9, 1) == 1;
+    let samples = match (version, layer) {
+      (_, Layer::I) => 384,
+      (_, Layer::II) | (Version::Mpeg1, Layer::III) => 1152,
+      (_, Layer::III) => 576,
+    };
+    // A frame is the bytes its samples take at its bit rate, in whole
+    // slots — of four bytes in layer I, of one in the others — and one
+    // slot more where the padding bit is set.
+    let slot = if layer == Layer::I { 4 } else { 1 };
+    let frame_len = bit_rate.map(|bit_rate| {
+      let slots = samples as u64 * bit_rate as u64 / (8 * slot * sample_rate as u64);
+      (slots as u32 + padding as u32) * slot as u32
+    });
+    Ok(Stated {
+      version,
+      layer,
+      protected: field(16, 1) == 0,
+      bit_rate,
+      sample_rate,
+      padding,
+      mode: match field(6, 2) {
+        0 => ChannelMode::Stereo,
+        1 => ChannelMode::JointStereo,
+        2 => ChannelMode::DualChannel,
+        _ => ChannelMode::Mono,
+      },
+      samples,
+      frame_len,
+    })
+  }
+
+  /// Holds the reader to the standard for one header's bits.
+  fn held(bits: u32) {
+    let read = FrameHeader::from_bits(bits);
+    assert_eq!(FrameHeader::parse(bits.to_be_bytes()), read, "{bits:#010X}");
+    match (read, stated(bits)) {
+      (Err(refusal), Err(expected)) => assert_eq!(refusal, expected, "{bits:#010X}"),
+      (Ok(header), Ok(expected)) => {
+        let found = Stated {
+          version: header.version(),
+          layer: header.layer(),
+          protected: header.is_protected(),
+          bit_rate: header.bit_rate(),
+          sample_rate: header.sample_rate(),
+          padding: header.has_padding(),
+          mode: header.channel_mode(),
+          samples: header.samples(),
+          frame_len: header.frame_len(),
+        };
+        assert_eq!(found, expected, "{bits:#010X}");
+        assert_eq!(
+          (header.bits(), header.to_bytes()),
+          (bits, bits.to_be_bytes())
+        );
+        assert_eq!(
+          header.channels(),
+          if expected.mode == ChannelMode::Mono {
+            1
+          } else {
+            2
+          }
+        );
+        assert_eq!(header.bit_rate_index() as u32, (bits >> 12) & 15);
+        assert_eq!(header.sample_rate_index() as u32, (bits >> 10) & 3);
+        // The shortest frame of all is 24 bytes — 8 kbit/s at 24 kHz —
+        // and each layer has its longest, padded.
+        if let Some(len) = header.frame_len() {
+          let longest = match header.layer() {
+            Layer::I => 1540,
+            Layer::II => 2881,
+            Layer::III => 1441,
+          };
+          assert!((24..=longest).contains(&len), "{bits:#010X}: {len}");
+        }
+        // Layer III's side information lies within every frame that
+        // states a length, the header and a CRC before it.
+        if header.layer() == Layer::III {
+          let lsf = header.version() != Version::Mpeg1;
+          let side = match (lsf, header.channels()) {
+            (false, 2) => 32,
+            (false, _) | (true, 2) => 17,
+            (true, _) => 9,
+          };
+          assert_eq!(header.side_info_len(), side, "{bits:#010X}");
+        }
+        assert!(header.same_stream(header));
+      }
+      (read, expected) => panic!("{bits:#010X}: read {read:?}, and the standard {expected:?}"),
+    }
+  }
+
+  /// **H4 — every header is read as the standard's tables give it, or
+  /// refused for the first of its fields that names nothing.** Against
+  /// the standard written out apart from the reader — the tables typed
+  /// afresh, a frame's length taken from its samples and its bit rate —
+  /// for each of the 2²¹ headers that open with the sync word (a spread of
+  /// them under Miri): the version, the layer, the protection, the bit
+  /// rate, the sample rate, the padding, the channel mode, the samples
+  /// and the frame's length are the standard's, the bits are handed back
+  /// as they were read, and a header the standard has no reading of is
+  /// refused by the name of its first such field.
+  #[test]
+  fn h4_every_header_is_the_standards() {
+    let step = if cfg!(miri) { 4099 } else { 1 };
+    let mut accepted = 0u32;
+    for low in (0..1u32 << 21).step_by(step) {
+      let bits = 0xFFE0_0000 | low;
+      held(bits);
+      accepted += FrameHeader::from_bits(bits).is_ok() as u32;
+    }
+    if !cfg!(miri) {
+      // Three versions, three layers, fifteen bit rates, three sample
+      // rates, and the eleven bits nothing is refused for.
+      assert_eq!(accepted, (3 * 3 * 15 * 3) << 11);
+    }
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 16 } else { 4096 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    /// **H5 — any four bytes are a header by the same rule.** Of any 32
+    /// bits — the sync word whole, broken in one bit, or absent — the
+    /// reader answers as the standard does: bytes that do not open with
+    /// eleven set bits are refused for the sync word, whatever follows.
+    #[test]
+    fn h5_any_four_bytes_are_read_by_the_same_rule(bits in any::<u32>(), broken in 0u32..11) {
+      held(bits);
+      held(bits | 0xFFE0_0000);
+      let no_sync = (bits | 0xFFE0_0000) & !(1 << (21 + broken));
+      held(no_sync);
+      prop_assert_eq!(FrameHeader::from_bits(no_sync), Err(HeaderRefusal::Sync));
+    }
+  }
 
   /// **H1 — the tables are the standard's.** A header of each version and
   /// layer reads back the rate, the length and the samples the standard

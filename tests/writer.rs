@@ -346,7 +346,7 @@ fn check_xing(stream: &[u8], frames: &[Vec<u8>], gapless: Gapless) -> Result<(),
 
 proptest! {
   #![proptest_config(ProptestConfig {
-    cases: if cfg!(miri) { 3 } else { 128 },
+    cases: if cfg!(miri) { 2 } else { 128 },
     failure_persistence: None,
     ..ProptestConfig::default()
   })]
@@ -471,7 +471,7 @@ fn w4_a_long_stream_is_written_in_constant_memory() {
     sample_rate: 2,
     mono: true,
   };
-  let count = if cfg!(miri) { 1_000 } else { 100_000 };
+  let count = if cfg!(miri) { 450 } else { 100_000 };
   let frames: Vec<Vec<u8>> = (0..count).map(|index| kind.frame(index * 7 + 3)).collect();
   let gapless = Gapless::NONE;
   let (stream, finished) = write(

@@ -1849,7 +1849,7 @@ mod tests {
 
   proptest! {
     #![proptest_config(ProptestConfig {
-      cases: if cfg!(miri) { 4 } else { 256 },
+      cases: if cfg!(miri) { 2 } else { 256 },
       failure_persistence: None,
       ..ProptestConfig::default()
     })]
@@ -2130,7 +2130,7 @@ mod tests {
   /// grow with how many follow.
   #[test]
   fn i8_a_tag_of_many_frames_is_counted_once() {
-    let frames = if cfg!(miri) { 200 } else { 10_000 };
+    let frames = if cfg!(miri) { 60 } else { 10_000 };
     let descriptions: Vec<String> = (0..frames)
       .map(|index| std::format!("key{index}"))
       .collect();

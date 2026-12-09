@@ -512,9 +512,9 @@ fn lying(tag: &[u8]) -> Vec<(&[u8], &[u8])> {
 /// same encoding: every frame LAME writes in ISO-8859-1, the picture
 /// among them. The one difference, by name: **LAME's CLI writes the text
 /// given on its command line in UTF-16 whatever it holds; this crate
-/// writes ISO-8859-1 where the text fits it**, as FFmpeg's muxer does —
-/// so those frames hold the same text in one byte a character, not two
-/// and a byte order mark.
+/// writes a frame whose strings are all ASCII in ISO-8859-1**, as FFmpeg's
+/// muxer does — so those frames hold the same text in one byte a
+/// character, not two and a byte order mark.
 #[test]
 fn e3_lames_own_id3v2_tag_frame_by_frame() {
   let Some(lame) = Lame::new() else { return };
