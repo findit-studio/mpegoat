@@ -17,7 +17,10 @@
 //!   whatever the stream's length.
 //!
 //! The group's name says which road the CRC takes on this CPU; build with
-//! `RUSTFLAGS='--cfg mpegoat_force_scalar'` for the other.
+//! `RUSTFLAGS='--cfg mpegoat_force_scalar'` for the other. Read `frames`
+//! by the frame, not as a ratio: the folding takes a tenth to a fifth of
+//! a microsecond off each of ten thousand frames, and that is all it
+//! takes off a stream.
 
 // Built under Miri, and not run there (see the foot of the file).
 #![cfg_attr(miri, allow(dead_code, unused_imports))]

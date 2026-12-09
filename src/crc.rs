@@ -22,8 +22,17 @@
 //! run under 16 bytes takes the scalar road on every CPU, as the folding
 //! needs one whole block. Building with `--cfg mpegoat_force_scalar` holds
 //! every call to the scalar road. Law C2 holds the two roads to one answer
-//! over every length and alignment, and `benches/crc16.rs` measures what
-//! the folding gains.
+//! over every length and alignment.
+//!
+//! **What the folding gains is a part of the sum, not a faster muxer.**
+//! `benches/crc16.rs` measures the two roads over one buffer, where the
+//! folding is three to thirteen times the scalar road; `benches/writer.rs`
+//! measures a frame through the writer, where that is a tenth to a fifth
+//! of a microsecond a frame — some 40 ns against some 165 ns for a
+//! 128 kbit/s frame on an Apple M4 Pro — and two or three hundredths of a
+//! second over an hour of audio. An encoder spends about a thousand
+//! times that on the same frame (LAME some 180 µs, on the same machine),
+//! and a write to a file hides it.
 //!
 //! Under Miri the x86-64 folding runs wherever the target's features hold
 //! it (`-C target-feature=+pclmulqdq,+ssse3`), which is how its `unsafe`

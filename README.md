@@ -117,6 +117,8 @@ With neither, the crate is `no_std` and the whole writer is there: `Writer`, the
 
 The CRC-16 of the audio is folded with the carry-less multiply where the CPU has one (PCLMULQDQ on x86-64, PMULL on AArch64), found at run time with `std` and at compile time without, and by a table-driven scalar road everywhere else. `RUSTFLAGS='--cfg mpegoat_force_scalar'` holds the scalar road.
 
+What the folding saves is a part of each frame's sum, and no more: a tenth to a fifth of a microsecond a frame (a 128 kbit/s frame goes through the writer in some 40 ns with it and some 165 ns without, on an Apple M4 Pro), which is two or three hundredths of a second over an hour of audio. It does not make muxing faster in any way a caller will measure: an encoder spends about a thousand times that on the same frame (LAME some 180 µs, on the same machine), and a write to a file hides it.
+
 ## Against FFmpeg and LAME
 
 The stream is what FFmpeg's MP3 muxer writes of the same frames, and what LAME writes around its own: the tests compare the files field by field, and name each deliberate difference — the Xing tag's CRC follows LAME's rule (FFmpeg's fails its own reader's check on anything but MPEG-1 stereo), a text frame's last string has no terminator (as the format says, and as LAME writes it), a chapter frame's size in an ID3v2.4 tag is synchsafe. Each is laid out in the module it belongs to.

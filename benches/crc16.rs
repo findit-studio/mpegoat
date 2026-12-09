@@ -12,8 +12,10 @@
 //! 417 (128 kbit/s at 44.1 kHz), 1440 (the largest layer III frame), and
 //! 64 KiB, where the folding's steady state shows.
 //!
-//! `benches/writer.rs` measures the same gain where it is spent: a
-//! stream's frames through the writer, by each road.
+//! The ratio between the rows is the sum's alone. `benches/writer.rs`
+//! measures the same gain where it is spent — a stream's frames through
+//! the writer, by each road — and there it is a tenth to a fifth of a
+//! microsecond a frame: no faster a muxer by any measure a caller takes.
 
 // Built under Miri, and not run there (see the foot of the file).
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
