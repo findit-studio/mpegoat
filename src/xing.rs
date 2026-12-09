@@ -589,8 +589,10 @@ mod tests {
   /// no longer than the frame the writer keeps.
   #[test]
   fn x1_every_layer3_stream_has_a_frame_that_holds_the_tag() {
+    // Miri walks a sample: it takes seconds over each header.
+    let step = if cfg!(miri) { 53 } else { 1 };
     let mut seen = 0;
-    for first in layer3_headers() {
+    for first in layer3_headers().step_by(step) {
       seen += 1;
       let rates = [8_000, 32_000, 128_000, 320_000];
       let stated = [0, 1, 20_000, 96_000, 136_000, 1_000_000, u32::MAX];
@@ -639,7 +641,7 @@ mod tests {
       }
     }
     // 3 versions × 3 sample rates × 14 bit rates × 4 modes × 2.
-    assert_eq!(seen, 3 * 3 * 14 * 4 * 2);
+    assert_eq!(seen, (3 * 3 * 14 * 4 * 2usize).div_ceil(step));
     // The tag's place, by version and channels (`xing_offtbl`).
     let at = |bytes| {
       let first = FrameHeader::parse(bytes).unwrap();
