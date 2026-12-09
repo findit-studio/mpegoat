@@ -195,9 +195,9 @@ impl<'a> Options<'a> {
   /// and padding only from a frame whose string opens with `LAME`, `Lavf`
   /// or `Lavc` ([`Encoder::is_heeded`]); mpg123 and LAME's decoder only
   /// from one that names any encoder. So a stream that states a delay
-  /// ([`Writer::set_gapless`]) names one of these — [`Encoder::LAVF`] is
-  /// what FFmpeg's own muxer writes — or its `finish` reports the delay
-  /// as written and not heeded ([`Uncarried::GaplessUnheeded`]).
+  /// ([`Writer::set_gapless`]) names the encoder that made its frames, by
+  /// that encoder's own string (see [`Encoder`]), or its `finish` reports
+  /// the delay as written and not heeded ([`Uncarried::GaplessUnheeded`]).
   ///
   /// And beside a string it knows FFmpeg trims whether or not a delay
   /// was stated: of a stream that states none it drops the decoder's own

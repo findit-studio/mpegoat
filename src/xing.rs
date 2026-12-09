@@ -139,10 +139,14 @@ pub enum LameRefusal {
 ///
 /// This writer names nothing the caller did not ([`Encoder::NONE`] is
 /// its default), so a caller that states a delay names the encoder that
-/// made it — a muxer fed by libavcodec's encoders the string FFmpeg's own
-/// muxer would write ([`Encoder::LAVF`], [`Encoder::LAVF_LAME`]). A delay
-/// or padding stated beside a string FFmpeg and symphonia do not take
-/// them under is written, and reported by name
+/// made it, by its own string: LAME's, or for a muxer fed by libavcodec's
+/// encoders the string FFmpeg's own muxer writes of them — the first nine
+/// bytes of the stream's `encoder` tag ([`Encoder::truncated`]), which is
+/// `Lavc63.1.` for libmp3lame from FFmpeg 9.0, and [`Encoder::LAVF_LAME`]
+/// under `-bitexact`. [`Encoder::LAVF`] is FFmpeg's string for a stream
+/// it was told no encoder of. A delay or padding stated beside a string
+/// FFmpeg and symphonia do not take them under is written, and reported
+/// by name
 /// ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)).
 ///
 /// **And FFmpeg acts on it alone.** Beside a string it knows, FFmpeg
@@ -344,6 +348,13 @@ impl Gapless {
 /// (`mp3dec.c` 228–243); LAME writes `011` for the gain it computes
 /// (`VbrTag.c` 688 in LAME 4.0). A [`Gain`] is [`Originator::Automatic`]
 /// unless told otherwise, so that every reader takes it.
+///
+/// The encoder string's default, [`Encoder::NONE`], follows the other
+/// rule because the two cost different things when wrong: no reader shows
+/// an originator, so a gain marked as determined automatically misleads
+/// nobody, but FFprobe shows the encoder string as the file's `encoder`,
+/// so a default that named one would credit an encoder the writer does
+/// not know.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Originator {

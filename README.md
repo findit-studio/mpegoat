@@ -40,12 +40,16 @@ use mpegoat::{Encoder, FrameId, Gapless, Id3v2, Layer, Options, Picture, TextFra
 let mut frame = [0u8; 417];
 frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
 
-// The tags, and the cover art, are known at open.
+// The tags, and the cover art, are known at open; and so is the encoder,
+// named by its own string — LAME's here, or for libavcodec's libmp3lame
+// the `Lavc…` one FFmpeg's muxer writes of it — for readers show it as
+// the file's encoder, and take the delay and padding only beside a
+// string they know (below).
 let cover = [0xFF, 0xD8, 0xFF, 0xE0];
 let text = [TextFrame::new(FrameId::TIT2, "A title")];
 let pictures = [Picture::new("image/jpeg", &cover)];
 let options = Options::new(Layer::III)
-  .with_encoder(Encoder::LAVF)
+  .with_encoder(Encoder::new(b"LAME3.100")?)
   .with_id3v2(Id3v2::new().with_text(&text).with_pictures(&pictures));
 
 let mut file = Vec::new();
@@ -125,7 +129,7 @@ The stream is what FFmpeg's MP3 muxer writes of the same frames, and what LAME w
 
 The bytes are the format's. What a reader does with them is the reader's, and where that is known to be less than what was stated, the writer says so: in the report where it can tell, and here.
 
-- **Gapless playback needs the encoder named.** The delay and padding are in every Xing frame. FFmpeg and symphonia trim by them only where the frame's encoder string opens with `LAME`, `Lavf` or `Lavc`; mpg123 and LAME's decoder only where it names an encoder at all. `Options` names none unless told to, so a delay stated with nothing else is written, FFmpeg decodes the file untrimmed, and `finish` reports the delay as not heeded (`Uncarried::GaplessUnheeded`). `Options::with_encoder(Encoder::LAVF)` names what FFmpeg's own muxer writes. Beside a string it knows FFmpeg trims whether or not a delay was stated: with none stated, the decoder's own 529 samples from the start, which it leaves in beside no string.
+- **Gapless playback needs the encoder named.** The delay and padding are in every Xing frame. FFmpeg and symphonia trim by them only where the frame's encoder string opens with `LAME`, `Lavf` or `Lavc`; mpg123 and LAME's decoder only where it names an encoder at all. `Options` names none unless told to, so a delay stated with nothing else is written, FFmpeg decodes the file untrimmed, and `finish` reports the delay as not heeded (`Uncarried::GaplessUnheeded`). Name the encoder that made the frames by its own string: `LAME3.100` for LAME's, and for libavcodec's libmp3lame what FFmpeg's muxer writes of it, the first nine bytes of the stream's `encoder` tag — `Lavc63.1.` from FFmpeg 9.0 (`Encoder::truncated`). `Encoder::LAVF` is FFmpeg's string for a stream it was told no encoder of, and FFprobe shows the string as the file's encoder. Beside a string it knows FFmpeg trims whether or not a delay was stated: with none stated, the decoder's own 529 samples from the start, which it leaves in beside no string.
 - **FFmpeg takes a very short stream before an ID3v1 tag for a concatenated file.** It measures the file from the Xing frame's header to its end, and where that is more than the frame counts by over a sixteenth of the count, it drops the count of frames: it states the duration by the bit rate, and decodes the padding it would have cut off. The tag's 128 bytes are that much of a stream of fewer than 1984 bytes — about an eighth of a second at 128 kbit/s, two seconds at 8 kbit/s — and `finish` reports such a stream (`Uncarried::FrameCountUnheeded`). Without the ID3v1 tag, FFmpeg takes the count.
 - **A replay gain is written as determined automatically**, which is how LAME marks its own. FFmpeg's muxer leaves the mark out, and the format reads a gain without one as not set: mpg123 does not apply it. `Gain::with_originator` sets another, FFmpeg's none among them.
 - **FFmpeg misreads an unsynchronised ID3v2.3 tag.** Version 2.3 counts a frame's size before unsynchronisation's zeros go in; FFmpeg's reader does not, and loses the frames from the first zero on. A stream opened with a tag the scheme put a zero into a frame of reports it (`Uncarried::Id3v2Unsynchronised`); a zero after the last frame, where it ends on `0xFF`, FFmpeg takes for padding, and a tag the scheme leaves as it was is written without it. Version 2.4, the default, FFmpeg reads right, unsynchronised or not.
