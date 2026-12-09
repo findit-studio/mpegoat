@@ -26,7 +26,14 @@ fn frames(layer: Layer, count: u64) -> Vec<Vec<u8>> {
     .map(|index| {
       let rate = 3 + (index % 9) as u32;
       filled(
-        header(Version::Mpeg1, layer, rate, 0, index % 4 == 1, ChannelMode::Stereo),
+        header(
+          Version::Mpeg1,
+          layer,
+          rate,
+          0,
+          index % 4 == 1,
+          ChannelMode::Stereo,
+        ),
         index,
       )
     })
@@ -42,7 +49,9 @@ fn stated(finished: &Finished) -> impl PartialEq + core::fmt::Debug + use<> {
     finished.header(),
     *finished.report(),
     finished.tail().to_vec(),
-    finished.patch().map(|patch| (patch.offset(), patch.bytes().to_vec())),
+    finished
+      .patch()
+      .map(|patch| (patch.offset(), patch.bytes().to_vec())),
   )
 }
 
@@ -130,7 +139,11 @@ fn a1_the_adapters_stream_is_the_writers() {
   for (what, options, layer) in [
     ("layer III", Options::new(Layer::III), Layer::III),
     ("layer III, tagged", tagged, Layer::III),
-    ("layer III, said not to seek", tagged.with_sink(Sink::Unseekable), Layer::III),
+    (
+      "layer III, said not to seek",
+      tagged.with_sink(Sink::Unseekable),
+      Layer::III,
+    ),
     ("layer II", Options::new(Layer::II), Layer::II),
     ("layer I", Options::new(Layer::I), Layer::I),
   ] {
@@ -154,10 +167,17 @@ fn a1_the_adapters_stream_is_the_writers() {
       writer.write_frame(frame).expect("a frame");
     }
     assert_eq!(writer.writer().frames(), frames.len() as u64);
-    assert_eq!(writer.get_ref().position(), before.len() as u64 + writer.writer().len());
+    assert_eq!(
+      writer.get_ref().position(),
+      before.len() as u64 + writer.writer().len()
+    );
     writer.set_gapless(gapless);
     let (cursor, finished) = writer.finish().expect("finished");
-    assert_eq!(cursor.position(), (before.len() + expected.len()) as u64, "{what}");
+    assert_eq!(
+      cursor.position(),
+      (before.len() + expected.len()) as u64,
+      "{what}"
+    );
     let held = cursor.into_inner();
     assert_eq!(held[..before.len()], before[..], "{what}: what lay before");
     assert!(held[before.len()..] == expected[..], "{what}: the stream");
@@ -193,12 +213,22 @@ fn a1_the_adapters_stream_is_the_writers() {
       }
       writer.set_gapless(gapless);
       let (mut file, _) = writer.finish().expect("finished");
-      assert_eq!(file.stream_position().unwrap(), (before.len() + expected.len()) as u64);
+      assert_eq!(
+        file.stream_position().unwrap(),
+        (before.len() + expected.len()) as u64
+      );
       let mut held = Vec::new();
       file.seek(SeekFrom::Start(0)).unwrap();
       file.read_to_end(&mut held).unwrap();
-      assert_eq!(held[..before.len()], before[..], "{what}: what lay before, in a file");
-      assert!(held[before.len()..] == expected[..], "{what}: the stream, in a file");
+      assert_eq!(
+        held[..before.len()],
+        before[..],
+        "{what}: what lay before, in a file"
+      );
+      assert!(
+        held[before.len()..] == expected[..],
+        "{what}: the stream, in a file"
+      );
     }
   }
 }
@@ -230,7 +260,12 @@ fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
   let mut writer = SinkWriter::open_unseekable(Vec::new(), &options).expect("opened");
   assert_eq!(
     writer.report().uncarried(),
-    [Uncarried::FrameCount, Uncarried::SeekTable, Uncarried::AudioChecksum, Uncarried::Encoder]
+    [
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::Encoder
+    ]
   );
   for frame in &frames {
     writer.write_frame(frame).expect("a frame");
@@ -317,8 +352,18 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
       }
     })
     .collect();
-  for stage in [Stage::Open, Stage::Head, Stage::Frame, Stage::Tail, Stage::Patch, Stage::Flush] {
-    assert!(stages.contains(&stage), "no request of {stage:?} in {clean:?}");
+  for stage in [
+    Stage::Open,
+    Stage::Head,
+    Stage::Frame,
+    Stage::Tail,
+    Stage::Patch,
+    Stage::Flush,
+  ] {
+    assert!(
+      stages.contains(&stage),
+      "no request of {stage:?} in {clean:?}"
+    );
   }
   // The end: where the sink stands, the tail, and the one seek back —
   // there, the bytes, and to the end again.
@@ -353,7 +398,10 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
             // Every frame after the fault: nothing is written over it.
             (Err(WriteError::Fault(later)), Some(_)) => {
               assert_eq!(later.stage(), Stage::Frame, "{what}");
-              assert!(later.is_after_failure() && later.io_error().is_none(), "{what}");
+              assert!(
+                later.is_after_failure() && later.io_error().is_none(),
+                "{what}"
+              );
             }
             (other, _) => panic!("{what}: {other:?}"),
           }
@@ -372,7 +420,11 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
     };
     assert_eq!(fault.stage(), stage, "{what}");
     assert!(!fault.is_after_failure() && !fault.is_moved(), "{what}");
-    assert_eq!(fault.io_error().expect("the sink's own").to_string(), own, "{what}");
+    assert_eq!(
+      fault.io_error().expect("the sink's own").to_string(),
+      own,
+      "{what}"
+    );
     assert!(fault.to_string().contains(&own), "{what}: {fault}");
 
     // The failing request was the last the sink saw.
@@ -383,7 +435,10 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
     // the flush.
     let after_patch = fails >= clean.len() - 2;
     let whole = if after_patch { &patched } else { &reserved };
-    assert!(held[..] == whole[..held.len()], "{what}: a prefix of the stream");
+    assert!(
+      held[..] == whole[..held.len()],
+      "{what}: a prefix of the stream"
+    );
   }
 }
 
@@ -405,13 +460,23 @@ fn a4_a_refusal_writes_nothing() {
       }
       other => panic!("{:?}", other.map(|_| ())),
     }
-    assert!(asked.borrow().is_empty(), "a refusal asked the sink: {:?}", asked.borrow());
+    assert!(
+      asked.borrow().is_empty(),
+      "a refusal asked the sink: {:?}",
+      asked.borrow()
+    );
   }
 
   let options = Options::new(Layer::III);
   let frames = frames(Layer::III, 8);
-  let other = filled(header(Version::Mpeg2, Layer::III, 5, 0, false, ChannelMode::Mono), 1);
-  let layer2 = filled(header(Version::Mpeg1, Layer::II, 5, 0, false, ChannelMode::Stereo), 1);
+  let other = filled(
+    header(Version::Mpeg2, Layer::III, 5, 0, false, ChannelMode::Mono),
+    1,
+  );
+  let layer2 = filled(
+    header(Version::Mpeg1, Layer::II, 5, 0, false, ChannelMode::Stereo),
+    1,
+  );
   let (expected, _) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
 
   let sink = Watched::new(usize::MAX, None);
@@ -466,9 +531,21 @@ fn a5_a_moved_sink_is_not_patched() {
 
   type Meddle = fn(&mut std::fs::File) -> io::Result<()>;
   let hands: [(&str, Meddle, &[u8]); 3] = [
-    ("moved back", |file| file.seek(SeekFrom::Start(100)).map(|_| ()), b""),
-    ("moved on", |file| file.seek(SeekFrom::Current(7)).map(|_| ()), b""),
-    ("written to", |file| file.write_all(b"another hand"), b"another hand"),
+    (
+      "moved back",
+      |file| file.seek(SeekFrom::Start(100)).map(|_| ()),
+      b"",
+    ),
+    (
+      "moved on",
+      |file| file.seek(SeekFrom::Current(7)).map(|_| ()),
+      b"",
+    ),
+    (
+      "written to",
+      |file| file.write_all(b"another hand"),
+      b"another hand",
+    ),
   ];
   for (what, meddle, more) in hands {
     let file = tempfile::tempfile().expect("a file");
@@ -482,12 +559,18 @@ fn a5_a_moved_sink_is_not_patched() {
     assert_eq!(fault.stage(), Stage::Patch, "{what}");
     assert!(fault.is_moved() && !fault.is_after_failure(), "{what}");
     assert!(fault.io_error().is_none(), "{what}");
-    assert!(fault.to_string().contains("stands at byte"), "{what}: {fault}");
+    assert!(
+      fault.to_string().contains("stands at byte"),
+      "{what}: {fault}"
+    );
 
     let mut held = Vec::new();
     other.seek(SeekFrom::Start(0)).unwrap();
     other.read_to_end(&mut held).unwrap();
-    assert!(held[..unfinished.len()] == unfinished[..], "{what}: the stream");
+    assert!(
+      held[..unfinished.len()] == unfinished[..],
+      "{what}: the stream"
+    );
     assert_eq!(&held[unfinished.len()..], more, "{what}: what follows it");
   }
 

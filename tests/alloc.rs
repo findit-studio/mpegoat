@@ -9,12 +9,11 @@ use std::{
   alloc::{GlobalAlloc, Layout, System},
   backtrace::Backtrace,
   cell::{Cell, RefCell},
-  io::Cursor,
 };
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameId, Gain, Gapless, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, ReplayGain, Sink, TextFrame, Version, Writer, io::SinkWriter,
+  Options, Picture, PictureType, ReplayGain, Sink, TextFrame, Version, Writer,
 };
 use support::{filled, header};
 
@@ -89,15 +88,17 @@ fn watched<R>(work: impl FnOnce() -> R) -> (R, u64, String) {
   WATCHED.with(|watched| watched.set(true));
   let made = work();
   WATCHED.with(|watched| watched.set(false));
-  let first = FIRST.with(|first| first.borrow_mut().take()).unwrap_or_default();
+  let first = FIRST
+    .with(|first| first.borrow_mut().take())
+    .unwrap_or_default();
   (made, ASKED.with(Cell::get), first)
 }
 
 /// A checksum of the bytes a stream yields, so that the law keeps none.
 fn fold(sum: u64, bytes: &[u8]) -> u64 {
-  bytes
-    .iter()
-    .fold(sum, |sum, &byte| (sum ^ byte as u64).wrapping_mul(0x0100_0000_01B3))
+  bytes.iter().fold(sum, |sum, &byte| {
+    (sum ^ byte as u64).wrapping_mul(0x0100_0000_01B3)
+  })
 }
 
 /// **M1 — the writer allocates nothing: not at open, not for a tag with
@@ -108,27 +109,42 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 /// variable bit rate are handed in; refusals are met; and it is finished
 /// and its patch read. Not one request reaches the allocator — so there
 /// is no allocation to fail, on any path, and none that grows with the
-/// stream. The adapter over a sink, writing the same stream into a buffer
-/// of the caller's, asks for none either.
+/// stream. The adapter over a sink (with `std`), writing the same stream
+/// into a buffer of the caller's, asks for none either.
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
-  let picture: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8 | 0xE0).collect();
+  let picture: Vec<u8> = (0..40_000u32)
+    .map(|index| (index % 251) as u8 | 0xE0)
+    .collect();
   let frames: Vec<Vec<u8>> = (0..if cfg!(miri) { 60 } else { 5_000u64 })
     .map(|index| {
       let rate = 1 + (index % 14) as u32;
       filled(
-        header(Version::Mpeg1, Layer::III, rate, 0, index % 3 == 0, ChannelMode::JointStereo),
+        header(
+          Version::Mpeg1,
+          Layer::III,
+          rate,
+          0,
+          index % 3 == 0,
+          ChannelMode::JointStereo,
+        ),
         index,
       )
     })
     .collect();
-  let other = filled(header(Version::Mpeg2, Layer::III, 5, 0, false, ChannelMode::Mono), 9);
+  let other = filled(
+    header(Version::Mpeg2, Layer::III, 5, 0, false, ChannelMode::Mono),
+    9,
+  );
   let titles = [
     [TextFrame::new(FrameId::TIT2, "Opening")],
     [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte 𝄞")],
   ];
-  let chapters = [Chapter::new(0, 1000, &titles[0]), Chapter::new(1000, 9000, &titles[1])];
+  let chapters = [
+    Chapter::new(0, 1000, &titles[0]),
+    Chapter::new(1000, 9000, &titles[1]),
+  ];
   let text = [
     TextFrame::new(FrameId::TIT2, "No memory"),
     TextFrame::new(FrameId::TPE1, "Motörhead ☃ 𝄞"),
@@ -137,6 +153,7 @@ fn m1_the_writer_allocates_nothing() {
   let pictures = [Picture::new("image/jpeg", &picture)
     .with_kind(PictureType::FrontCover)
     .with_description("Front — ÿ")];
+  #[cfg(feature = "std")]
   let mut sink = vec![0u8; 64 + 60_000 + frames.iter().map(Vec::len).sum::<usize>() + 2_000];
 
   for version in [Id3v2Version::V3, Id3v2Version::V4] {
@@ -153,7 +170,11 @@ fn m1_the_writer_allocates_nothing() {
           .with_encoder(Encoder::LAVF_LAME)
           .with_bit_rate(128_000)
           .with_id3v2(tag)
-          .with_id3v1(Id3v1::new().with_title("No memory").with_artist("Motörhead"));
+          .with_id3v1(
+            Id3v1::new()
+              .with_title("No memory")
+              .with_artist("Motörhead"),
+          );
         let what = format!("{version:?}, unsynchronised: {unsynchronisation}, {sink_kind:?}");
 
         // The writer itself.
@@ -170,35 +191,51 @@ fn m1_the_writer_allocates_nothing() {
           assert!(writer.frame(&other).is_err());
           assert!(writer.frame(&frames[0][..100]).is_err());
           writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
-          writer.set_replay_gain(ReplayGain::new().with_track(Gain::from_tenths(-30).expect("in range")));
+          writer.set_replay_gain(
+            ReplayGain::new().with_track(Gain::from_tenths(-30).expect("in range")),
+          );
           let finished = writer.finish();
           sum = fold(sum, finished.tail());
-          let patched = finished.patch().map(|patch| fold(patch.offset(), patch.bytes()));
+          let patched = finished
+            .patch()
+            .map(|patch| fold(patch.offset(), patch.bytes()));
           assert_eq!(finished.report().is_empty(), sink_kind == Sink::Seekable);
           (sum, finished.len(), patched)
         });
-        assert_eq!(asked, 0, "{what}: the writer asked for memory, first at\n{first}");
+        assert_eq!(
+          asked, 0,
+          "{what}: the writer asked for memory, first at\n{first}"
+        );
         assert!(sum != 0 && len > 40_000, "{what}");
         assert_eq!(patched.is_some(), sink_kind == Sink::Seekable, "{what}");
 
         // The adapter, into the caller's buffer.
-        let (written, asked, first) = watched(|| {
-          let mut writer = match sink_kind {
-            Sink::Seekable => SinkWriter::open(Cursor::new(&mut sink[..]), &options),
-            Sink::Unseekable => SinkWriter::open_unseekable(Cursor::new(&mut sink[..]), &options),
-          }
-          .expect("opened");
-          for frame in &frames {
-            writer.write_frame(frame).expect("a frame");
-          }
-          assert!(writer.write_frame(&other).is_err());
-          writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
-          let (cursor, finished) = writer.finish().expect("finished");
-          assert_eq!(cursor.position(), finished.len());
-          finished.len()
-        });
-        assert_eq!(asked, 0, "{what}: the adapter asked for memory, first at\n{first}");
-        assert_eq!(written, len, "{what}");
+        #[cfg(feature = "std")]
+        {
+          use mpegoat::io::SinkWriter;
+          use std::io::Cursor;
+
+          let (written, asked, first) = watched(|| {
+            let mut writer = match sink_kind {
+              Sink::Seekable => SinkWriter::open(Cursor::new(&mut sink[..]), &options),
+              Sink::Unseekable => SinkWriter::open_unseekable(Cursor::new(&mut sink[..]), &options),
+            }
+            .expect("opened");
+            for frame in &frames {
+              writer.write_frame(frame).expect("a frame");
+            }
+            assert!(writer.write_frame(&other).is_err());
+            writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
+            let (cursor, finished) = writer.finish().expect("finished");
+            assert_eq!(cursor.position(), finished.len());
+            finished.len()
+          });
+          assert_eq!(
+            asked, 0,
+            "{what}: the adapter asked for memory, first at\n{first}"
+          );
+          assert_eq!(written, len, "{what}");
+        }
       }
     }
   }

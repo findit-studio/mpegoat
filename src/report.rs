@@ -11,7 +11,7 @@
 //! | what | when | why |
 //! |---|---|---|
 //! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open | MP3 into a sink that cannot seek: no Xing frame is written, as its fields are known only after the stream |
-//! | [`Uncarried::Encoder`] | at open | the same, where an encoder was named; or a layer I or II stream, which has no place for it |
+//! | [`Uncarried::Encoder`] | at open; at `finish` | at open the same, where an encoder was named, or a layer I or II stream, which has no place for it; at `finish` a stream of no frame, whose Xing frame was never reserved |
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |

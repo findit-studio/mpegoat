@@ -1216,8 +1216,10 @@ impl Unsync {
 /// nothing, for a stream opened without one.
 ///
 /// [`Self::next`] answers the next run until the tag is whole. A run is
-/// either the head's own buffer or a slice of the caller's own picture,
-/// so the caller writes each before asking for the next.
+/// either the head's own buffer or a slice of the caller's own bytes — a
+/// picture's, or a long string's, handed back as it is where the tag is
+/// not unsynchronised — so the caller writes each before asking for the
+/// next.
 pub struct Head<'a> {
   tag: Option<Id3v2<'a>>,
   /// The bytes after the tag's header.

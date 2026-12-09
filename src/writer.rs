@@ -32,7 +32,8 @@
 //! the stream is whole, and the frame lies before the first audio frame.
 //! So it is **reserved**: yielded before the first frame as a frame of
 //! silence, of the stream's version, sample rate and channel count, at
-//! the lowest bit rate that holds the tag ([the Xing module](crate::xing)); and at `finish` the same
+//! the bit rate the options state or else the first frame's, raised until
+//! the tag fits ([the Xing module](crate::xing)); and at `finish` the same
 //! bytes are answered filled in, as the one [`Patch`] the caller writes
 //! at [`Patch::offset`]. A stream of no frame reserves nothing, and is
 //! owed no patch.
@@ -730,7 +731,12 @@ mod tests {
     assert!(writer.frame(&frame).is_ok());
     assert_eq!(writer.len(), u32::MAX as u64);
 
-    let before = (writer.len(), writer.frames(), writer.samples(), writer.audio_crc);
+    let before = (
+      writer.len(),
+      writer.frames(),
+      writer.samples(),
+      writer.audio_crc,
+    );
     assert_eq!(
       writer.frame(&frame).map(|_| ()).unwrap_err(),
       FrameRefusal::StreamTooLong {
@@ -738,7 +744,12 @@ mod tests {
       }
     );
     assert_eq!(
-      (writer.len(), writer.frames(), writer.samples(), writer.audio_crc),
+      (
+        writer.len(),
+        writer.frames(),
+        writer.samples(),
+        writer.audio_crc
+      ),
       before
     );
     // A frame that is no frame is still refused for what it is.
@@ -752,7 +763,8 @@ mod tests {
     assert_eq!(finished.frames(), 10_000_001);
     let patch = finished.patch().expect("a patch");
     // The tag lies 36 bytes in: its frames, its bytes, its music length.
-    let field = |at: usize| u32::from_be_bytes(patch.bytes()[36 + at..36 + at + 4].try_into().unwrap());
+    let field =
+      |at: usize| u32::from_be_bytes(patch.bytes()[36 + at..36 + at + 4].try_into().unwrap());
     assert_eq!(field(8), 10_000_001);
     assert_eq!(field(12), u32::MAX);
     assert_eq!(field(148), u32::MAX);

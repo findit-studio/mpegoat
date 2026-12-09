@@ -19,11 +19,107 @@ A pure-Rust writer for MPEG audio elementary streams (MP1, MP2 and MP3), with th
 
 ## Overview
 
-`mpegoat` writes MPEG audio elementary streams: `.mp3`, `.mp2` and `.mp1` files. It is a writer only. The frames are concatenated as an encoder produces them, in a streaming fashion and in constant memory. The Xing/Info + LAME frame is reserved up front and filled in after the stream, so VBR durations, seeking and gapless playback are carried. ID3v2 and ID3v1 tags are written as well.
+`mpegoat` writes MPEG audio elementary streams: `.mp3`, `.mp2` and `.mp1` files. It is a writer only: it takes the frames an encoder made and lays them out as a stream, with what a reader needs around them.
 
-## Status
+- **Sans-I/O.** The core does no I/O and allocates nothing. It is handed coded frames, answers bytes for the caller to write, and at the end answers the one patch a finished stream is owed: an offset and the bytes to write there. `mpegoat::io` is a thin adapter over `std::io::Write`, and the only part that needs `std`.
+- **Frames as the encoder made them.** A frame is judged — its header, its length, its stream — and handed back as the caller's own slice, never copied. A raw MP1 or MP2 stream is frames and nothing else.
+- **The Xing/Info + LAME frame.** Reserved before the first MP3 frame and filled in after the last, from a bag of 400 byte counts and a CRC-16 of the audio, so the stream carries its frame count for VBR durations, a table of contents for seeking, and the encoder's delay and padding for gapless playback — with one seek back. A sink that cannot seek gets no Xing frame, and the loss is reported by name.
+- **Tags.** ID3v2.3 and ID3v2.4 — text frames, pictures (`APIC`), chapters (`CHAP`, `CTOC`) — and ID3v1. Cover art is given at open and written from the caller's own bytes; no audio is ever buffered for it.
+- **Constant memory.** A writer is about 5 KiB however long the stream. Nothing allocates, so no allocation can fail.
+- **Refused by name, reported by name.** What cannot be written is refused with a typed error and nothing written; what can only be written by leaving something out is written, and the report says what was left out.
 
-In design. No API yet.
+## Example
+
+The core, driven by hand: every byte it answers is written by the caller.
+
+```rust
+use mpegoat::{Encoder, FrameId, Gapless, Id3v2, Layer, Options, Picture, TextFrame, Writer};
+
+// A frame as an encoder hands it over: MPEG-1 layer III at 128 kbit/s and
+// 44.1 kHz, 417 bytes — here, of silence.
+let mut frame = [0u8; 417];
+frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+
+// The tags, and the cover art, are known at open.
+let cover = [0xFF, 0xD8, 0xFF, 0xE0];
+let text = [TextFrame::new(FrameId::TIT2, "A title")];
+let pictures = [Picture::new("image/jpeg", &cover)];
+let options = Options::new(Layer::III)
+  .with_encoder(Encoder::LAVF)
+  .with_id3v2(Id3v2::new().with_text(&text).with_pictures(&pictures));
+
+let mut file = Vec::new();
+
+// The head: the ID3v2 tag, in runs.
+let (mut writer, mut head) = Writer::open(&options)?;
+while let Some(run) = head.next() {
+  file.extend_from_slice(run);
+}
+// The frames: before the first, the reserved Xing frame.
+for _ in 0..100 {
+  let yielded = writer.frame(&frame)?;
+  file.extend_from_slice(yielded.reserved());
+  file.extend_from_slice(yielded.frame());
+}
+// The end: the tail, and the one patch — the Xing frame, filled in.
+writer.set_gapless(Gapless::new(576, 1105)?);
+let finished = writer.finish();
+file.extend_from_slice(finished.tail());
+if let Some(patch) = finished.patch() {
+  let at = patch.offset() as usize;
+  file[at..at + patch.bytes().len()].copy_from_slice(patch.bytes());
+}
+
+assert_eq!(finished.frames(), 100);
+assert_eq!(file.len() as u64, finished.len());
+// Nothing the options and the caller stated was left out.
+assert!(finished.report().is_empty());
+# Ok::<(), Box<dyn core::error::Error>>(())
+```
+
+Over a `std::io::Write`, the adapter does the writing — and, over a sink that seeks, the patching:
+
+```rust
+# #[cfg(feature = "std")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use mpegoat::{Layer, Options, Uncarried, io::SinkWriter};
+
+let mut frame = [0u8; 417];
+frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+
+// A file, or anything else that is `Write + Seek`.
+let file = std::io::Cursor::new(Vec::new());
+let mut writer = SinkWriter::open(file, &Options::new(Layer::III))?;
+writer.write_frame(&frame)?;
+let (file, finished) = writer.finish()?;
+assert_eq!(file.into_inner().len() as u64, finished.len());
+
+// A pipe: no Xing frame, and the report says what that leaves out.
+let mut writer = SinkWriter::open_unseekable(Vec::new(), &Options::new(Layer::III))?;
+writer.write_frame(&frame)?;
+let (pipe, finished) = writer.finish()?;
+assert_eq!(pipe, frame);
+assert_eq!(finished.report().uncarried()[0], Uncarried::FrameCount);
+# Ok(())
+# }
+# #[cfg(not(feature = "std"))]
+# fn main() {}
+```
+
+## Features
+
+| feature | default | what it adds |
+|---|---|---|
+| `std` | yes | `mpegoat::io`, the adapter over `std::io::Write`; the CPU's features asked at run time |
+| `alloc` | with `std` | nothing today: the writer does not allocate. Kept as the family's allocating tier |
+
+With neither, the crate is `no_std` and the whole writer is there: `Writer`, the tags, the Xing frame, the report.
+
+The CRC-16 of the audio is folded with the carry-less multiply where the CPU has one (PCLMULQDQ on x86-64, PMULL on AArch64), found at run time with `std` and at compile time without, and by a table-driven scalar road everywhere else. `RUSTFLAGS='--cfg mpegoat_force_scalar'` holds the scalar road.
+
+## Against FFmpeg and LAME
+
+The stream is what FFmpeg's MP3 muxer writes of the same frames, and what LAME writes around its own: the tests compare the files field by field, and name each deliberate difference — the Xing tag's CRC follows LAME's rule (FFmpeg's fails its own reader's check on anything but MPEG-1 stereo), a text frame's last string has no terminator (as the format says, and as LAME writes it), a chapter frame's size in an ID3v2.4 tag is synchsafe. Each is laid out in the module it belongs to.
 
 ## MSRV
 

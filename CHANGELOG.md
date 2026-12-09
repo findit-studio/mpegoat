@@ -1,1 +1,7 @@
 # UNRELEASED
+
+- The writer: `Writer`, a Sans-I/O core that takes coded MP1, MP2 and MP3 frames and answers the bytes to write, and `mpegoat::io::SinkWriter`, the adapter over `std::io::Write`.
+- The Xing/Info + LAME frame for MP3: reserved before the first frame and patched once at the end, with the frame and byte counts, the table of contents, the encoder delay and padding, the replay gain, and the CRC-16 of the audio.
+- ID3v2.3 and ID3v2.4 tags (text frames, `APIC`, `CHAP` and `CTOC`, both unsynchronisation schemes) and ID3v1 tags.
+- The report: what a stream could not carry — a Xing frame into a sink that cannot seek, tags on a layer I or II stream, an ID3v1 field cut or respelled — by name.
+- CRC-16/ARC by carry-less multiply (PCLMULQDQ, PMULL) with a slicing-by-eight fallback.

@@ -26,7 +26,14 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
   let options = Options::new(Layer::III)
     .with_id3v2(Id3v2::new().with_text(&text))
     .with_id3v1(Id3v1::new().with_title("W1"));
-  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::JointStereo);
+  let first = header(
+    Version::Mpeg1,
+    Layer::III,
+    9,
+    0,
+    false,
+    ChannelMode::JointStereo,
+  );
   let frames: Vec<Vec<u8>> = (0..25).map(|index| filled(first, index)).collect();
 
   let (mut writer, mut head) = Writer::open(&options).unwrap();
@@ -38,12 +45,18 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
   // The tag's header, the frame's and its two bytes, and the padding.
   assert_eq!(stream.len(), 10 + 10 + 3 + 10);
   assert_eq!(writer.len(), stream.len() as u64);
-  assert_eq!((writer.frames(), writer.samples(), writer.header()), (0, 0, None));
+  assert_eq!(
+    (writer.frames(), writer.samples(), writer.header()),
+    (0, 0, None)
+  );
 
   let mut reserved = Vec::new();
   for (index, frame) in frames.iter().enumerate() {
     let yielded = writer.frame(frame).unwrap();
-    assert!(core::ptr::eq(yielded.frame(), &frame[..]), "the frame is the caller's own");
+    assert!(
+      core::ptr::eq(yielded.frame(), &frame[..]),
+      "the frame is the caller's own"
+    );
     assert_eq!(yielded.slices(), [yielded.reserved(), yielded.frame()]);
     if index == 0 {
       reserved = yielded.reserved().to_vec();
@@ -53,7 +66,10 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
       assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x00]);
       assert!(reserved[4..].iter().all(|&byte| byte == 0));
     } else {
-      assert!(yielded.reserved().is_empty(), "frame {index} reserves nothing");
+      assert!(
+        yielded.reserved().is_empty(),
+        "frame {index} reserves nothing"
+      );
     }
     stream.extend_from_slice(yielded.reserved());
     stream.extend_from_slice(yielded.frame());
@@ -84,7 +100,13 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
   let parsed = Parsed::read(&stream);
   assert_eq!(parsed.id3v2.len(), 33);
   assert_eq!(parsed.frames.len(), 26);
-  assert!(parsed.audio().iter().zip(&frames).all(|(read, made)| **read == **made));
+  assert!(
+    parsed
+      .audio()
+      .iter()
+      .zip(&frames)
+      .all(|(read, made)| **read == **made)
+  );
   assert_eq!(parsed.id3v1, Some(finished.tail()));
 }
 
@@ -108,13 +130,27 @@ impl Kind {
     };
     let rate = 1 + (seed % 14) as u32;
     let padding = seed / 14 % 2 == 1;
-    filled(header(self.version, Layer::III, rate, self.sample_rate, padding, mode), seed)
+    filled(
+      header(
+        self.version,
+        Layer::III,
+        rate,
+        self.sample_rate,
+        padding,
+        mode,
+      ),
+      seed,
+    )
   }
 }
 
 fn kind() -> impl Strategy<Value = Kind> {
   (
-    prop_oneof![Just(Version::Mpeg1), Just(Version::Mpeg2), Just(Version::Mpeg25)],
+    prop_oneof![
+      Just(Version::Mpeg1),
+      Just(Version::Mpeg2),
+      Just(Version::Mpeg25)
+    ],
     0u32..3,
     any::<bool>(),
   )
@@ -192,7 +228,14 @@ impl Offer {
         (bytes.to_vec(), Some(FrameRefusal::Header(refusal)))
       }
       Self::OtherLayer => {
-        let frame = silent(header(kind.version, Layer::II, 8, kind.sample_rate, false, ChannelMode::Stereo));
+        let frame = silent(header(
+          kind.version,
+          Layer::II,
+          8,
+          kind.sample_rate,
+          false,
+          ChannelMode::Stereo,
+        ));
         let refusal = FrameRefusal::Layer {
           declared: Layer::III,
           offered: Layer::II,
@@ -200,7 +243,11 @@ impl Offer {
         (frame, Some(refusal))
       }
       Self::FreeFormat => {
-        let bits = kind.frame(1)[..4].try_into().map(u32::from_be_bytes).unwrap() & !0xF000;
+        let bits = kind.frame(1)[..4]
+          .try_into()
+          .map(u32::from_be_bytes)
+          .unwrap()
+          & !0xF000;
         (bits.to_be_bytes().to_vec(), Some(FrameRefusal::FreeFormat))
       }
       Self::OtherLength(seed, long) => {
@@ -282,8 +329,14 @@ fn check_xing(stream: &[u8], frames: &[Vec<u8>], gapless: Gapless) -> Result<(),
   prop_assert_eq!(xing.music_len, xing.bytes);
   prop_assert_eq!(xing.music_crc, crc16(&frames.concat()));
   prop_assert_eq!(xing.tag_crc, crc16(&reserved[..xing.at + 154]));
-  prop_assert_eq!((xing.delay, xing.padding), (gapless.delay() as u32, gapless.padding() as u32));
-  prop_assert!(xing.toc == ffmpeg_toc(reserved.len(), frames), "the table of contents");
+  prop_assert_eq!(
+    (xing.delay, xing.padding),
+    (gapless.delay() as u32, gapless.padding() as u32)
+  );
+  prop_assert!(
+    xing.toc == ffmpeg_toc(reserved.len(), frames),
+    "the table of contents"
+  );
   // Everything of the frame that is no field is zero: after the header,
   // up to the tag, and from the tag's end.
   prop_assert!(reserved[4..xing.at].iter().all(|&byte| byte == 0));
@@ -407,7 +460,11 @@ proptest! {
 fn w4_a_long_stream_is_written_in_constant_memory() {
   assert!(size_of::<Writer>() <= 6 * 1024, "{}", size_of::<Writer>());
   assert!(size_of::<Head<'_>>() <= 1024, "{}", size_of::<Head<'_>>());
-  assert!(size_of::<mpegoat::Finished>() <= 2 * 1024, "{}", size_of::<mpegoat::Finished>());
+  assert!(
+    size_of::<mpegoat::Finished>() <= 2 * 1024,
+    "{}",
+    size_of::<mpegoat::Finished>()
+  );
 
   let kind = Kind {
     version: Version::Mpeg2,
@@ -417,12 +474,19 @@ fn w4_a_long_stream_is_written_in_constant_memory() {
   let count = if cfg!(miri) { 1_000 } else { 100_000 };
   let frames: Vec<Vec<u8>> = (0..count).map(|index| kind.frame(index * 7 + 3)).collect();
   let gapless = Gapless::NONE;
-  let (stream, finished) = write(&Options::new(Layer::III), frames.iter().map(Vec::as_slice), |_| {});
+  let (stream, finished) = write(
+    &Options::new(Layer::III),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
   assert_eq!(finished.frames(), count);
   check_xing(&stream, &frames, gapless).unwrap();
   let toc = Parsed::read(&stream).xing().unwrap().toc;
   assert_eq!(toc[0], 0);
-  assert!(toc.windows(2).all(|pair| pair[0] <= pair[1]), "the table never falls");
+  assert!(
+    toc.windows(2).all(|pair| pair[0] <= pair[1]),
+    "the table never falls"
+  );
   assert!(toc[99] >= 250);
 }
 
@@ -474,7 +538,10 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   assert_eq!(writer.report().uncarried(), at_open);
   let (stream, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), settle);
   assert_eq!(finished.report().uncarried()[..4], at_open);
-  assert_eq!(finished.report().uncarried()[4..], [lost, Uncarried::ReplayGain]);
+  assert_eq!(
+    finished.report().uncarried()[4..],
+    [lost, Uncarried::ReplayGain]
+  );
   assert!(finished.patch().is_none());
   let parsed = Parsed::read(&stream);
   assert!(parsed.xing().is_none());
@@ -509,7 +576,10 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
     assert!(stream == frames.concat(), "{layer:?}: frames alone");
-    assert_eq!(finished.report().uncarried()[3..], [lost, Uncarried::ReplayGain]);
+    assert_eq!(
+      finished.report().uncarried()[3..],
+      [lost, Uncarried::ReplayGain]
+    );
     // An ID3v2 tag such a stream would not carry is not judged either.
     let empty = Options::new(layer).with_id3v2(Id3v2::new());
     assert!(Writer::open(&empty).is_ok());
@@ -528,7 +598,14 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
 #[test]
 fn w6_a_refused_first_frame_opens_nothing() {
   let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
-  let layer2 = silent(header(Version::Mpeg1, Layer::II, 9, 0, false, ChannelMode::Stereo));
+  let layer2 = silent(header(
+    Version::Mpeg1,
+    Layer::II,
+    9,
+    0,
+    false,
+    ChannelMode::Stereo,
+  ));
   assert_eq!(
     writer.frame(&layer2).map(|_| ()).unwrap_err(),
     FrameRefusal::Layer {
@@ -548,8 +625,14 @@ fn w6_a_refused_first_frame_opens_nothing() {
 
   // A 22.05 kHz mono frame opens it; a 44.1 kHz one is then another
   // stream's, though it would have opened this one a moment before.
-  let mono = filled(header(Version::Mpeg2, Layer::III, 4, 0, false, ChannelMode::Mono), 1);
-  let other = filled(header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Mono), 2);
+  let mono = filled(
+    header(Version::Mpeg2, Layer::III, 4, 0, false, ChannelMode::Mono),
+    1,
+  );
+  let other = filled(
+    header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Mono),
+    2,
+  );
   let reserved = writer.frame(&mono).unwrap().reserved().to_vec();
   // Its Xing frame is of 56 kbit/s, the first rate from the frame's 32
   // whose frame — 182 bytes — holds the 169 the tag ends at.

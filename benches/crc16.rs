@@ -32,7 +32,10 @@ fn noise(len: usize, mut seed: u32) -> Vec<u8> {
     .collect()
 }
 
-fn roads() -> [(&'static str, fn(u16, &[u8]) -> u16); 3] {
+/// One road to the sum.
+type Road = fn(u16, &[u8]) -> u16;
+
+fn roads() -> [(&'static str, Road); 3] {
   [
     ("bytewise", crc::bytewise),
     ("scalar", crc::scalar),

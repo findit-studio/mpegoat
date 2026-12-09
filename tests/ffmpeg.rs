@@ -211,7 +211,7 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 ///    stream run on past the CRC's own place, and past the end of a frame
 ///    shorter than that. This crate takes it over every byte before the
 ///    CRC, as LAME does and as FFmpeg's own reader checks it (`mp3dec.c`
-///    290–296), so the two bytes are FFmpeg's for MPEG-1 with two
+///    289–296), so the two bytes are FFmpeg's for MPEG-1 with two
 ///    channels and differ for every other stream;
 /// 2. **a text frame's last terminator.** The ID3v2 tags hold the same
 ///    frames in the same order, with the same strings in the same
@@ -306,11 +306,12 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
       let header = FrameHeader::parse(reference.frames[0][..4].try_into().unwrap()).unwrap();
       let named = if header.version() == Version::Mpeg1 && header.channels() == 2 {
         assert_eq!(before, 190);
-        vec![]
+        None
       } else {
         assert!(before < 190);
-        vec![before..before + 2]
+        Some(before..before + 2)
       };
+      let named: Vec<_> = named.into_iter().collect();
       let found = differences(
         &ours[written.id3v2.len()..],
         &theirs[reference.id3v2.len()..],

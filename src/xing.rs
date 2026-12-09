@@ -41,7 +41,7 @@
 //!
 //! | what | FFmpeg 9.0.1 | here | why |
 //! |---|---|---|---|
-//! | the tag CRC's reach | the frame's first 190 bytes, whatever the stream (465) | every byte before the field: 190 for MPEG-1's two channels, 175 for its one and for the lower sampling frequencies' two, 167 for their one | LAME's rule (`PutLameVBR`), and the one FFmpeg's own reader checks (`mp3_parse_info_tag`, `mp3dec.c` 316–323): on any other stream than MPEG-1 stereo FFmpeg's writer fails its own reader's check, which then drops the replay gain and the encoder's name |
+//! | the tag CRC's reach | the frame's first 190 bytes, whatever the stream (465): on past the field's own place, still zero, and past the end of a frame shorter than that | every byte before the field: 190 for MPEG-1's two channels, 175 for its one and for the lower sampling frequencies' two, 167 for their one | LAME's rule (`PutLameVBR`), which LAME's own files keep (the law E1), and the one FFmpeg's own reader checks (`mp3_parse_info_tag`, `mp3dec.c` 289–296): on any other stream than MPEG-1 stereo FFmpeg's writer fails its own reader's check, which then drops the replay gain and the encoder's name |
 //! | the frame's bit rate | the nearest to the codec parameters' bit rate, raised until the tag fits (194–220) | the same where the caller states that rate ([`Options::with_bit_rate`](crate::Options::with_bit_rate)); else the first audio frame's, raised until the tag fits | the writer is handed frames, not codec parameters; the two agree on every constant bit rate stream |
 //! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | the header and zeros: a silent frame | a stream cut short before its patch states no count it does not have |
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
@@ -114,7 +114,7 @@ pub enum LameRefusal {
 /// **Readers gate the gapless fields on it.** FFmpeg's reader takes the
 /// encoder delay and padding only from a tag whose string opens with
 /// `LAME`, `Lavf` or `Lavc` (`mp3_parse_info_tag`, `libavformat/mp3dec.c`
-/// 288–291 in FFmpeg 9.0.1), and others keep lists of their own. This
+/// 255–258 in FFmpeg 9.0.1), and others keep lists of their own. This
 /// writer names nothing the caller did not ([`Encoder::NONE`] is its
 /// default), so a caller that states a delay names the encoder that made
 /// it — a muxer fed by libavcodec's encoders the string FFmpeg's own muxer
