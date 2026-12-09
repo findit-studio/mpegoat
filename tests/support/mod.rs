@@ -145,6 +145,12 @@ pub struct Parsed<'a> {
 impl<'a> Parsed<'a> {
   /// Takes `stream` apart. It panics where the bytes between the tags are
   /// not frames end to end.
+  ///
+  /// A free format frame's length it finds as mpg123 does: once, from the
+  /// first free format frame's header to the next of the same version,
+  /// layer, bit rate index, sample rate and channel mode (`HDR_SAMEMASK`,
+  /// `src/libmpg123/mpeghead.h` 81 in mpg123 1.34.1); every frame after
+  /// it is of that length but for its padding.
   pub fn read(stream: &'a [u8]) -> Self {
     let mut at = 0;
     if stream.starts_with(b"ID3") {
@@ -158,6 +164,7 @@ impl<'a> Parsed<'a> {
       id3v1 = Some(&stream[end..]);
     }
     let mut frames = Vec::new();
+    let mut free_len: Option<usize> = None;
     while at < end {
       let opening: [u8; 4] = stream[at..]
         .first_chunk()
@@ -165,7 +172,22 @@ impl<'a> Parsed<'a> {
         .unwrap_or_else(|| panic!("{} bytes at {at} are no frame", end - at));
       let header = FrameHeader::parse(opening)
         .unwrap_or_else(|refusal| panic!("no frame at byte {at}: {refusal} ({opening:02X?})"));
-      let len = header.frame_len().expect("not free format") as usize;
+      let len = match header.frame_len() {
+        Some(len) => len as usize,
+        None => {
+          let unpadded = *free_len.get_or_insert_with(|| {
+            const SAME: u32 = 0xFFFE_FCC0;
+            let next = (at + 4..end.saturating_sub(3))
+              .find(|&next| {
+                let bits = u32::from_be_bytes(stream[next..next + 4].try_into().unwrap());
+                bits & SAME == header.bits() & SAME
+              })
+              .unwrap_or(end);
+            next - at - header.padding_len() as usize
+          });
+          unpadded + header.padding_len() as usize
+        }
+      };
       assert!(at + len <= end, "the frame at byte {at} is cut short");
       frames.push(&stream[at..at + len]);
       at += len;
@@ -704,6 +726,49 @@ impl Corpus {
       String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
+  }
+
+  /// Whether FFprobe opens `file`: its account of why not, where it does
+  /// not.
+  pub fn opens(&self, file: &Path) -> Result<(), String> {
+    let output = Command::new("ffprobe")
+      .current_dir(self.dir.path())
+      .args(["-v", "error", "-hide_banner"])
+      .arg(file)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| panic!("ffprobe does not run: {error}"));
+    match output.status.success() {
+      true => Ok(()),
+      false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+    }
+  }
+
+  /// The audio of `file` as mpg123 decodes it, with `args`: 16-bit
+  /// samples, the channels interleaved, in the machine's byte order. Its
+  /// length is the samples a player hears, mpg123's gapless trim taken
+  /// off.
+  ///
+  /// Of a file it decodes nothing of, it answers no byte, whether or not
+  /// it calls that a failure: the laws count what it decodes.
+  ///
+  /// # Panics
+  ///
+  /// Where the `mpg123` CLI is not installed: a law that asks for it
+  /// never passes without running.
+  pub fn mpg123(&self, args: &[&str], file: &Path) -> Vec<u8> {
+    Command::new("mpg123")
+      .current_dir(self.dir.path())
+      .args(["-q", "-s"])
+      .args(args)
+      .arg(file)
+      .stdin(Stdio::null())
+      .stderr(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| {
+        panic!("this law requires the mpg123 CLI, and it does not run: {error}")
+      })
+      .stdout
   }
 
   /// The audio of `file` as FFmpeg decodes it: 16-bit samples, the

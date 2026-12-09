@@ -48,43 +48,69 @@
 //!
 //! A frame is judged whole before the writer changes ([`FrameRefusal`]),
 //! so a refused frame leaves the stream as it was, and the next frame may
-//! be handed in: bytes that open with no frame header, a frame of another
-//! layer than the options named, a free format frame — whose header
-//! states no length to check it by — a frame of another length than its
-//! header states, a frame of another sample rate or channel count than
-//! the stream's first, and the frame that would take a stream with a Xing
-//! frame past the 2³² − 1 bytes the frame counts in.
+//! be handed in: bytes that open with no frame header; a frame of another
+//! layer than the options named; an MPEG-1 layer II frame of a bit rate
+//! the standard does not allow its channel mode (ISO/IEC 11172-3
+//! 2.4.2.3), which no MPEG-1 layer II table decodes; a frame of another
+//! length than its header states; a frame of another sample rate or
+//! channel count than the stream's first; a stream's first frame that is
+//! an encoder's Xing, Info or VBRI frame, which readers would take for
+//! the stream's account of itself; and the frame that would take a stream
+//! with a Xing frame past the 2³² − 1 bytes the frame counts in.
 //!
 //! One frame is one call. An encoder's packet of several frames is the
 //! caller's to split: [`FrameHeader::frame_len`] is each one's length.
+//! Frames split from an encoder's MP3 file are handed in without the
+//! encoder's own Xing frame ([`FrameRefusal::XingFrame`]).
+//!
+//! **Free format** — a frame whose header states no bit rate — is taken
+//! where it is a stream of one: the frame's length is the caller's
+//! slice, and every frame after the first is of its length, a slot more
+//! or less by its padding bit, as the standard has a free format stream
+//! of one fixed bit rate ([`FrameRefusal::Length`],
+//! [`FrameRefusal::FreeFormat`]). Its Xing frame is of its frames' own
+//! length and channel mode at no stated bit rate, as LAME writes it,
+//! where the frames hold the tag and are at most 2880 bytes. FFmpeg and
+//! symphonia read no free format stream, and it is reported
+//! ([`Uncarried::FreeFormat`]); mpg123 reads it.
 //!
 //! What is not judged is what a frame says of its own coding: the writer
-//! does not stand in for the encoder. A layer II frame of a bit rate the
-//! standard does not allow its channel mode (ISO/IEC 11172-3, 2.4.2.3),
-//! and a layer I or II frame of the MPEG-2.5 extension, which defines
-//! layer III alone, are taken as any other frame.
+//! does not stand in for the encoder. A layer I or II frame of the
+//! MPEG-2.5 extension, which defines layer III alone, is taken as any
+//! other frame.
 //!
-//! Nor is a stream's length: a stream of one frame is written as any
-//! other, and FFmpeg's demuxer refuses it, with a Xing frame or without —
-//! it looks for two consecutive frames where the audio starts, after the
-//! Xing frame where there is one (`mp3_read_header`,
-//! `libavformat/mp3dec.c` 418–431 in FFmpeg 9.0.1). Apple's decoder reads
-//! both; mpg123 1.33 the one with a Xing frame, and of the one without —
-//! a sink that cannot seek — it decodes nothing.
+//! # What `finish` reports of the stream
+//!
+//! Nor is a stream's length judged: a stream of one frame is written as
+//! any other, and reported ([`Uncarried::ShortStream`]): FFmpeg's demuxer
+//! refuses it, with a Xing frame or without — it looks for two
+//! consecutive frames where the audio starts, after the Xing frame where
+//! there is one (`mp3_read_header`, `libavformat/mp3dec.c` 418–431 in
+//! FFmpeg 9.0.1). mpg123 1.34 decodes the one with a Xing frame, and of
+//! the one without — a sink that cannot seek — nothing.
+//!
+//! A delay and padding stated ([`Writer::set_gapless`]) are held to the
+//! stream at `finish`: more of them than its frames' samples are written
+//! as none and reported ([`Uncarried::GaplessPastStream`]); a padding
+//! below the decoder's own delay of 529 samples is written, and reported
+//! ([`Uncarried::PaddingBelowDecoderDelay`]), as its last samples stay in
+//! the decoder.
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 5 KiB, a [`Head`] about 600 bytes, and neither
+//! A [`Writer`] is about 7 KiB, a [`Head`] about 600 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Nothing here
-//! allocates, so no allocation can fail.
+//! are the caller's own, borrowed until the head is written. Of the 7 KiB,
+//! 2880 bytes are the Xing frame: the longest a free format stream's may
+//! be, twice a stated bit rate's. Nothing here allocates, so no
+//! allocation can fail.
 
 use core::fmt;
 
 use crate::{
   crc,
-  header::{FrameHeader, HeaderRefusal, Layer},
+  header::{ChannelMode, FrameHeader, HeaderRefusal, Layer},
   id3v1::{ID3V1_LEN, Id3v1},
   id3v2::{Head, Id3v2, Id3v2Refusal},
   report::{Report, Uncarried},
@@ -112,6 +138,7 @@ pub struct Options<'a> {
   id3v1: Option<Id3v1<'a>>,
   encoder: Encoder,
   bit_rate: Option<u32>,
+  vbr: bool,
 }
 
 impl<'a> Options<'a> {
@@ -125,6 +152,7 @@ impl<'a> Options<'a> {
       id3v1: None,
       encoder: Encoder::NONE,
       bit_rate: None,
+      vbr: false,
     }
   }
 
@@ -156,6 +184,11 @@ impl<'a> Options<'a> {
   /// The bit rate the encoder states for the stream, in bits a second.
   pub const fn bit_rate(&self) -> Option<u32> {
     self.bit_rate
+  }
+
+  /// Whether the encoder states it coded at a variable bit rate.
+  pub const fn vbr(&self) -> bool {
+    self.vbr
   }
 
   /// Sets whether the sink can seek back (consuming builder).
@@ -221,6 +254,30 @@ impl<'a> Options<'a> {
     self.bit_rate = Some(bit_rate);
     self
   }
+
+  /// States that the encoder coded at a variable bit rate (consuming
+  /// builder): the Xing frame is signed `Xing`, as LAME signs a stream it
+  /// coded so, however its frames' rates fall.
+  ///
+  /// Not stated, the frame is signed by the frames: `Info` — a constant
+  /// bit rate — where every frame, the Xing frame among them, is of one
+  /// bit rate, and `Xing` where any differs. So a variable bit rate
+  /// encoder's stream that came out of one rate — LAME's `-V 2` of
+  /// silence, all of 32 kbit/s, whose tag frame is of 128 — is signed
+  /// `Xing` by the Xing frame's rate, as LAME signs it; and one whose
+  /// frames are all of the Xing frame's own rate is signed `Info`, where
+  /// LAME signs it `Xing`. Readers that take a constant bit rate
+  /// stream's duration from its first frame's rate are right of the
+  /// second either way, as every frame is of that rate. FFmpeg states
+  /// the bit rate of a `Xing` stream by its counts and of an `Info` one
+  /// by its frames, and seeks an `Info` stream by its bytes where it is
+  /// not told to use the table (`libavformat/mp3dec.c` 364, 570–600 in
+  /// FFmpeg 9.0.1): for frames of one rate, the same rate and place.
+  #[must_use]
+  pub const fn with_vbr(mut self) -> Self {
+    self.vbr = true;
+    self
+  }
 }
 
 /// Why a stream was not opened. Nothing of it was yielded.
@@ -237,8 +294,10 @@ pub enum OpenError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum FrameRefusal {
-  /// Fewer bytes than a frame's header.
-  #[error("{len} bytes are fewer than the four of a frame's header")]
+  /// Fewer bytes than a frame's header — or, of a stream's first free
+  /// format frame, than its header, its CRC and its side information,
+  /// which its length is all that states.
+  #[error("{len} bytes are fewer than a frame's header and what must follow it")]
   Truncated {
     /// The bytes handed in.
     len: usize,
@@ -254,16 +313,35 @@ pub enum FrameRefusal {
     /// The frame's.
     offered: Layer,
   },
-  /// A free format frame: its header states no bit rate, so no length to
-  /// check the frame by, and no reader finds its end without searching.
-  #[error("a free format frame, whose header states no length")]
+  /// An MPEG-1 layer II frame of a bit rate the standard does not allow
+  /// its channel mode: 32, 48, 56 or 80 kbit/s in two channels, or 224,
+  /// 256, 320 or 384 kbit/s in one (ISO/IEC 11172-3 2.4.2.3;
+  /// [`FrameHeader::mode_allowed`]). No layer II table of MPEG-1 decodes
+  /// it, and symphonia refuses to open the stream.
+  #[error(
+    "a layer II frame of {bit_rate} bits a second in {mode:?}, which the standard does not allow"
+  )]
+  Mode {
+    /// The frame's bit rate, in bits a second.
+    bit_rate: u32,
+    /// The frame's channel mode.
+    mode: ChannelMode,
+  },
+  /// A free format frame in a stream of the table's bit rates, or a frame
+  /// of the table's in a free format stream. A free format stream is of
+  /// one fixed bit rate (ISO/IEC 11172-3 2.4.2.3), and its readers find
+  /// a frame's end by the length they found its first of.
+  #[error("a frame of free format and one of a stated bit rate in one stream")]
   FreeFormat,
-  /// A frame of another length than its header states: cut short, or
-  /// more than one frame.
-  #[error("{offered} bytes handed in as a frame whose header states {expected}")]
+  /// A frame of another length than its header states, cut short or more
+  /// than one frame — or, in a free format stream, than the stream's
+  /// first frame states: its length, a slot more or less by each frame's
+  /// padding bit.
+  #[error("{offered} bytes handed in as a frame of {expected}")]
   Length {
-    /// The length the header states.
-    expected: u32,
+    /// The length the header states, or the stream's first free format
+    /// frame and this frame's padding bit.
+    expected: u64,
     /// The bytes handed in.
     offered: usize,
   },
@@ -276,6 +354,22 @@ pub enum FrameRefusal {
     first: FrameHeader,
     /// The frame's.
     offered: FrameHeader,
+  },
+  /// A stream's first frame that is an encoder's Xing, Info or VBRI
+  /// frame: a frame of what the encoder counted of its own file, which
+  /// readers take for the stream's account of itself and not for audio,
+  /// where they find it first: FFmpeg looks for `Xing` and `Info` after a
+  /// layer III frame's side information, and for `VBRI` 32 bytes after
+  /// its header (`mp3_parse_info_tag` and `mp3_parse_vbri_tag`,
+  /// `libavformat/mp3dec.c` 181, 305–307, 338 in FFmpeg 9.0.1), and
+  /// mpg123 for the first two. Split from an
+  /// encoder's file, its frames are handed in without it: this writer
+  /// writes its own of the stream it is handed, where it writes one.
+  #[error("the stream's first frame is an encoder's {} frame, not audio", signature.escape_ascii())]
+  XingFrame {
+    /// The four letters found where readers look for them: `Xing`,
+    /// `Info` or `VBRI`.
+    signature: [u8; 4],
   },
   /// The frame would take a stream with a Xing frame past the bytes the
   /// frame counts in 32 bits. The stream as it stands can be finished.
@@ -432,6 +526,20 @@ const fn concatenated_to_ffmpeg(bytes: u64, after: u64) -> bool {
   measured > bytes && measured - bytes > bytes >> 4
 }
 
+/// The four letters of an encoder's Xing, Info or VBRI frame, where
+/// readers look for them in a stream's first frame: `Xing` or `Info`
+/// after a layer III frame's side information, `VBRI` 32 bytes after its
+/// header (see [`FrameRefusal::XingFrame`]); `None` of any other frame.
+fn signature(header: FrameHeader, frame: &[u8]) -> Option<[u8; 4]> {
+  if header.layer() != Layer::III {
+    return None;
+  }
+  let at = |at: usize| frame.get(at..at + 4)?.first_chunk::<4>().copied();
+  at(4 + header.side_info_len())
+    .filter(|found| found == b"Xing" || found == b"Info")
+    .or_else(|| at(4 + 32).filter(|found| found == b"VBRI"))
+}
+
 /// An MPEG audio elementary stream, being written (see
 /// [the module](self)).
 pub struct Writer {
@@ -454,7 +562,12 @@ pub struct Writer {
   /// The frames' bytes.
   audio_len: u64,
   samples: u64,
-  /// Whether two frames differed in bit rate.
+  /// The bytes of each frame of a free format stream but for its padding:
+  /// its first frame's; zero in a stream of the table's bit rates.
+  free_len: u64,
+  /// Whether the Xing frame is signed `Xing`: the options state a
+  /// variable bit rate, or a frame differed in bit rate from the Xing
+  /// frame.
   vbr: bool,
   /// The CRC-16 of the frames, kept only where a Xing frame states it.
   audio_crc: u16,
@@ -533,7 +646,8 @@ impl Writer {
       frames: 0,
       audio_len: 0,
       samples: 0,
-      vbr: false,
+      free_len: 0,
+      vbr: options.vbr,
       audio_crc: 0,
       gapless: None,
       replay_gain: ReplayGain::new(),
@@ -622,10 +736,36 @@ impl Writer {
         offered: header.layer(),
       });
     }
-    let Some(expected) = header.frame_len() else {
-      return Err(FrameRefusal::FreeFormat);
+    if !header.mode_allowed() {
+      return Err(FrameRefusal::Mode {
+        bit_rate: header.bit_rate().unwrap_or(0),
+        mode: header.channel_mode(),
+      });
+    }
+    let expected = match (header.frame_len(), self.first) {
+      (Some(len), first) if first.is_none_or(|first| first.bit_rate_index() != 0) => len as u64,
+      // The stream's first free format frame states the length of every
+      // other: its own, but for its padding.
+      (None, Some(first)) if first.bit_rate_index() == 0 => {
+        self.free_len + header.padding_len() as u64
+      }
+      (None, None) => {
+        let least = 4
+          + 2 * header.is_protected() as usize
+          + if header.layer() == Layer::III {
+            header.side_info_len()
+          } else {
+            0
+          }
+          + header.padding_len() as usize;
+        if frame.len() <= least {
+          return Err(FrameRefusal::Truncated { len: frame.len() });
+        }
+        frame.len() as u64
+      }
+      _ => return Err(FrameRefusal::FreeFormat),
     };
-    if frame.len() as u64 != expected as u64 {
+    if frame.len() as u64 != expected {
       return Err(FrameRefusal::Length {
         expected,
         offered: frame.len(),
@@ -636,7 +776,11 @@ impl Writer {
         first,
         offered: header,
       }),
-      _ => Ok(header),
+      Some(_) => Ok(header),
+      None => match signature(header, frame) {
+        Some(signature) => Err(FrameRefusal::XingFrame { signature }),
+        None => Ok(header),
+      },
     }
   }
 
@@ -646,12 +790,20 @@ impl Writer {
   pub fn frame<'a>(&'a mut self, frame: &'a [u8]) -> Result<Yielded<'a>, FrameRefusal> {
     let header = self.judge(frame)?;
     let opens = self.first.is_none();
+    // A free format stream's frames are of its first's length, but for
+    // their padding.
+    let free_len = match (opens, header.bit_rate_index()) {
+      (true, 0) => frame.len() as u64 - header.padding_len() as u64,
+      _ => self.free_len,
+    };
     // The Xing frame this frame opens the stream with. Every layer III
-    // header has one (the Xing module's law X1).
-    let reserved = if opens && self.reserves {
-      XingFrame::header_for(header, self.bit_rate).and_then(XingFrame::reserve)
-    } else {
-      None
+    // header of a stated bit rate has one (the Xing module's law X1); a
+    // free format stream has one where its frames hold the tag and the
+    // writer holds its frames.
+    let reserved = match (opens && self.reserves, header.bit_rate_index()) {
+      (false, _) => None,
+      (true, 0) => XingFrame::free(header, free_len),
+      (true, _) => XingFrame::header_for(header, self.bit_rate).and_then(XingFrame::reserve),
     };
     if let Some(xing) = reserved.as_ref().or(self.xing.as_ref()) {
       let bytes = (xing.len() as u64)
@@ -666,15 +818,20 @@ impl Writer {
     if opens {
       self.first = Some(header);
       self.xing = reserved;
+      self.free_len = free_len;
       if self.reserves && self.xing.is_none() {
         self.report.push(Uncarried::FrameCount);
         self.report.push(Uncarried::SeekTable);
         self.report.push(Uncarried::AudioChecksum);
       }
+      if header.bit_rate_index() == 0 {
+        self.report.push(Uncarried::FreeFormat);
+      }
     }
     self.vbr |= self
-      .first
-      .is_some_and(|first| first.bit_rate_index() != header.bit_rate_index());
+      .xing
+      .as_ref()
+      .is_some_and(|xing| xing.header().bit_rate_index() != header.bit_rate_index());
     self.frames = self.frames.saturating_add(1);
     self.samples = self.samples.saturating_add(header.samples() as u64);
     self.audio_len = self.audio_len.saturating_add(frame.len() as u64);
@@ -718,6 +875,27 @@ impl Writer {
         // Within 32 bits, both: `frame` refused the frame that would have
         // taken the bytes past them, and no frame is shorter than a byte.
         let bytes = frame.len() as u64 + audio_len;
+        // A delay and padding past the stream are written as none, and
+        // named; a padding no decoder can realise is written, and named.
+        let written = match gapless {
+          Some(gapless) if gapless.delay() as u64 + gapless.padding() as u64 > samples => {
+            report.push(Uncarried::GaplessPastStream {
+              delay: gapless.delay(),
+              padding: gapless.padding(),
+              samples,
+            });
+            Gapless::NONE
+          }
+          Some(gapless) => {
+            if (1..Gapless::DECODER_DELAY).contains(&(gapless.padding() as u32)) {
+              report.push(Uncarried::PaddingBelowDecoderDelay {
+                padding: gapless.padding(),
+              });
+            }
+            gapless
+          }
+          None => Gapless::NONE,
+        };
         frame.fill(&Fields {
           vbr,
           frames: frames as u32,
@@ -725,7 +903,7 @@ impl Writer {
           toc: bag.toc(bytes),
           encoder,
           replay_gain,
-          gapless: gapless.unwrap_or(Gapless::NONE),
+          gapless: written,
           audio_crc,
         });
         len = len.saturating_add(frame.len() as u64);
@@ -745,6 +923,10 @@ impl Writer {
             delay: gapless.delay(),
             padding: gapless.padding(),
           });
+        }
+        // Written, and to mpg123 as good as not.
+        if replay_gain.unheeded_beside(encoder) {
+          report.push(Uncarried::ReplayGainUnheeded);
         }
         Some(Patch {
           offset: head_len,
@@ -771,6 +953,11 @@ impl Writer {
     };
     if id3v1.is_some() {
       len = len.saturating_add(ID3V1_LEN as u64);
+    }
+    // A file FFmpeg opens no stream of, and reads nothing of: of a byte
+    // or more, and fewer than two frames.
+    if frames < 2 && len > 0 {
+      report.push(Uncarried::ShortStream { frames });
     }
     Finished {
       tail: id3v1,

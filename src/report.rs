@@ -109,8 +109,57 @@ pub enum Uncarried {
     /// The bytes the Xing frame counts: its own and the frames'.
     bytes: u32,
   },
+  /// The encoder delay and padding the caller stated, past the stream:
+  /// more samples together than its frames decode to, which no reader
+  /// can trim, and FFmpeg states as a duration below zero. The Xing frame
+  /// holds zeros in their place, as of a stream that states none.
+  GaplessPastStream {
+    /// The delay stated, in samples.
+    delay: u16,
+    /// The padding stated, in samples.
+    padding: u16,
+    /// The samples the stream's frames decode to, of each channel.
+    samples: u64,
+  },
+  /// The end of the audio the caller stated, to every reader: a padding
+  /// below the 529 samples a layer III decoder delays its output by
+  /// ([`Gapless::DECODER_DELAY`](crate::Gapless::DECODER_DELAY)). It is
+  /// written as stated, and the last `529 − padding` samples the delay
+  /// and padding state as audio are still in the decoder when its frames
+  /// run out: FFmpeg and mpg123 decode that many fewer, as no reader
+  /// trims a padding below zero (`mp3dec.c` 264 in FFmpeg 9.0.1).
+  PaddingBelowDecoderDelay {
+    /// The padding stated, in samples.
+    padding: u16,
+  },
   /// The replay gain the caller stated: the LAME extension's.
   ReplayGain,
+  /// The replay gain the caller stated, to mpg123: written, and not
+  /// applied. mpg123 reads the LAME extension only beside an encoder
+  /// string — none is the options' default
+  /// ([`Options::with_encoder`](crate::Options::with_encoder)) — and
+  /// takes a gain of no originator ([`Originator::Unset`](crate::Originator::Unset))
+  /// for a gain not set (`check_lame_tag`, `src/libmpg123/parse.c` 276,
+  /// 368 in mpg123 1.34.1). FFmpeg reads it either way. No reader here
+  /// applies the peak.
+  ReplayGainUnheeded,
+  /// The file, to FFmpeg: of fewer than two frames — one, or none beside
+  /// a tag — which FFmpeg's demuxer opens no stream of: it looks for two
+  /// consecutive frames where the audio starts, after the Xing frame
+  /// where there is one (`mp3_read_header`, `libavformat/mp3dec.c`
+  /// 418–431 in FFmpeg 9.0.1), and reads nothing of the file, its tags
+  /// with it. mpg123 decodes the one frame of a stream with a Xing frame,
+  /// and nothing of one without. A file of no byte reports nothing.
+  ShortStream {
+    /// The stream's frames.
+    frames: u64,
+  },
+  /// The stream, to FFmpeg and symphonia: of free format, which neither
+  /// decodes. FFmpeg opens the file, states its duration by the Xing
+  /// frame where there is one, and decodes no sample of it (`Header
+  /// missing`, FFmpeg 9.0.1); symphonia 0.6.1 refuses to open it. mpg123
+  /// decodes it, from a file or any input it can read ahead of.
+  FreeFormat,
   /// The ID3v2 tag the options held: a layer I or II stream is frames
   /// alone.
   Id3v2,
@@ -166,7 +215,31 @@ impl fmt::Display for Uncarried {
          the ID3v1 tag after a stream of {bytes} bytes makes the file a concatenated one to \
          FFmpeg"
       ),
+      Self::GaplessPastStream {
+        delay,
+        padding,
+        samples,
+      } => write!(
+        f,
+        "the encoder delay of {delay} samples and padding of {padding}, past the {samples} \
+         samples of the stream"
+      ),
+      Self::PaddingBelowDecoderDelay { padding } => write!(
+        f,
+        "the last samples of the audio: a padding of {padding} samples, below the decoder's \
+         delay of 529, leaves them undecoded"
+      ),
       Self::ReplayGain => f.write_str("the replay gain"),
+      Self::ReplayGainUnheeded => f.write_str(
+        "the replay gain, to mpg123: written, beside no encoder string or with no originator",
+      ),
+      Self::ShortStream { frames } => write!(
+        f,
+        "the stream, to FFmpeg: {frames} frames, fewer than the two FFmpeg opens a stream of"
+      ),
+      Self::FreeFormat => {
+        f.write_str("the stream, to FFmpeg and symphonia: free format, which neither decodes")
+      }
       Self::Id3v2 => f.write_str("the ID3v2 tag"),
       Self::Id3v2Unsynchronised => f.write_str(
         "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \

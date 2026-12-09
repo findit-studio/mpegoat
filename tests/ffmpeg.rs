@@ -199,18 +199,26 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// **F2 — the file is the file FFmpeg's muxer writes from the same frames
-/// and tags, but for two things, each named.** For each source and each
+/// and tags, but for three things, each named.** For each source and each
 /// ID3v2 version, FFmpeg's own MP3 — its ID3v2 tag of text frames, its
 /// Xing frame, libmp3lame's frames, its ID3v1 tag — is read apart, and
 /// written again by this crate from those frames, those tag frames, that
 /// encoder string, that bit rate and that delay and padding. Every field
-/// of the two Xing frames is the same: the `Info` or `Xing`, the flags,
-/// the frame and byte counts, the hundred entries of the table of
+/// of the two Xing frames is the same but the two named below: the
+/// flags, the frame and byte counts, the hundred entries of the table of
 /// contents, the encoder, the delay and padding, the music length and
 /// the music CRC; so is the reserved frame's header; and from the Xing
 /// frame's first byte to the ID3v1 tag's last the two files are the same
 /// bytes, but for:
 ///
+/// 0. **the `Info` of a constant bit rate stream whose frames are too
+///    short for the tag.** FFmpeg's Xing frame is then of a higher bit
+///    rate than every audio frame, and FFmpeg signs it `Info`
+///    (`mp3enc.c` 194–220, 400–404): a reader that takes an `Info`
+///    stream's rate from its first frame takes the Xing frame's, and
+///    states a duration as much too short. This crate signs `Info` only
+///    where every frame, the Xing frame among them, is of one rate
+///    ([`Options::with_vbr`]), so its four letters are `Xing`;
 /// 1. **the Xing tag's own CRC.** FFmpeg takes it over the frame's first
 ///    190 bytes (`mp3enc.c` 465), which end at the CRC only where the tag
 ///    lies 36 bytes in — MPEG-1 with two channels — and on every other
@@ -259,16 +267,30 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
       // The tags.
       same_tag(written.id3v2, reference.id3v2, &what);
       assert_eq!(written.id3v1, reference.id3v1, "{what}");
-      // The Xing frame, field by field: all but the tag's CRC.
+      // The Xing frame, field by field: all but the tag's CRC, and the
+      // four letters where the Xing frame is of a higher rate than the
+      // frames of a constant bit rate.
       let mine = written.xing().expect("a Xing frame");
+      let rate = |frame: &[u8]| frame[2] >> 4;
+      let raised = !source.vbr
+        && reference
+          .audio()
+          .iter()
+          .any(|frame| rate(frame) != rate(reference.frames[0]));
+      assert_eq!(&xing.id, if source.vbr { b"Xing" } else { b"Info" });
       assert_eq!(
         &mine.id,
-        if source.vbr { b"Xing" } else { b"Info" },
+        if source.vbr || raised {
+          b"Xing"
+        } else {
+          b"Info"
+        },
         "{what}"
       );
       assert_eq!(
         Xing {
           tag_crc: 0,
+          id: xing.id,
           ..mine.clone()
         },
         Xing {
@@ -318,7 +340,8 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
         assert!(before < 190);
         Some(before..before + 2)
       };
-      let named: Vec<_> = named.into_iter().collect();
+      let signature = raised.then(|| mine.at..mine.at + 4);
+      let named: Vec<_> = signature.into_iter().chain(named).collect();
       let found = differences(
         &ours[written.id3v2.len()..],
         &theirs[reference.id3v2.len()..],

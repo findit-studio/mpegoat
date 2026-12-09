@@ -20,9 +20,10 @@ use std::{
 };
 
 use mpegoat::{
-  Encoder, FrameHeader, Gain, Gapless, Id3v1, Id3v2Version, Layer, Options, ReplayGain,
+  Encoder, FrameHeader, FrameRefusal, Gain, Gapless, Id3v1, Id3v2Version, Layer, Options,
+  ReplayGain, Sink, Uncarried, Writer,
 };
-use support::{ChapterSizes, OwnedFrame, OwnedTag, Parsed, crc16, write};
+use support::{ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, crc16, write};
 
 /// The `lame` CLI, and a directory for what it makes.
 struct Lame {
@@ -75,6 +76,13 @@ impl Lame {
     );
     std::fs::read(made).expect("LAME's file")
   }
+}
+
+/// A WAV file of `seconds` of 16-bit digital silence.
+fn silence(sample_rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
+  let mut wave = wave(sample_rate, channels, seconds);
+  wave[44..].fill(0);
+  wave
 }
 
 /// A WAV file of `seconds` of 16-bit sound: a sweep that is loud and
@@ -220,7 +228,7 @@ const CODINGS: &[Coding] = &[
 /// | the quality | its `-V` and `-q` | zero |
 /// | the revision and method, the lowpass, the encoding flags, the bit rate byte, the misc byte, the preset | the encoder's own settings | zero: a muxer does not know them |
 /// | the tag CRC | — | differs with the bytes it covers; the rule is the same |
-/// | a stream whose frames are too short for the tag | no tag frame | a frame of the next bit rate that holds it |
+/// | a stream whose frames are too short for the tag | no tag frame | a frame of the next bit rate that holds it, signed `Xing` |
 #[test]
 #[ignore = "requires the lame CLI"]
 fn e1_lames_own_xing_frame_field_by_field() {
@@ -304,6 +312,13 @@ fn e1_lames_own_xing_frame_field_by_field() {
       assert_eq!(tag.track_gain >> 10, (1 << 3) | 3, "{what}");
       replay_gain = replay_gain.with_track(gain);
     }
+    // LAME's own tag frame is no audio, and refused as such.
+    let (mut writer, _) = Writer::open(&options).unwrap();
+    assert_eq!(
+      writer.frame(tag_frame).map(|_| ()),
+      Err(FrameRefusal::XingFrame { signature: tag.id }),
+      "{what}"
+    );
     let (written, finished) = write(&options, audio.iter().copied(), |writer| {
       writer.set_gapless(Gapless::new(tag.delay, tag.padding).unwrap());
       writer.set_replay_gain(replay_gain);
@@ -393,7 +408,8 @@ fn e1_lames_own_xing_frame_field_by_field() {
 
   // A stream whose frames are too short for the tag: 144 bytes each, at
   // 16 kbit/s and 8 kHz, and the tag wants 169. LAME writes no tag frame;
-  // this crate, as FFmpeg's muxer, one of the next bit rate that holds it.
+  // this crate, as FFmpeg's muxer, one of the next bit rate that holds it
+  // — signed `Xing`, as the frames are not of its rate.
   let made = lame.encode(
     "short-frames",
     &wave(8_000, 1, 12),
@@ -409,7 +425,7 @@ fn e1_lames_own_xing_frame_field_by_field() {
   );
   let ours = Parsed::read(&written);
   let own = ours.xing().expect("a Xing frame");
-  assert_eq!((ours.frames[0].len(), &own.id), (216, b"Info"));
+  assert_eq!((ours.frames[0].len(), &own.id), (216, b"Xing"));
   assert_eq!(own.frames as usize, theirs.frames.len());
   assert_eq!(own.music_crc, crc16(&made));
   assert!(written[216..] == made[..] && finished.report().is_empty());
@@ -618,4 +634,160 @@ fn e3_lames_own_id3v2_tag_frame_by_frame() {
     respelled >= 6,
     "{respelled} frames of the command line's text"
   );
+}
+
+/// **E4 — LAME's free format frames are carried, and mpg123 decodes them as
+/// it decodes LAME's own file.** `lame --freeformat -b 400` opens its file
+/// with a free format `Info` frame of its frames' own length and channel
+/// mode. Its audio frames, its encoder string and its delay and padding
+/// are handed to the writer, which takes them all; writes a Xing frame
+/// of the same length, whose header mpg123 finds the next frame by, and
+/// the frames as LAME wrote them; and reports the free format. mpg123
+/// decodes this crate's file to the very samples it decodes LAME's to,
+/// the source's and no more. Into a sink that cannot seek the frames are
+/// written alone, the fields of the Xing frame reported, and mpg123
+/// decodes every frame. FFmpeg decodes no sample of any of the three
+/// files: the line the report names.
+#[test]
+#[ignore = "requires the lame, ffmpeg and mpg123 CLIs"]
+fn e4_lames_free_format_frames_are_carried() {
+  let lame = Lame::new();
+  let corpus = Corpus::new();
+  let made = lame.encode(
+    "free",
+    &wave(44_100, 2, 4),
+    &["--freeformat", "-b", "400", "--resample", "44.1"],
+  );
+  let theirs = Parsed::read(&made);
+  let tag = theirs.xing().expect("LAME's free format Info frame");
+  let tag_frame = theirs.frames[0];
+  let tag_header = FrameHeader::parse(*tag_frame.first_chunk().unwrap()).unwrap();
+  assert_eq!((tag_header.bit_rate_index(), &tag.id), (0, b"Info"));
+  let audio = theirs.audio();
+  assert_eq!(tag.frames as usize, audio.len());
+  let options = Options::new(Layer::III).with_encoder(Encoder::new(&tag.encoder).unwrap());
+  let gapless = Gapless::new(tag.delay, tag.padding).unwrap();
+  let (written, finished) = write(&options, audio.iter().copied(), |writer| {
+    writer.set_gapless(gapless)
+  });
+  assert_eq!(finished.report().uncarried(), [Uncarried::FreeFormat]);
+  let ours = Parsed::read(&written);
+  let own = ours.xing().expect("a Xing frame");
+  let own_frame = ours.frames[0];
+  assert_eq!(own_frame.len(), tag_frame.len());
+  let own_header = FrameHeader::parse(*own_frame.first_chunk().unwrap()).unwrap();
+  // mpg123's mask: the sync word, the version, the layer, the bit rate,
+  // the sample rate and the channel mode.
+  assert_eq!(
+    own_header.bits() & 0xFFFE_FCC0,
+    tag_header.bits() & 0xFFFE_FCC0
+  );
+  assert_eq!(
+    (own.id, own.frames, own.bytes, own.delay, own.padding),
+    (tag.id, tag.frames, tag.bytes, tag.delay, tag.padding)
+  );
+  assert!(written[own_frame.len()..] == made[tag_frame.len()..]);
+
+  let ours_path = corpus.put("ours-free.mp3", &written);
+  let theirs_path = corpus.put("lame-free.mp3", &made);
+  let decoded = corpus.mpg123(&[], &ours_path);
+  assert_eq!(decoded.len(), 4 * 44_100 * 2 * 2, "the source's samples");
+  assert!(decoded == corpus.mpg123(&[], &theirs_path));
+
+  let unseekable = options.with_sink(Sink::Unseekable);
+  let (raw, finished) = write(&unseekable, audio.iter().copied(), |writer| {
+    writer.set_gapless(gapless)
+  });
+  assert!(raw == audio.concat());
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::Encoder,
+      Uncarried::FreeFormat,
+      Uncarried::Gapless {
+        delay: gapless.delay(),
+        padding: gapless.padding()
+      },
+    ]
+  );
+  let raw_path = corpus.put("raw-free.mp3", &raw);
+  assert_eq!(
+    corpus.mpg123(&[], &raw_path).len(),
+    audio.len() * 1152 * 2 * 2,
+    "every frame"
+  );
+
+  // FFmpeg: no sample of any.
+  for path in [&ours_path, &theirs_path, &raw_path] {
+    let output = Command::new("ffmpeg")
+      .args(["-hide_banner", "-loglevel", "quiet", "-i"])
+      .arg(path)
+      .args(["-f", "s16le", "-"])
+      .stdin(Stdio::null())
+      .output()
+      .expect("ffmpeg runs");
+    assert!(output.stdout.is_empty(), "{path:?}: FFmpeg decoded some");
+  }
+}
+
+/// **E5 — the Xing frame is signed `Xing` where any frame is of another
+/// rate than it, or where the caller states a variable bit rate; LAME's
+/// own files agree.** LAME's `-V 2` of digital silence is every frame of
+/// 32 kbit/s, and its tag frame of 128, signed `Xing` by LAME's mode.
+/// Written from those frames at LAME's tag frame rate, or at the first
+/// frame's own raised until the tag fits, this crate's Xing frame is of
+/// another rate than every audio frame, and signed `Xing` as LAME's: a
+/// reader that takes an `Info` stream's rate from its first frame —
+/// ExifTool stated such a file 0.53 s long, not 2.04 — takes the counts
+/// instead. LAME's `-b 128` is every frame of the tag frame's own rate,
+/// signed `Info` by both; and `Xing` where the caller says the encoder
+/// coded at a variable bit rate ([`Options::with_vbr`]).
+#[test]
+#[ignore = "requires the lame CLI"]
+fn e5_the_signature_is_by_the_rates_or_the_callers_word() {
+  let lame = Lame::new();
+  let made = lame.encode(
+    "silence",
+    &silence(44_100, 2, 2),
+    &["-V", "2", "--resample", "44.1"],
+  );
+  let theirs = Parsed::read(&made);
+  let tag = theirs.xing().expect("LAME's tag frame");
+  let tag_header = FrameHeader::parse(*theirs.frames[0].first_chunk().unwrap()).unwrap();
+  assert_eq!((&tag.id, tag_header.bit_rate()), (b"Xing", Some(128_000)));
+  let audio = theirs.audio();
+  assert!(
+    audio.iter().all(|frame| frame[2] >> 4 == 1),
+    "32 kbit/s, every one"
+  );
+  for options in [
+    Options::new(Layer::III).with_bit_rate(128_000),
+    Options::new(Layer::III),
+  ] {
+    let (written, _) = write(&options, audio.iter().copied(), |_| {});
+    let ours = Parsed::read(&written);
+    assert_ne!(ours.frames[0][2] >> 4, 1, "the Xing frame holds the tag");
+    assert_eq!(&ours.xing().unwrap().id, b"Xing");
+  }
+
+  let made = lame.encode(
+    "constant",
+    &wave(44_100, 2, 2),
+    &["-b", "128", "--resample", "44.1"],
+  );
+  let theirs = Parsed::read(&made);
+  assert_eq!(&theirs.xing().unwrap().id, b"Info");
+  let audio = theirs.audio();
+  for (options, signature) in [
+    (Options::new(Layer::III), b"Info"),
+    (Options::new(Layer::III).with_vbr(), b"Xing"),
+  ] {
+    let (written, _) = write(&options, audio.iter().copied(), |_| {});
+    let ours = Parsed::read(&written);
+    assert_eq!(ours.frames[0].len(), theirs.frames[0].len());
+    assert_eq!(&ours.xing().unwrap().id, signature);
+  }
 }

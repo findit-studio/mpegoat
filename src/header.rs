@@ -10,6 +10,13 @@
 //! FFmpeg 9.0.1), in its order. What it reads it keeps as the 32 bits it
 //! was handed, so a header parsed and written again is the same header.
 //!
+//! It is a reader of headers, as permissive as FFmpeg's: it reads every
+//! header FFmpeg's decoder reads. The standard says more of a header than
+//! those five checks do: ISO/IEC 11172-3 allows an MPEG-1 layer II frame
+//! only some bit rates in each channel mode (2.4.2.3), which
+//! [`FrameHeader::mode_allowed`] answers, and which the writer holds a
+//! frame to ([`FrameRefusal::Mode`](crate::FrameRefusal::Mode)).
+//!
 //! | bits | field |
 //! |---|---|
 //! | 31–21 | the sync word, eleven set bits |
@@ -113,13 +120,16 @@ pub enum HeaderRefusal {
   SampleRate,
 }
 
-/// A frame header no decoder would refuse for its four bytes alone, kept
-/// as the 32 bits it was read from.
+/// A frame header FFmpeg's decoder reads, kept as the 32 bits it was read
+/// from.
 ///
-/// A header of the free format — bit rate index `0000` — is one: its
-/// frame's length is the encoder's to keep constant, and the header does
-/// not state it ([`Self::frame_len`] answers `None`). A reserved emphasis
-/// (`10`) is one too, as it is to FFmpeg's reader.
+/// It is not every reader's: symphonia refuses a layer II header of a bit
+/// rate the standard does not allow its channel mode
+/// ([`Self::mode_allowed`]), and a free format header. A header of the
+/// free format — bit rate index `0000` — is one here: its frame's length
+/// is the encoder's to keep constant, and the header does not state it
+/// ([`Self::frame_len`] answers `None`). A reserved emphasis (`10`) is one
+/// too, as it is to FFmpeg's reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameHeader(u32);
 
@@ -252,9 +262,48 @@ impl FrameHeader {
     }
   }
 
+  /// Whether the standard allows the frame's bit rate in its channel
+  /// mode. Every frame but one of MPEG-1's layer II is allowed every bit
+  /// rate in every mode; an MPEG-1 layer II frame of 32, 48, 56 or
+  /// 80 kbit/s only in one channel, and of 224, 256, 320 or 384 kbit/s
+  /// only in two (ISO/IEC 11172-3 2.4.2.3, the table of allowed modes). A
+  /// free format frame is allowed every mode.
+  ///
+  /// The rule follows from how layer II is decoded: MPEG-1 picks the bit
+  /// allocation table by the bit rate per channel, and has none for those
+  /// eight; the lower sampling frequencies have one table for every bit
+  /// rate and mode (ISO/IEC 13818-3's; `II_select_table`,
+  /// `src/libmpg123/layer2.c` 294–320 in mpg123 1.34.1). symphonia 0.6.1
+  /// holds those of MPEG-2 and 2.5 to the same eight rates
+  /// (`parse_frame_header`, `symphonia-bundle-mp3` `header.rs` 180–192),
+  /// which no standard asks.
+  pub const fn mode_allowed(self) -> bool {
+    if !matches!((self.version(), self.layer()), (Version::Mpeg1, Layer::II)) {
+      return true;
+    }
+    let mono = self.channels() == 1;
+    match self.bit_rate_index() {
+      // 32, 48, 56 and 80 kbit/s.
+      1 | 2 | 3 | 5 => mono,
+      // 224, 256, 320 and 384 kbit/s.
+      11..=14 => !mono,
+      _ => true,
+    }
+  }
+
   /// Whether the frame holds one slot more than its bit rate gives.
   pub const fn has_padding(self) -> bool {
     self.0 & (1 << 9) != 0
+  }
+
+  /// The bytes the padding bit adds to the frame: a slot, of four bytes
+  /// in layer I and of one in the others; zero where the bit is clear.
+  pub const fn padding_len(self) -> u32 {
+    match (self.has_padding(), self.layer()) {
+      (false, _) => 0,
+      (true, Layer::I) => 4,
+      (true, _) => 1,
+    }
   }
 
   /// The channel mode.
@@ -341,6 +390,7 @@ mod tests {
     mode: ChannelMode,
     samples: u32,
     frame_len: Option<u32>,
+    mode_allowed: bool,
   }
 
   fn stated(bits: u32) -> Result<Stated, HeaderRefusal> {
@@ -412,6 +462,19 @@ mod tests {
       let slots = samples as u64 * bit_rate as u64 / (8 * slot * sample_rate as u64);
       (slots as u32 + padding as u32) * slot as u32
     });
+    let mode = match field(6, 2) {
+      0 => ChannelMode::Stereo,
+      1 => ChannelMode::JointStereo,
+      2 => ChannelMode::DualChannel,
+      _ => ChannelMode::Mono,
+    };
+    // ISO/IEC 11172-3 2.4.2.3, the allowed modes of layer II: of MPEG-1's
+    // alone, by the rate in kilobits a second.
+    let mode_allowed = match (version, layer, bit_rate.map(|rate| rate / 1000)) {
+      (Version::Mpeg1, Layer::II, Some(32 | 48 | 56 | 80)) => mode == ChannelMode::Mono,
+      (Version::Mpeg1, Layer::II, Some(224 | 256 | 320 | 384)) => mode != ChannelMode::Mono,
+      _ => true,
+    };
     Ok(Stated {
       version,
       layer,
@@ -419,14 +482,10 @@ mod tests {
       bit_rate,
       sample_rate,
       padding,
-      mode: match field(6, 2) {
-        0 => ChannelMode::Stereo,
-        1 => ChannelMode::JointStereo,
-        2 => ChannelMode::DualChannel,
-        _ => ChannelMode::Mono,
-      },
+      mode,
       samples,
       frame_len,
+      mode_allowed,
     })
   }
 
@@ -447,6 +506,7 @@ mod tests {
           mode: header.channel_mode(),
           samples: header.samples(),
           frame_len: header.frame_len(),
+          mode_allowed: header.mode_allowed(),
         };
         assert_eq!(found, expected, "{bits:#010X}");
         assert_eq!(
@@ -496,23 +556,30 @@ mod tests {
   /// afresh, a frame's length taken from its samples and its bit rate —
   /// for each of the 2²¹ headers that open with the sync word (a spread of
   /// them under Miri): the version, the layer, the protection, the bit
-  /// rate, the sample rate, the padding, the channel mode, the samples
-  /// and the frame's length are the standard's, the bits are handed back
-  /// as they were read, and a header the standard has no reading of is
-  /// refused by the name of its first such field.
+  /// rate, the sample rate, the padding, the channel mode, the samples,
+  /// the frame's length and whether the standard allows its bit rate in
+  /// its mode are the standard's, the bits are handed back as they were
+  /// read, and a header the standard has no reading of is refused by the
+  /// name of its first such field.
   #[test]
   fn h4_every_header_is_the_standards() {
     let step = if cfg!(miri) { 4099 } else { 1 };
-    let mut accepted = 0u32;
+    let (mut accepted, mut disallowed) = (0u32, 0u32);
     for low in (0..1u32 << 21).step_by(step) {
       let bits = 0xFFE0_0000 | low;
       held(bits);
-      accepted += FrameHeader::from_bits(bits).is_ok() as u32;
+      let read = FrameHeader::from_bits(bits);
+      accepted += read.is_ok() as u32;
+      disallowed += read.is_ok_and(|header| !header.mode_allowed()) as u32;
     }
     if !cfg!(miri) {
       // Three versions, three layers, fifteen bit rates, three sample
       // rates, and the eleven bits nothing is refused for.
       assert_eq!(accepted, (3 * 3 * 15 * 3) << 11);
+      // Of MPEG-1's layer II, at each of its three sample rates: four rates
+      // in three modes of two channels, four in the mode of one — and the
+      // nine bits besides the version, layer, bit rate, sample rate and mode.
+      assert_eq!(disallowed, (3 * (4 * 3 + 4)) << 9);
     }
   }
 

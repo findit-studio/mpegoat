@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the tools the `#[ignore]`d laws hold this crate's files against:
 # the `lame` CLI and libmp3lame, then the `ffmpeg` and `ffprobe` CLIs over
-# that libmp3lame, into one prefix.
+# that libmp3lame, and the `mpg123` CLI, into one prefix.
 #
 # The laws compare bytes with what these tools write, so the versions are
 # part of the laws. A package manager's FFmpeg moves with every release,
@@ -32,6 +32,14 @@ FFMPEG_VERSION="9.0.1"
 # The release tarball's SHA-256, as Homebrew's `ffmpeg` 9.0.1 formula
 # records it.
 FFMPEG_SHA256="cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635"
+
+# The decoder the laws read back with beside FFmpeg: the one most players
+# on Linux decode MP3 with, and the reader whose rules for the LAME tag
+# and for free format differ from FFmpeg's.
+MPG123_VERSION="1.34.1"
+# The release tarball's SHA-256, as Homebrew's `mpg123` 1.34.1 formula
+# records it.
+MPG123_SHA256="e96ff1978a60511fa2e23c06bcd056d81f57e2a11de7d3dcbbaca71975fcb0ad"
 
 # Fails unless the file `$2` has the SHA-256 `$1`.
 check() {
@@ -118,7 +126,30 @@ tar -xJf "$work/ffmpeg.tar.xz" -C "$work"
   make install
 )
 
+curl -fsSL --retry 3 \
+  "https://www.mpg123.de/download/mpg123-${MPG123_VERSION}.tar.bz2" \
+  -o "$work/mpg123.tar.bz2"
+check "$MPG123_SHA256" "$work/mpg123.tar.bz2"
+tar -xjf "$work/mpg123.tar.bz2" -C "$work"
+(
+  cd "$work/mpg123-${MPG123_VERSION}"
+  # The laws decode to standard output (`-s`) and play nothing: no audio
+  # output module is looked for, and the program is linked against its
+  # own static library, so the prefix depends on nothing outside itself.
+  ./configure \
+    --prefix="$PREFIX" \
+    --disable-shared \
+    --enable-static \
+    --with-audio=dummy \
+    --with-default-audio=dummy \
+    --disable-network \
+    --disable-dependency-tracking
+  make -j"$jobs"
+  make install
+)
+
 "$PREFIX/bin/lame" --version | head -n 1
 "$PREFIX/bin/ffmpeg" -hide_banner -version | head -n 1
 "$PREFIX/bin/ffprobe" -hide_banner -version | head -n 1
 "$PREFIX/bin/ffmpeg" -hide_banner -encoders | grep libmp3lame
+"$PREFIX/bin/mpg123" --version

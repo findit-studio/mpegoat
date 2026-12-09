@@ -25,7 +25,9 @@ use support::{Parsed, filled, header, write};
 fn frames(layer: Layer, count: u64) -> Vec<Vec<u8>> {
   (0..count)
     .map(|index| {
-      let rate = 3 + (index % 9) as u32;
+      // 96 to 320 kbit/s in layer III, to 384 in layer II: rates every
+      // layer allows two channels (ISO/IEC 11172-3 2.4.2.3).
+      let rate = 6 + (index % 9) as u32;
       filled(
         header(
           Version::Mpeg1,

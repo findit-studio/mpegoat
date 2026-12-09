@@ -46,6 +46,7 @@
 //! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | the header and zeros: a silent frame | a stream cut short before its patch states no count it does not have |
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
+//! | a first packet's skip below 529 samples | a delay of zero (372) | refused by name ([`LameRefusal::Skip`]) | the tag counts the delay from the decoder's 529, and readers drop `delay + 529`: written as zero, it drops audio the packet kept |
 //! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]) | the same |
 //! | a replay gain's originator | none: the three bits are left zero (436–448) | determined automatically, `011`, as LAME writes it (`VbrTag.c` 688 in LAME 4.0), unless the caller says otherwise ([`Originator`]) | zero is the format's word for a gain not set, and mpg123 so takes it: a gain written FFmpeg's way is one it does not apply |
 //! | a last packet that states no discard | a padding of zero (374) | [`Gapless::from_skip_samples`] is told a discard, and makes a padding of 529 of a discard of zero | a function of two numbers is not told that one of them was missing. FFmpeg, mpg123 and LAME's decoder trim the same either way (`mp3dec.c` 264); Apple's decoder takes the padding as it is written, and decodes 529 samples more of a file that states zero |
@@ -87,9 +88,13 @@ pub const BAGS: usize = 400;
 /// (`XING_SIZE`, `mp3enc.c` 98).
 pub(crate) const TAG_LEN: usize = 156;
 
-/// The longest layer III frame without padding: 1440 bytes, of 320 kbit/s
-/// at 32 kHz, and of 160 kbit/s at 8 kHz.
-pub(crate) const FRAME_LEN_MAX: usize = 1440;
+/// The longest Xing frame this crate writes: 2880 bytes, the frame of a
+/// free format stream of 640 kbit/s at 32 kHz — LAME's highest free
+/// format rate at its lowest MPEG-1 sample rate, and the longest tag
+/// frame LAME writes. A frame of the table's bit rates is at most half
+/// of it: 1440 bytes, of 320 kbit/s at 32 kHz, and of 160 kbit/s at
+/// 8 kHz.
+pub(crate) const FRAME_LEN_MAX: usize = 2880;
 
 /// Why a value of the LAME extension was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
@@ -105,6 +110,19 @@ pub enum LameRefusal {
   #[error("an encoder delay of {samples} samples is past the 4095 the LAME tag holds")]
   Delay {
     /// The samples offered.
+    samples: u32,
+  },
+  /// A first packet's skip below the decoder's own 529 samples, which
+  /// the tag cannot state: its delay counts the samples past those 529,
+  /// and every reader drops `delay + 529` (see [`Gapless`]). FFmpeg's
+  /// muxer writes a delay of zero for it, and its readers drop
+  /// `529 − samples` samples of audio more than the packet skipped.
+  #[error(
+    "a skip of {samples} samples is below the 529 of the decoder's delay, which the LAME tag \
+     counts from"
+  )]
+  Skip {
+    /// The samples the first packet skips.
     samples: u32,
   },
   /// An encoder padding past the twelve bits the tag holds.
@@ -302,7 +320,9 @@ impl Gapless {
   /// The delay and padding FFmpeg's muxer makes of the samples a stream's
   /// first packet skips and its last discards, the decoder's delay taken
   /// out of the one and put into the other (`mp3enc.c` 369–375); each
-  /// refused past 4095, where FFmpeg clamps.
+  /// refused past 4095, where FFmpeg clamps, and a skip refused below
+  /// 529 ([`LameRefusal::Skip`]), where FFmpeg writes a delay of zero and
+  /// its readers drop more than was skipped.
   ///
   /// A `discard` of zero is a last packet that says it discards nothing,
   /// and makes a padding of 529. FFmpeg's muxer writes a padding of zero
@@ -313,8 +333,14 @@ impl Gapless {
   /// never below zero (`mp3dec.c` 264); Apple's decoder takes the padding
   /// as it is written, and decodes 529 samples more of the file that
   /// states zero.
+  ///
+  /// The last packet's discard is known only at the last packet, after
+  /// the first was written: the writer takes the last delay and padding
+  /// stated before `finish` ([`Writer::set_gapless`](crate::Writer::set_gapless)).
   pub const fn from_skip_samples(skip: u32, discard: u32) -> Result<Self, LameRefusal> {
-    let delay = skip.saturating_sub(Self::DECODER_DELAY);
+    let Some(delay) = skip.checked_sub(Self::DECODER_DELAY) else {
+      return Err(LameRefusal::Skip { samples: skip });
+    };
     // Past `u32` it is past the field as well: the sum saturates and is
     // refused.
     let padding = discard.saturating_add(Self::DECODER_DELAY);
@@ -507,6 +533,20 @@ impl ReplayGain {
   pub const fn is_empty(&self) -> bool {
     self.peak == 0 && self.track.is_none() && self.album.is_none()
   }
+
+  /// Whether mpg123 leaves a gain of it unapplied, written beside
+  /// `encoder`: every gain beside no string, as mpg123 reads the LAME
+  /// extension only beside one, and a gain of no originator beside any
+  /// (`check_lame_tag`, `src/libmpg123/parse.c` 276, 368 in mpg123
+  /// 1.34.1). The peak no reader here applies, so it is not counted.
+  pub(crate) fn unheeded_beside(&self, encoder: Encoder) -> bool {
+    let mut gains = self.track.into_iter().chain(self.album);
+    if encoder.as_bytes()[0] == 0 {
+      gains.next().is_some()
+    } else {
+      gains.any(|gain| gain.originator == Originator::Unset)
+    }
+  }
 }
 
 /// The bag the table of contents is made from: at most [`BAGS`] byte
@@ -576,7 +616,8 @@ impl Bag {
 /// What the Xing frame states of a finished stream.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Fields {
-  /// Whether two frames differ in bit rate: `Xing`, else `Info`.
+  /// Whether the frame is signed `Xing`, for a variable bit rate; else
+  /// `Info`.
   pub(crate) vbr: bool,
   /// The audio frames.
   pub(crate) frames: u32,
@@ -598,6 +639,8 @@ pub(crate) struct Fields {
 /// frame, filled in once the stream is whole.
 #[derive(Debug, Clone)]
 pub(crate) struct XingFrame {
+  /// The frame's header, which its first four bytes are.
+  header: FrameHeader,
   bytes: [u8; FRAME_LEN_MAX],
   /// The frame's length.
   len: usize,
@@ -619,6 +662,10 @@ impl XingFrame {
 
   /// The channel mode of one channel.
   const MONO: u32 = 3 << 6;
+
+  /// The channel mode's two bits, which a free format stream's Xing frame
+  /// keeps ([`Self::free`]).
+  const MODE_BITS: u32 = 3 << 6;
 
   /// The header of the Xing frame of the stream `first` opens: of its
   /// version, sample rate and channel count, at the lowest bit rate that
@@ -647,14 +694,49 @@ impl XingFrame {
 
   /// The frame reserved: `header` and zeros — a silent frame.
   pub(crate) fn reserve(header: FrameHeader) -> Option<Self> {
-    let len = header.frame_len()? as usize;
+    Self::reserve_len(header, header.frame_len()? as u64)
+  }
+
+  /// The Xing frame of the free format stream `first` opens, whose frames
+  /// are `len` bytes but for their padding: of `first`'s version, sample
+  /// rate and channel mode, unprotected, at no stated bit rate, and `len`
+  /// bytes long — the frame LAME writes of a free format stream
+  /// (`--freeformat`, LAME 4.0). `None` where no such frame holds the tag,
+  /// or is longer than [`FRAME_LEN_MAX`].
+  ///
+  /// A reader finds a free format frame's length once, from the first
+  /// frame's header to the next of the same version, layer, bit rate
+  /// index, sample rate and channel mode (`guess_freeformat_framesize`
+  /// and `HDR_SAMEMASK`, `src/libmpg123/parse.c` 737–766 and
+  /// `mpeghead.h` 81 in mpg123 1.34.1), and takes every frame after it
+  /// for that long, and a slot more where padded. So the Xing frame
+  /// keeps the channel mode's two bits, unlike a Xing frame of a stated
+  /// bit rate, and is unpadded and of the frames' own length.
+  pub(crate) fn free(first: FrameHeader, len: u64) -> Option<Self> {
+    let base = first.bits() & (Self::KEPT | Self::MODE_BITS);
+    let header = FrameHeader::from_bits(base | Self::LAYER3_UNPROTECTED).ok()?;
+    Self::reserve_len(header, len)
+  }
+
+  /// The frame reserved, of `header` and `len` bytes.
+  fn reserve_len(header: FrameHeader, len: u64) -> Option<Self> {
     let tag_at = 4 + header.side_info_len();
-    if len > FRAME_LEN_MAX || tag_at + TAG_LEN > len {
+    if len > FRAME_LEN_MAX as u64 || ((tag_at + TAG_LEN) as u64) > len {
       return None;
     }
     let mut bytes = [0u8; FRAME_LEN_MAX];
     bytes[..4].copy_from_slice(&header.to_bytes());
-    Some(Self { bytes, len, tag_at })
+    Some(Self {
+      header,
+      bytes,
+      len: len as usize,
+      tag_at,
+    })
+  }
+
+  /// The frame's header.
+  pub(crate) const fn header(&self) -> FrameHeader {
+    self.header
   }
 
   /// The frame's bytes: as reserved, or as filled.
@@ -938,14 +1020,33 @@ mod tests {
       Err(LameRefusal::Padding { samples: 4096 })
     );
     // FFmpeg's skip samples: the decoder's 529 out of the one, into the
-    // other, neither below zero.
+    // other; a skip below 529 refused, as no delay states it, and each
+    // boundary taken whole.
     assert_eq!(
       Gapless::from_skip_samples(1105, 671),
       Gapless::new(576, 1_200)
     );
-    assert_eq!(Gapless::from_skip_samples(100, 0), Gapless::new(0, 529));
+    assert_eq!(Gapless::from_skip_samples(529, 0), Gapless::new(0, 529));
+    for skip in [0, 100, 528] {
+      assert_eq!(
+        Gapless::from_skip_samples(skip, 0),
+        Err(LameRefusal::Skip { samples: skip })
+      );
+    }
     assert_eq!(
-      Gapless::from_skip_samples(0, u32::MAX),
+      Gapless::from_skip_samples(529 + 4095, 4095 - 529),
+      Gapless::new(4095, 4095)
+    );
+    assert_eq!(
+      Gapless::from_skip_samples(529 + 4096, 0),
+      Err(LameRefusal::Delay { samples: 4096 })
+    );
+    assert_eq!(
+      Gapless::from_skip_samples(529, 4095 - 528),
+      Err(LameRefusal::Padding { samples: 4096 })
+    );
+    assert_eq!(
+      Gapless::from_skip_samples(529, u32::MAX),
       Err(LameRefusal::Padding { samples: u32::MAX })
     );
 
