@@ -284,10 +284,11 @@ fn r2_the_tags_crc_is_the_one_a_reader_checks() {
 /// length.** For each of the corpus's sources, the stream written from
 /// libmp3lame's frames with the delay and padding FFmpeg's muxer wrote is
 /// read by symphonia as the source's samples, no more and no fewer.
-/// Skipped where the `ffmpeg` CLI is not installed.
+/// `#[ignore]`d, for the `ffmpeg` CLI may not be installed.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn r3_an_independent_demuxer_hears_the_sources_length() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   for source in SOURCES {
     let reference = corpus.reference(source, "reference.mp3", &[]);
     let reference = Parsed::read(&reference);

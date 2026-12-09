@@ -607,13 +607,18 @@ pub struct Corpus {
 }
 
 impl Corpus {
-  /// The corpus, or `None` — and the law that asked skips — where the
-  /// `ffmpeg` and `ffprobe` CLIs are not installed, or have no MP3
-  /// encoder, or cannot run at all (Miri).
-  pub fn new() -> Option<Self> {
-    if cfg!(miri) {
-      return None;
-    }
+  /// The corpus.
+  ///
+  /// A law that asks for it is `#[ignore]`d, for the tools may not be
+  /// installed: it is counted as ignored where it is not asked for, and
+  /// where it is asked for (`cargo test -- --include-ignored`) it runs or
+  /// fails. It never passes without running.
+  ///
+  /// # Panics
+  ///
+  /// Where the `ffmpeg` and `ffprobe` CLIs are not installed, or have no
+  /// libmp3lame.
+  pub fn new() -> Self {
     let runs = |tool: &str, args: &[&str]| {
       Command::new(tool)
         .args(args)
@@ -628,13 +633,12 @@ impl Corpus {
     let probe = runs("ffprobe", &["-version"]);
     match (encoders, probe) {
       (Some(encoders), Some(_)) if encoders.contains("libmp3lame") => {}
-      _ => {
-        eprintln!("skipped: no ffmpeg CLI with libmp3lame, or no ffprobe");
-        return None;
-      }
+      (None, _) => panic!("this law requires the ffmpeg CLI, and it does not run"),
+      (_, None) => panic!("this law requires the ffprobe CLI, and it does not run"),
+      _ => panic!("this law requires an ffmpeg CLI built with libmp3lame"),
     }
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
-    Some(Self { dir })
+    Self { dir }
   }
 
   /// The path of the file `name` in the corpus.

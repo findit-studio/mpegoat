@@ -121,6 +121,17 @@ The CRC-16 of the audio is folded with the carry-less multiply where the CPU has
 
 The stream is what FFmpeg's MP3 muxer writes of the same frames, and what LAME writes around its own: the tests compare the files field by field, and name each deliberate difference — the Xing tag's CRC follows LAME's rule (FFmpeg's fails its own reader's check on anything but MPEG-1 stereo), a text frame's last string has no terminator (as the format says, and as LAME writes it), a chapter frame's size in an ID3v2.4 tag is synchsafe. Each is laid out in the module it belongs to.
 
+
+## Tests
+
+`cargo test` runs the laws that need nothing but Rust. The laws that hold the writer's files against FFmpeg's and LAME's own need the `ffmpeg` and `ffprobe` programs, built with libmp3lame, and the `lame` program on `PATH`. A machine may have none of them, so these laws are `#[ignore]`d — counted as ignored on the result line, never passed without running — and asked for by name:
+
+```sh
+cargo test -- --include-ignored
+```
+
+Asked for, a law whose tool does not run fails, and says which. The laws compare bytes with what the tools write, so the tools' versions are part of them: FFmpeg 9.0 and LAME 4.0, which `ci/tools.sh` builds from the release tarballs, pinned by checksum, and which CI runs every law against.
+
 ## MSRV
 
 Rust 1.95.

@@ -4,8 +4,10 @@
 //!
 //! LAME is the encoder the LAME extension is named for, and its files
 //! are what the rules this crate writes by were read from. The files
-//! here are made at run time by the `lame` CLI, from a signal made here;
-//! where the CLI is not installed the laws skip, and say so.
+//! here are made at run time by the `lame` CLI, from a signal made here.
+//! The CLI may not be installed, so every law here is `#[ignore]`d: it
+//! is counted as ignored where it is not asked for, and where it is asked
+//! for (`cargo test -- --include-ignored`) it runs or fails.
 
 #![cfg(not(miri))]
 
@@ -28,9 +30,13 @@ struct Lame {
 }
 
 impl Lame {
-  /// The CLI, or `None` — and the law that asked skips — where it is not
-  /// installed.
-  fn new() -> Option<Self> {
+  /// The CLI.
+  ///
+  /// # Panics
+  ///
+  /// Where it is not installed: a law that asks for it never passes
+  /// without running.
+  fn new() -> Self {
     let runs = Command::new("lame")
       .arg("--version")
       .stdin(Stdio::null())
@@ -38,12 +44,9 @@ impl Lame {
       .stderr(Stdio::null())
       .status()
       .is_ok_and(|status| status.success());
-    if !runs {
-      eprintln!("skipped: no lame CLI");
-      return None;
-    }
+    assert!(runs, "this law requires the lame CLI, and it does not run");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
-    Some(Self { dir })
+    Self { dir }
   }
 
   /// Writes `bytes` as the file `name`, and answers its path.
@@ -220,8 +223,9 @@ const CODINGS: &[Coding] = &[
 /// | the tag CRC | — | differs with the bytes it covers; the rule is the same |
 /// | a stream whose frames are too short for the tag | no tag frame | a frame of the next bit rate that holds it |
 #[test]
+#[ignore = "requires the lame CLI"]
 fn e1_lames_own_xing_frame_field_by_field() {
-  let Some(lame) = Lame::new() else { return };
+  let lame = Lame::new();
   let mut halved = false;
   for coding in CODINGS {
     let what = coding.name;
@@ -418,8 +422,9 @@ fn e1_lames_own_xing_frame_field_by_field() {
 /// comment has all thirty; fields past thirty bytes, cut at thirty; and a
 /// tag of no field but a title — its genre 255, its year zeros.
 #[test]
+#[ignore = "requires the lame CLI"]
 fn e2_lames_own_id3v1_tag_byte_for_byte() {
-  let Some(lame) = Lame::new() else { return };
+  let lame = Lame::new();
   let sound = wave(44_100, 2, 1);
   let long = "A title that is longer than the thirty bytes a field holds";
   let thirty = "A comment of thirty bytes, yes";
@@ -516,8 +521,9 @@ fn lying(tag: &[u8]) -> Vec<(&[u8], &[u8])> {
 /// muxer does — so those frames hold the same text in one byte a
 /// character, not two and a byte order mark.
 #[test]
+#[ignore = "requires the lame CLI"]
 fn e3_lames_own_id3v2_tag_frame_by_frame() {
-  let Some(lame) = Lame::new() else { return };
+  let lame = Lame::new();
   let art = [
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9,
     0xFF, 0x00, 0xFF, 0xE0, 0x80,

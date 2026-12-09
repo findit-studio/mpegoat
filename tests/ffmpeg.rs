@@ -3,8 +3,11 @@
 //! for the differences each law names.
 //!
 //! Every law here takes its frames from libmp3lame through the `ffmpeg`
-//! CLI at run time, and skips where the CLI is not installed
-//! ([`Corpus::new`]).
+//! CLI at run time. The CLI may not be installed, so every law here is
+//! `#[ignore]`d: it is counted as ignored where it is not asked for, and
+//! where it is asked for (`cargo test -- --include-ignored`) it runs or
+//! fails ([`Corpus::new`]). The laws were written against FFmpeg 9.0,
+//! which is the one CI builds (`ci/tools.sh`).
 
 // The CLIs cannot be run under Miri.
 #![cfg(not(miri))]
@@ -69,8 +72,9 @@ fn rewrite(reference: &Parsed<'_>, options: &Options<'_>) -> Vec<u8> {
 /// file to the samples of the source, no more and no fewer, and to the
 /// very samples it decodes its own muxer's file to.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f1_ffmpegs_demuxer_reads_back_what_was_written() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   for source in SOURCES {
     let reference = corpus.reference(source, "reference.mp3", &[]);
     let reference = Parsed::read(&reference);
@@ -220,8 +224,9 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 ///    (`id3v2enc.c` 62–72), which the format ends with the frame
 ///    ([`mpegoat::id3v2`]).
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   for source in SOURCES {
     for version in ["3", "4"] {
       let mut more = METADATA.to_vec();
@@ -376,8 +381,9 @@ title=End
 /// version 2.4 frame. (And a text frame's last terminator, law F2: a
 /// chapter's own text frames are text frames.)
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f3_the_pictures_and_chapters_are_ffmpegs() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   let picture = cover(&corpus);
   assert!(picture.len() > 4 * mpegoat::Head::BUFFER);
   let source = &SOURCES[0];
@@ -516,8 +522,9 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
 /// loses a frame's end to every zero put in. The `id3` crate reads such
 /// a tag as the format says (the laws in `tests/readers.rs`).
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f4_ffmpegs_demuxer_reads_back_the_tags() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   let picture = cover(&corpus);
   let source = &SOURCES[0];
   let reference = corpus.reference(source, "reference.mp3", &[]);
@@ -653,8 +660,9 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
 /// asked for. The table is FFmpeg's entry for entry (law F2), so FFmpeg
 /// lands in its own muxer's file on the same frame.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   let source = SOURCES
     .iter()
     .find(|source| source.vbr)
@@ -726,8 +734,9 @@ fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
 /// missing frame would have held. FFmpeg's
 /// demuxer still reads every frame back.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   for source in [&SOURCES[0], &SOURCES[1]] {
     let mut args = vec!["-f", "lavfi", "-i", source.signal];
     args.extend_from_slice(METADATA);
@@ -794,8 +803,9 @@ fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
 /// them; tags offered to such a stream are reported, not written; and
 /// FFmpeg's demuxer reads the frames back as layer II.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   for (rate, coding) in [
     ("44100", ["-ac", "2", "-b:a", "192k"]),
     ("24000", ["-ac", "1", "-b:a", "64k"]),
@@ -839,8 +849,9 @@ fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
 /// layer I encoder, so the frames are silence made by hand; its demuxer
 /// counts them, and names the codec.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   // MPEG-1 layer I at 192 kbit/s and 44.1 kHz, padded every other frame.
   let frames: Vec<Vec<u8>> = (0..200)
     .map(|index| {
@@ -875,8 +886,9 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
 
 /// The sources are told apart by what the laws need of them.
 #[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn the_sources_meet_every_place_a_xing_tag_lies_at() {
-  let Some(corpus) = Corpus::new() else { return };
+  let corpus = Corpus::new();
   let mut places: Vec<usize> = SOURCES
     .iter()
     .map(|source: &Source| {

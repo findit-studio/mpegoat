@@ -161,6 +161,81 @@ jobs:
     - name: Run test
       run: cargo hack test --feature-powerset --exclude-no-default-features --exclude-features loom
 
+  # The laws that hold the writer's files against FFmpeg's and LAME's own
+  # (F1-F9, E1-E3, R3) need the `ffmpeg`, `ffprobe` and `lame` programs,
+  # which a machine may not have: they are `#[ignore]`d, so the `test` job
+  # above counts them as ignored and passes none of them unrun. Here the
+  # tools are built, pinned by version and checksum (ci/tools.sh), and the
+  # ignored laws are asked for: a tool that does not run fails them by
+  # name.
+  differential:
+    name: differential
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-differential-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-differential-
+    - name: Install Rust
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: Install what the tools are built with
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y nasm zlib1g-dev
+    - name: Name the tools' prefix
+      id: tools
+      shell: bash
+      run: echo "prefix=$HOME/mpegoat-tools" >> "$GITHUB_OUTPUT"
+    - name: Restore the pinned tools
+      id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.tools.outputs.prefix }}
+        key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/tools.sh') }}
+    # No exact match restored: build them. (There are no fallback keys, so
+    # the matched key is the primary one or empty.)
+    - name: Build the pinned tools
+      if: steps.cache.outputs.cache-matched-key != steps.cache.outputs.cache-primary-key
+      shell: bash
+      env:
+        PREFIX: ${{ steps.tools.outputs.prefix }}
+      run: bash ci/tools.sh "$PREFIX"
+    # Saved as soon as they are built, not at the end of the job, so a job
+    # that fails later still leaves the build for the next run.
+    - name: Save the pinned tools
+      if: steps.cache.outputs.cache-matched-key != steps.cache.outputs.cache-primary-key
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ steps.tools.outputs.prefix }}
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+    - name: Put the tools on PATH
+      shell: bash
+      env:
+        PREFIX: ${{ steps.tools.outputs.prefix }}
+      run: echo "$PREFIX/bin" >> "$GITHUB_PATH"
+    - name: The tools run
+      shell: bash
+      run: |
+        set -euo pipefail
+        for tool in ffmpeg ffprobe lame; do command -v "$tool"; done
+        ffmpeg -hide_banner -version | head -n 1
+        ffprobe -hide_banner -version | head -n 1
+        lame --version | head -n 1
+        ffmpeg -hide_banner -encoders | grep libmp3lame
+    - name: Run every law, the ignored ones too
+      run: cargo test --all-features -- --include-ignored
+
   sanitizer:
     name: sanitizer
     runs-on: ubuntu-latest
@@ -293,6 +368,7 @@ jobs:
       - build
       - cross
       - test
+      - differential
       - sanitizer
     steps:
       - uses: actions/checkout@v7
