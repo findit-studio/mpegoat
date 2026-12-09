@@ -922,7 +922,10 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
 ///
 /// And a string it knows is acted on alone: beside one, with no delay
 /// stated, FFmpeg drops the decoder's own 529 samples from the start;
-/// beside none it drops nothing.
+/// beside none it drops nothing. A delay and padding of zero stated on
+/// purpose is the same file as none stated, and FFmpeg decodes it the
+/// same; beside a string FFmpeg does not heed, the report names it, as
+/// it names any delay stated there.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
@@ -936,11 +939,14 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
     let header = FrameHeader::parse(reference.audio()[0][..4].try_into().unwrap()).unwrap();
     let coded = reference.audio().len() as u64 * header.samples() as u64;
     // The samples FFmpeg decodes of the frames under `encoder` and
-    // `gapless`, per channel, and what the writer reported.
-    let heard = |encoder: Encoder, gapless: Gapless| {
+    // `gapless` — stated, or not — per channel, and what the writer
+    // reported.
+    let heard = |encoder: Encoder, gapless: Option<Gapless>| {
       let options = like(source, &xing).with_encoder(encoder);
       let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
-        writer.set_gapless(gapless)
+        if let Some(gapless) = gapless {
+          writer.set_gapless(gapless)
+        }
       });
       let ours = corpus.put("ours.mp3", &stream);
       let decoded = corpus.decode(&ours).len() as u64;
@@ -950,28 +956,34 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
     for name in [&b"LAME3.100"[..], b"Lavf", b"Lavf lame", b"Lavc62.11"] {
       let what = format!("{} beside {:?}", source.name, String::from_utf8_lossy(name));
       let encoder = Encoder::new(name).unwrap();
-      let (samples, report) = heard(encoder, stated);
+      let (samples, report) = heard(encoder, Some(stated));
       assert_eq!(samples, source.samples, "{what}");
       assert!(report.is_empty(), "{what}: {report:?}");
-      // Nothing stated, and trimmed by the decoder's delay all the same.
-      let (samples, report) = heard(encoder, Gapless::NONE);
-      assert_eq!(samples, coded - Gapless::DECODER_DELAY as u64, "{what}");
-      assert!(report.is_empty(), "{what}: {report:?}");
+      // Nothing stated, or zeros, and trimmed by the decoder's delay all
+      // the same.
+      for gapless in [None, Some(Gapless::NONE)] {
+        let (samples, report) = heard(encoder, gapless);
+        assert_eq!(samples, coded - Gapless::DECODER_DELAY as u64, "{what}");
+        assert!(report.is_empty(), "{what}, {gapless:?}: {report:?}");
+      }
     }
     for name in [&b""[..], b"mpegoat", b"lame3.100", b"Lav"] {
       let what = format!("{} beside {:?}", source.name, String::from_utf8_lossy(name));
       let encoder = Encoder::new(name).unwrap();
-      let (samples, report) = heard(encoder, stated);
-      assert_eq!(samples, coded, "{what}: nothing trimmed");
-      assert_eq!(
-        report.uncarried(),
-        [Uncarried::GaplessUnheeded {
-          delay: stated.delay(),
-          padding: stated.padding()
-        }],
-        "{what}"
-      );
-      let (samples, report) = heard(encoder, Gapless::NONE);
+      for gapless in [stated, Gapless::NONE] {
+        let (samples, report) = heard(encoder, Some(gapless));
+        assert_eq!(samples, coded, "{what}, {gapless:?}: nothing trimmed");
+        assert_eq!(
+          report.uncarried(),
+          [Uncarried::GaplessUnheeded {
+            delay: gapless.delay(),
+            padding: gapless.padding()
+          }],
+          "{what}"
+        );
+      }
+      // Nothing stated: nothing trimmed, and nothing to say.
+      let (samples, report) = heard(encoder, None);
       assert_eq!(samples, coded, "{what}");
       assert!(report.is_empty(), "{what}: {report:?}");
     }

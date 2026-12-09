@@ -437,7 +437,10 @@ pub struct Writer {
   vbr: bool,
   /// The CRC-16 of the frames, kept only where a Xing frame states it.
   audio_crc: u16,
-  gapless: Gapless,
+  /// The delay and padding the caller stated, or `None` where it stated
+  /// none: a delay and padding of zero stated on purpose is reported
+  /// where readers will not take it, as any other is.
+  gapless: Option<Gapless>,
   replay_gain: ReplayGain,
 }
 
@@ -511,7 +514,7 @@ impl Writer {
       samples: 0,
       vbr: false,
       audio_crc: 0,
-      gapless: Gapless::NONE,
+      gapless: None,
       replay_gain: ReplayGain::new(),
     };
     Ok((writer, head))
@@ -569,8 +572,13 @@ impl Writer {
   /// `finish` reports them as not heeded
   /// ([`Uncarried::GaplessUnheeded`]). A stream with no Xing frame at
   /// all reports them as not carried ([`Uncarried::Gapless`]).
+  ///
+  /// What is stated is reported as stated, [`Gapless::NONE`] too: the
+  /// tag holds zeros for a delay and padding nobody stated, so the file
+  /// is the same, but a caller that stated "no delay" stated something a
+  /// reader can fail to take.
   pub const fn set_gapless(&mut self, gapless: Gapless) {
-    self.gapless = gapless;
+    self.gapless = Some(gapless);
   }
 
   /// States the replay gain, for the Xing frame; the last stated before
@@ -696,13 +704,15 @@ impl Writer {
           toc: bag.toc(bytes),
           encoder,
           replay_gain,
-          gapless,
+          gapless: gapless.unwrap_or(Gapless::NONE),
           audio_crc,
         });
         len = len.saturating_add(frame.len() as u64);
         // Written, and to FFmpeg and symphonia as good as not: named all
         // the same.
-        if !gapless.is_none() && !encoder.is_heeded() {
+        if let Some(gapless) = gapless
+          && !encoder.is_heeded()
+        {
           report.push(Uncarried::GaplessUnheeded {
             delay: gapless.delay(),
             padding: gapless.padding(),
@@ -719,7 +729,7 @@ impl Writer {
         if reserves && !encoder.is_none() {
           report.push(Uncarried::Encoder);
         }
-        if !gapless.is_none() {
+        if let Some(gapless) = gapless {
           report.push(Uncarried::Gapless {
             delay: gapless.delay(),
             padding: gapless.padding(),

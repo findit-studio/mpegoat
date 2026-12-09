@@ -660,6 +660,11 @@ fn w6_a_refused_first_frame_opens_nothing() {
 /// options' default — they are in the file all the same, and `finish`
 /// says those readers will not heed them; stated beside one of the
 /// three, or not stated, there is nothing to say.
+///
+/// Whatever is stated is reported as stated: a padding with no delay,
+/// as `from_skip_samples` makes of a first packet that skips no more
+/// than the decoder's own delay; and a delay and padding of zero, which
+/// the tag cannot tell from none stated, but the writer can.
 #[test]
 fn w7_a_delay_readers_will_not_heed_is_reported() {
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
@@ -669,21 +674,31 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
     delay: 576,
     padding: 1000,
   };
-  let finish = |options: &Options<'_>, gapless: Gapless| {
+  let stated = [
+    gapless,
+    Gapless::new(0, 800).unwrap(),
+    Gapless::from_skip_samples(529, 271).unwrap(),
+    Gapless::NONE,
+  ];
+  assert_eq!(stated[1], stated[2]);
+  let finish = |options: &Options<'_>, gapless: Option<Gapless>| {
     let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |writer| {
-      writer.set_gapless(gapless)
+      if let Some(gapless) = gapless {
+        writer.set_gapless(gapless)
+      }
     });
     let xing = Parsed::read(&stream).xing().expect("a Xing frame");
-    // Written, whoever is named.
+    // Written, whoever is named; zeros where nothing was stated.
+    let written = gapless.unwrap_or(Gapless::NONE);
     assert_eq!(
       (xing.delay, xing.padding),
-      (gapless.delay() as u32, gapless.padding() as u32)
+      (written.delay() as u32, written.padding() as u32)
     );
     *finished.report()
   };
 
   // The default: no encoder named.
-  let report = finish(&Options::new(Layer::III), gapless);
+  let report = finish(&Options::new(Layer::III), Some(gapless));
   assert_eq!(report.uncarried(), [unheeded]);
   assert_eq!(
     unheeded.to_string(),
@@ -707,31 +722,46 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
     let encoder = Encoder::new(name).unwrap();
     assert_eq!(encoder.is_heeded(), heeded, "{name:?}");
     let options = Options::new(Layer::III).with_encoder(encoder);
-    let report = finish(&options, gapless);
-    if heeded {
-      assert!(report.is_empty(), "{name:?}: {report:?}");
-    } else {
-      assert_eq!(report.uncarried(), [unheeded], "{name:?}");
+    for gapless in stated {
+      let what = format!("{name:?}, {gapless:?}");
+      let report = finish(&options, Some(gapless));
+      if heeded {
+        assert!(report.is_empty(), "{what}: {report:?}");
+      } else {
+        assert_eq!(
+          report.uncarried(),
+          [Uncarried::GaplessUnheeded {
+            delay: gapless.delay(),
+            padding: gapless.padding()
+          }],
+          "{what}"
+        );
+      }
     }
     // Nothing stated: nothing a reader could fail to heed.
-    assert!(finish(&options, Gapless::NONE).is_empty(), "{name:?}");
+    assert!(finish(&options, None).is_empty(), "{name:?}");
   }
   assert!(Encoder::LAVF.is_heeded() && Encoder::LAVF_LAME.is_heeded());
   assert!(!Encoder::NONE.is_heeded());
 
   // No Xing frame at all: not carried, which is the other name, and not
-  // both.
+  // both — zeros stated too; and nothing where nothing was stated.
   let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
-  let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |writer| {
-    writer.set_gapless(gapless)
-  });
-  assert_eq!(
-    finished.report().uncarried()[3..],
-    [Uncarried::Gapless {
-      delay: 576,
-      padding: 1000
-    }]
-  );
+  for gapless in stated {
+    let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |writer| {
+      writer.set_gapless(gapless)
+    });
+    assert_eq!(
+      finished.report().uncarried()[3..],
+      [Uncarried::Gapless {
+        delay: gapless.delay(),
+        padding: gapless.padding()
+      }],
+      "{gapless:?}"
+    );
+  }
+  let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(finished.report().uncarried().len(), 3);
 }
 
 /// **W8 — a version 2.3 tag that unsynchronisation changed is reported at

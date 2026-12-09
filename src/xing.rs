@@ -262,15 +262,18 @@ impl Gapless {
   /// The most either field holds: twelve bits.
   pub const MAX: u32 = 4095;
 
-  /// Nothing stated: a delay and a padding of zero, which is what the
-  /// fields hold in a frame nobody stated them for.
+  /// A delay and a padding of zero, which is what the fields hold in a
+  /// frame nobody stated them for.
   ///
   /// The tag has no bit for "not stated": twelve bits each, and no more.
   /// So a delay and padding of zero stated on purpose and none stated at
   /// all are the same file, and FFmpeg, beside an encoder it takes the
   /// fields under ([`Encoder::is_heeded`]), trims by zeros either way:
   /// the decoder's own 529 samples from the start, and nothing from the
-  /// end.
+  /// end. The writer knows which it was all the same: stated
+  /// ([`Writer::set_gapless`](crate::Writer::set_gapless)), these zeros
+  /// are reported where readers will not take them, as any other delay
+  /// is ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)).
   pub const NONE: Self = Self {
     delay: 0,
     padding: 0,
@@ -323,7 +326,7 @@ impl Gapless {
     self.padding
   }
 
-  /// Whether nothing is stated: both zero.
+  /// Whether both are zero: what a frame holds where nothing is stated.
   pub const fn is_none(&self) -> bool {
     self.delay == 0 && self.padding == 0
   }
