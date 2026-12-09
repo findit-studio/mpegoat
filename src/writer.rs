@@ -65,9 +65,12 @@
 //! layer III alone, are taken as any other frame.
 //!
 //! Nor is a stream's length: a stream of one frame is written as any
-//! other, and FFmpeg's demuxer refuses it — it looks for two consecutive
-//! frames after the Xing frame (`mp3_read_header`, `libavformat/mp3dec.c`
-//! 419–430 in FFmpeg 9.0.1) — where mpg123 and afinfo read it.
+//! other, and FFmpeg's demuxer refuses it, with a Xing frame or without —
+//! it looks for two consecutive frames where the audio starts, after the
+//! Xing frame where there is one (`mp3_read_header`,
+//! `libavformat/mp3dec.c` 418–431 in FFmpeg 9.0.1). Apple's decoder reads
+//! both; mpg123 1.33 the one with a Xing frame, and of the one without —
+//! a sink that cannot seek — it decodes nothing.
 //!
 //! # Memory
 //!

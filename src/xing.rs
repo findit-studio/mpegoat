@@ -47,7 +47,7 @@
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
 //! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]) | the same |
-//! | a replay gain's originator | none: the three bits are left zero (436–448) | determined automatically, `011`, as LAME writes it (`VbrTag.c` 713), unless the caller says otherwise ([`Originator`]) | zero is the format's word for a gain not set, and mpg123 so takes it: a gain written FFmpeg's way is one it does not apply |
+//! | a replay gain's originator | none: the three bits are left zero (436–448) | determined automatically, `011`, as LAME writes it (`VbrTag.c` 688 in LAME 4.0), unless the caller says otherwise ([`Originator`]) | zero is the format's word for a gain not set, and mpg123 so takes it: a gain written FFmpeg's way is one it does not apply |
 //! | a last packet that states no discard | a padding of zero (374) | [`Gapless::from_skip_samples`] is told a discard, and makes a padding of 529 of a discard of zero | a function of two numbers is not told that one of them was missing. FFmpeg, mpg123 and LAME's decoder trim the same either way (`mp3dec.c` 264); Apple's decoder takes the padding as it is written, and decodes 529 samples more of a file that states zero |
 //! | the byte counts past 2³¹ − 1 | signed overflow, undefined (`int32_t size`, 121, 298) | counted in 64 bits, and a frame that would pass the field's 2³² − 1 refused by name | [`FrameRefusal::StreamTooLong`](crate::FrameRefusal::StreamTooLong) |
 //!
@@ -241,13 +241,14 @@ impl Default for Encoder {
 /// (`mp3enc.c` 369–375) — [`Gapless::from_skip_samples`].
 ///
 /// **Stated beside an encoder, or not heeded.** The two numbers are
-/// written into every Xing frame, and readers take them only where the
-/// frame names an encoder: FFmpeg and symphonia beside a string that
+/// written into every Xing frame, and most readers take them only where
+/// the frame names an encoder: FFmpeg and symphonia beside a string that
 /// opens with `LAME`, `Lavf` or `Lavc` ([`Encoder::is_heeded`]), mpg123
 /// and LAME's decoder beside any string at all
-/// ([`Options::with_encoder`](crate::Options::with_encoder)). The options
-/// name none unless told to, and a stream finished so reports what was
-/// stated as written and not heeded
+/// ([`Options::with_encoder`](crate::Options::with_encoder)); Apple's
+/// decoder takes them beside none too. The options name none unless told
+/// to, and a stream whose string FFmpeg and symphonia do not take them
+/// beside reports what was stated as written and not heeded
 /// ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Gapless {
@@ -341,8 +342,8 @@ impl Gapless {
 /// not apply, whatever its decibels. FFmpeg's muxer writes no originator
 /// (`mp3enc.c` 436–448), and its own reader does not look at one
 /// (`mp3dec.c` 228–243); LAME writes `011` for the gain it computes
-/// (`VbrTag.c` 713). A [`Gain`] is [`Originator::Automatic`] unless told
-/// otherwise, so that every reader takes it.
+/// (`VbrTag.c` 688 in LAME 4.0). A [`Gain`] is [`Originator::Automatic`]
+/// unless told otherwise, so that every reader takes it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Originator {

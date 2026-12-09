@@ -95,11 +95,11 @@
 //!
 //! A repeated frame is found by holding each text frame against those
 //! before it: the judging allocates nothing, so it keeps no set of what
-//! it has seen. Its time is by the square of a list's text frames — a
-//! fifth of a millisecond for 400 of them, 27 ms for 5,000, 0.4 s for
-//! 10,000, on an Apple M4 Pro — which no tag made by hand comes near, and
-//! which a caller that writes tags from input it does not trust bounds
-//! by their count.
+//! it has seen. Its time grows by the square of a list's text frames —
+//! 0.13 ms for 400 `TXXX` frames, 18 ms for 5,000 and 80 ms for 10,000
+//! at open (a release build, the best of five, on an Apple M4 Pro) —
+//! which no tag made by hand comes near, and which a caller that writes
+//! tags from input it does not trust bounds by their count.
 
 use core::fmt;
 
