@@ -19,6 +19,9 @@
 //! The group's name says which road the CRC takes on this CPU; build with
 //! `RUSTFLAGS='--cfg mpegoat_force_scalar'` for the other.
 
+// Built under Miri, and not run there (see the foot of the file).
+#![cfg_attr(miri, allow(dead_code, unused_imports))]
+
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -46,7 +49,7 @@ fn frames(count: usize) -> Vec<Vec<u8>> {
 }
 
 fn bench(c: &mut Criterion) {
-  let frames = frames(if cfg!(miri) { 16 } else { 10_000 });
+  let frames = frames(10_000);
   let bytes: u64 = frames.iter().map(|frame| frame.len() as u64).sum();
   let mut group = c.benchmark_group(format!("writer/{:?}", crc::backend()));
 
@@ -98,7 +101,7 @@ fn bench(c: &mut Criterion) {
   });
 
   // The head of a tag with a picture of one mebibyte.
-  let picture: Vec<u8> = (0..if cfg!(miri) { 4096 } else { 1 << 20 })
+  let picture: Vec<u8> = (0..1 << 20)
     .map(|index: u32| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
     .collect();
   let text = [
@@ -147,4 +150,12 @@ fn bench(c: &mut Criterion) {
 }
 
 criterion_group!(benches, bench);
+
+// Criterion times a routine through a C shim (its `alloca` dependency),
+// and Miri calls no C: under Miri a bench is built, and its `main` is
+// empty.
+#[cfg(not(miri))]
 criterion_main!(benches);
+
+#[cfg(miri)]
+fn main() {}

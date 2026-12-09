@@ -15,6 +15,9 @@
 //! `benches/writer.rs` measures the same gain where it is spent: a
 //! stream's frames through the writer, by each road.
 
+// Built under Miri, and not run there (see the foot of the file).
+#![cfg_attr(miri, allow(dead_code, unused_imports))]
+
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -42,11 +45,7 @@ fn roads() -> [(&'static str, Road); 3] {
 }
 
 fn bench(c: &mut Criterion) {
-  let sizes: &[usize] = if cfg!(miri) {
-    &[104]
-  } else {
-    &[104, 417, 1440, 64 * 1024]
-  };
+  let sizes: &[usize] = &[104, 417, 1440, 64 * 1024];
   let mut group = c.benchmark_group(format!("crc16/{:?}", crc::backend()));
   for &size in sizes {
     let data = noise(size, 0x9E37_79B9);
@@ -61,4 +60,12 @@ fn bench(c: &mut Criterion) {
 }
 
 criterion_group!(benches, bench);
+
+// Criterion times a routine through a C shim (its `alloca` dependency),
+// and Miri calls no C: under Miri a bench is built, and its `main` is
+// empty.
+#[cfg(not(miri))]
 criterion_main!(benches);
+
+#[cfg(miri)]
+fn main() {}
