@@ -6,4 +6,4 @@
 - The report: what a stream could not carry — a Xing frame into a sink that cannot seek, tags on a layer I or II stream, an ID3v1 field cut or respelled — by name; and what it carries where readers are known not to take it: a delay and padding beside an encoder string FFmpeg and symphonia do not heed them under (`Uncarried::GaplessUnheeded`), an unsynchronised ID3v2.3 tag, which FFmpeg misreads (`Uncarried::Id3v2Unsynchronised`).
 - A replay gain's originator (`Originator`), "determined automatically" unless set otherwise: a gain with none is one mpg123 does not apply.
 - `SinkWriter::finish` answers a fault where the sink did not take the patch at its place: a file opened to append.
-- CRC-16/ARC by carry-less multiply (PCLMULQDQ, PMULL) with a slicing-by-eight fallback.
+- CRC-16/ARC by slicing by eight, on every target.

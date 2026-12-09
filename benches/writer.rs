@@ -15,12 +15,6 @@
 //!   is the same tag unsynchronised, which reads every byte once.
 //! - `finish` — the table of contents and the tag's CRC: the same work
 //!   whatever the stream's length.
-//!
-//! The group's name says which road the CRC takes on this CPU; build with
-//! `RUSTFLAGS='--cfg mpegoat_force_scalar'` for the other. Read `frames`
-//! by the frame, not as a ratio: the folding takes a tenth to a fifth of
-//! a microsecond off each of ten thousand frames, and that is all it
-//! takes off a stream.
 
 // Built under Miri, and not run there (see the foot of the file).
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
@@ -54,7 +48,7 @@ fn frames(count: usize) -> Vec<Vec<u8>> {
 fn bench(c: &mut Criterion) {
   let frames = frames(10_000);
   let bytes: u64 = frames.iter().map(|frame| frame.len() as u64).sum();
-  let mut group = c.benchmark_group(format!("writer/{:?}", crc::backend()));
+  let mut group = c.benchmark_group("writer");
 
   group.throughput(Throughput::Bytes(bytes));
   for (name, sink) in [("frames", Sink::Seekable), ("unseekable", Sink::Unseekable)] {

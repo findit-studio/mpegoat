@@ -30,8 +30,8 @@ default = ["std"]
 # The writer allocates nothing, so this tier adds nothing today. It is the
 # layout's allocating tier, kept so a dependant's feature set stays valid.
 alloc = []
-# The I/O adapter (`mpegoat::io`), the CPU's features asked at run time,
-# and `std::error::Error` on the error types.
+# The I/O adapter (`mpegoat::io`), and `std::error::Error` on the error
+# types.
 std = ["alloc", "thiserror/std"]
 
 [dependencies]
@@ -72,8 +72,4 @@ single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(all_tests)',
   'cfg(tarpaulin)',
-  # Set through `RUSTFLAGS='--cfg mpegoat_force_scalar'` to hold the CRC's
-  # dispatcher to its scalar road, so that road is covered and measured on
-  # a machine whose CPU would always take the carry-less multiply.
-  'cfg(mpegoat_force_scalar)',
 ] }

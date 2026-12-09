@@ -110,14 +110,12 @@ assert_eq!(finished.report().uncarried()[0], Uncarried::FrameCount);
 
 | feature | default | what it adds |
 |---|---|---|
-| `std` | yes | `mpegoat::io`, the adapter over `std::io::Write`; the CPU's features asked at run time |
+| `std` | yes | `mpegoat::io`, the adapter over `std::io::Write`; `std::error::Error` on the error types |
 | `alloc` | with `std` | nothing today: the writer does not allocate. Kept as the family's allocating tier |
 
 With neither, the crate is `no_std` and the whole writer is there: `Writer`, the tags, the Xing frame, the report.
 
-The CRC-16 of the audio is folded with the carry-less multiply where the CPU has one (PCLMULQDQ on x86-64, PMULL on AArch64), found at run time with `std` and at compile time without, and by a table-driven scalar road everywhere else. `RUSTFLAGS='--cfg mpegoat_force_scalar'` holds the scalar road.
-
-What the folding saves is a part of each frame's sum, and no more: a tenth to a fifth of a microsecond a frame (a 128 kbit/s frame goes through the writer in some 40 ns with it and some 165 ns without, on an Apple M4 Pro), which is two or three hundredths of a second over an hour of audio. It does not make muxing faster in any way a caller will measure: an encoder spends about a thousand times that on the same frame (LAME some 180 µs, on the same machine), and a write to a file hides it.
+The CRC-16 of the audio is summed by slicing by eight, from four kibibytes of tables computed at compile time: the same code on every target.
 
 ## Against FFmpeg and LAME
 
