@@ -6,7 +6,8 @@
 //! can write only by leaving something out it writes, and **reports**
 //! ([`Report`], [`Uncarried`]): each thing left out, by name, known at
 //! open where the options settle it and at `finish` where the stream
-//! does.
+//! does. What it writes where it knows readers will not take it is as
+//! good as left out, and is reported the same way.
 //!
 //! | what | when | why |
 //! |---|---|---|
@@ -15,6 +16,7 @@
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
+//! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
 
 use core::fmt;
 
@@ -45,7 +47,8 @@ impl fmt::Display for Id3v1Field {
   }
 }
 
-/// Something the stream could not carry, which was written without.
+/// Something the stream could not carry, which was written without — or
+/// carries where readers are known not to take it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Uncarried {
@@ -64,6 +67,22 @@ pub enum Uncarried {
   /// The encoder delay and padding the caller stated, without which
   /// playback is not gapless: the LAME extension's.
   Gapless {
+    /// The delay stated, in samples.
+    delay: u16,
+    /// The padding stated, in samples.
+    padding: u16,
+  },
+  /// The encoder delay and padding the caller stated, to FFmpeg and
+  /// symphonia: they are written, into a Xing frame whose encoder string
+  /// those readers do not take them under. Both take them only beside a
+  /// string that opens with `LAME`, `Lavf` or `Lavc`
+  /// ([`Encoder::is_heeded`](crate::Encoder::is_heeded)), and read such a
+  /// file with nothing trimmed; so playback is not gapless there. Beside
+  /// no string at all — the options' default — mpg123 and LAME's decoder
+  /// do not take them either. Name the encoder
+  /// ([`Options::with_encoder`](crate::Options::with_encoder)) and they
+  /// are taken.
+  GaplessUnheeded {
     /// The delay stated, in samples.
     delay: u16,
     /// The padding stated, in samples.
@@ -103,6 +122,14 @@ impl fmt::Display for Uncarried {
           "the encoder delay of {delay} samples and padding of {padding}"
         )
       }
+      Self::GaplessUnheeded { delay, padding } => {
+        write!(
+          f,
+          "the encoder delay of {delay} samples and padding of {padding}, to FFmpeg and \
+           symphonia: written, and taken only beside an encoder string that opens with LAME, \
+           Lavf or Lavc"
+        )
+      }
       Self::ReplayGain => f.write_str("the replay gain"),
       Self::Id3v2 => f.write_str("the ID3v2 tag"),
       Self::Id3v1 => f.write_str("the ID3v1 tag"),
@@ -128,10 +155,11 @@ pub struct Report {
 }
 
 impl Report {
-  /// The most lines a report holds: the Xing frame's three, the encoder,
-  /// the gapless fields, the replay gain, the two tags, and each of
+  /// The most lines a report holds, which is every line there is, each
+  /// once: the Xing frame's three, the encoder, the gapless fields not
+  /// carried and not heeded, the replay gain, the two tags, and each of
   /// ID3v1's five fields cut and respelled.
-  const LINES: usize = 18;
+  const LINES: usize = 19;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

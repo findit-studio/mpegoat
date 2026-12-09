@@ -884,6 +884,74 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
   assert_eq!(corpus.decode(&path).len(), 200 * 384 * 2 * 2);
 }
 
+/// **F9 — FFmpeg takes the delay and padding beside an encoder it knows,
+/// and beside no other; and the report says so before FFmpeg does.** The
+/// same frames and the same delay and padding, under one encoder string
+/// after another. Beside a string that opens with `LAME`, `Lavf` or
+/// `Lavc`, FFmpeg decodes the source's samples, no more and no fewer, and
+/// the report is empty. Beside any other, and beside none — the options'
+/// default — the two numbers are in the file and FFmpeg trims nothing: it
+/// decodes every sample the frames code, and the report names the delay
+/// and padding as not heeded ([`Uncarried::GaplessUnheeded`]).
+///
+/// And a string it knows is acted on alone: beside one, with no delay
+/// stated, FFmpeg drops the decoder's own 529 samples from the start;
+/// beside none it drops nothing.
+#[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
+fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
+  let corpus = Corpus::new();
+  for source in SOURCES {
+    let reference = corpus.reference(source, "reference.mp3", &[]);
+    let reference = Parsed::read(&reference);
+    let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+    let stated = Gapless::new(xing.delay, xing.padding).expect("twelve bits each");
+    assert!(!stated.is_none(), "{}", source.name);
+    let header = FrameHeader::parse(reference.audio()[0][..4].try_into().unwrap()).unwrap();
+    let coded = reference.audio().len() as u64 * header.samples() as u64;
+    // The samples FFmpeg decodes of the frames under `encoder` and
+    // `gapless`, per channel, and what the writer reported.
+    let heard = |encoder: Encoder, gapless: Gapless| {
+      let options = like(source, &xing).with_encoder(encoder);
+      let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
+        writer.set_gapless(gapless)
+      });
+      let ours = corpus.put("ours.mp3", &stream);
+      let decoded = corpus.decode(&ours).len() as u64;
+      (decoded / (source.channels as u64 * 2), *finished.report())
+    };
+
+    for name in [&b"LAME3.100"[..], b"Lavf", b"Lavf lame", b"Lavc62.11"] {
+      let what = format!("{} beside {:?}", source.name, String::from_utf8_lossy(name));
+      let encoder = Encoder::new(name).unwrap();
+      let (samples, report) = heard(encoder, stated);
+      assert_eq!(samples, source.samples, "{what}");
+      assert!(report.is_empty(), "{what}: {report:?}");
+      // Nothing stated, and trimmed by the decoder's delay all the same.
+      let (samples, report) = heard(encoder, Gapless::NONE);
+      assert_eq!(samples, coded - Gapless::DECODER_DELAY as u64, "{what}");
+      assert!(report.is_empty(), "{what}: {report:?}");
+    }
+    for name in [&b""[..], b"mpegoat", b"lame3.100", b"Lav"] {
+      let what = format!("{} beside {:?}", source.name, String::from_utf8_lossy(name));
+      let encoder = Encoder::new(name).unwrap();
+      let (samples, report) = heard(encoder, stated);
+      assert_eq!(samples, coded, "{what}: nothing trimmed");
+      assert_eq!(
+        report.uncarried(),
+        [Uncarried::GaplessUnheeded {
+          delay: stated.delay(),
+          padding: stated.padding()
+        }],
+        "{what}"
+      );
+      let (samples, report) = heard(encoder, Gapless::NONE);
+      assert_eq!(samples, coded, "{what}");
+      assert!(report.is_empty(), "{what}: {report:?}");
+    }
+  }
+}
+
 /// The sources are told apart by what the laws need of them.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]

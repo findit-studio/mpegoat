@@ -442,7 +442,9 @@ proptest! {
       .map(|&seed| kind.frame(if constant { seed - seed % 14 + seeds[0] % 14 } else { seed }))
       .collect();
     let gapless = Gapless::new(576, 1105).unwrap();
-    let (stream, finished) = write(&Options::new(Layer::III), frames.iter().map(Vec::as_slice), |writer| {
+    // An encoder named, so the delay stated is one a reader heeds (W7).
+    let options = Options::new(Layer::III).with_encoder(Encoder::LAVF);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
       writer.set_gapless(gapless)
     });
     prop_assert!(finished.report().is_empty());
@@ -647,4 +649,86 @@ fn w6_a_refused_first_frame_opens_nothing() {
     }
   );
   assert_eq!(writer.frames(), 1);
+}
+
+/// **W7 — a delay readers will not heed is written, and reported by name.**
+/// The Xing frame holds the delay and padding whatever encoder it names,
+/// and FFmpeg and symphonia take them only beside a string that opens
+/// with `LAME`, `Lavf` or `Lavc` (F9 holds FFmpeg to that, R2 symphonia).
+/// Stated beside any other string — or beside none, which is the
+/// options' default — they are in the file all the same, and `finish`
+/// says those readers will not heed them; stated beside one of the
+/// three, or not stated, there is nothing to say.
+#[test]
+fn w7_a_delay_readers_will_not_heed_is_reported() {
+  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let unheeded = Uncarried::GaplessUnheeded {
+    delay: 576,
+    padding: 1000,
+  };
+  let finish = |options: &Options<'_>, gapless: Gapless| {
+    let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |writer| {
+      writer.set_gapless(gapless)
+    });
+    let xing = Parsed::read(&stream).xing().expect("a Xing frame");
+    // Written, whoever is named.
+    assert_eq!(
+      (xing.delay, xing.padding),
+      (gapless.delay() as u32, gapless.padding() as u32)
+    );
+    *finished.report()
+  };
+
+  // The default: no encoder named.
+  let report = finish(&Options::new(Layer::III), gapless);
+  assert_eq!(report.uncarried(), [unheeded]);
+  assert_eq!(
+    unheeded.to_string(),
+    "the encoder delay of 576 samples and padding of 1000, to FFmpeg and symphonia: written, \
+     and taken only beside an encoder string that opens with LAME, Lavf or Lavc"
+  );
+
+  for (name, heeded) in [
+    (&b"LAME3.100"[..], true),
+    (b"LAME", true),
+    (b"Lavf", true),
+    (b"Lavf lame", true),
+    (b"Lavc62.11", true),
+    (b"", false),
+    (b"lame3.100", false),
+    (b"LAM", false),
+    (b"Lav", false),
+    (b"mpegoat", false),
+    (b"XLAME", false),
+  ] {
+    let encoder = Encoder::new(name).unwrap();
+    assert_eq!(encoder.is_heeded(), heeded, "{name:?}");
+    let options = Options::new(Layer::III).with_encoder(encoder);
+    let report = finish(&options, gapless);
+    if heeded {
+      assert!(report.is_empty(), "{name:?}: {report:?}");
+    } else {
+      assert_eq!(report.uncarried(), [unheeded], "{name:?}");
+    }
+    // Nothing stated: nothing a reader could fail to heed.
+    assert!(finish(&options, Gapless::NONE).is_empty(), "{name:?}");
+  }
+  assert!(Encoder::LAVF.is_heeded() && Encoder::LAVF_LAME.is_heeded());
+  assert!(!Encoder::NONE.is_heeded());
+
+  // No Xing frame at all: not carried, which is the other name, and not
+  // both.
+  let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
+  let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |writer| {
+    writer.set_gapless(gapless)
+  });
+  assert_eq!(
+    finished.report().uncarried()[3..],
+    [Uncarried::Gapless {
+      delay: 576,
+      padding: 1000
+    }]
+  );
 }

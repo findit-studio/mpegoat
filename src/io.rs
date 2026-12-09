@@ -234,7 +234,9 @@ impl<W: Write> SinkWriter<W> {
     &self.sink
   }
 
-  /// States the encoder's delay and padding ([`Writer::set_gapless`]).
+  /// States the encoder's delay and padding ([`Writer::set_gapless`]):
+  /// taken by readers only beside an encoder they know, which the options
+  /// name ([`Options::with_encoder`]).
   pub const fn set_gapless(&mut self, gapless: Gapless) {
     self.writer.set_gapless(gapless);
   }

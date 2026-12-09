@@ -47,6 +47,7 @@
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
 //! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]) | the same |
+//! | a last packet that states no discard | a padding of zero (374) | [`Gapless::from_skip_samples`] is told a discard, and makes a padding of 529 of a discard of zero | a function of two numbers is not told that one of them was missing. FFmpeg, mpg123 and LAME's decoder trim the same either way (`mp3dec.c` 264); Apple's decoder takes the padding as it is written, and decodes 529 samples more of a file that states zero |
 //! | the byte counts past 2³¹ − 1 | signed overflow, undefined (`int32_t size`, 121, 298) | counted in 64 bits, and a frame that would pass the field's 2³² − 1 refused by name | [`FrameRefusal::StreamTooLong`](crate::FrameRefusal::StreamTooLong) |
 //!
 //! # The table of contents
@@ -114,11 +115,30 @@ pub enum LameRefusal {
 /// **Readers gate the gapless fields on it.** FFmpeg's reader takes the
 /// encoder delay and padding only from a tag whose string opens with
 /// `LAME`, `Lavf` or `Lavc` (`mp3_parse_info_tag`, `libavformat/mp3dec.c`
-/// 255–258 in FFmpeg 9.0.1), and others keep lists of their own. This
-/// writer names nothing the caller did not ([`Encoder::NONE`] is its
-/// default), so a caller that states a delay names the encoder that made
-/// it — a muxer fed by libavcodec's encoders the string FFmpeg's own muxer
-/// would write.
+/// 255–258 in FFmpeg 9.0.1) — [`Encoder::is_heeded`]. Beside any other
+/// string, and beside none, it trims nothing: the delay and padding are
+/// in the file, and the decoded audio is as long as if they were not.
+/// symphonia's reader goes by the same three (`demuxer.rs` 851 of
+/// `symphonia-bundle-mp3` 0.6.1), and takes no trim beside another.
+/// mpg123, and LAME's own decoder, take them beside any string and trim
+/// only the decoder's own 529 samples beside none; Apple's decoder takes
+/// them either way.
+///
+/// This writer names nothing the caller did not ([`Encoder::NONE`] is
+/// its default), so a caller that states a delay names the encoder that
+/// made it — a muxer fed by libavcodec's encoders the string FFmpeg's own
+/// muxer would write ([`Encoder::LAVF`], [`Encoder::LAVF_LAME`]). A delay
+/// or padding stated beside a string FFmpeg and symphonia do not take
+/// them under is written, and reported by name
+/// ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)).
+///
+/// **And FFmpeg acts on it alone.** Beside a string it knows, FFmpeg
+/// trims whether or not a delay was stated: a frame nobody stated one for
+/// holds zeros ([`Gapless::NONE`]), and FFmpeg then drops the decoder's
+/// own 529 samples from the start of the audio, as it does for every
+/// file its own muxer writes. Beside any other string, and beside none,
+/// it drops nothing. mpg123 and LAME's decoder drop those 529 samples of
+/// any stream with a Xing frame, whatever the frame names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Encoder([u8; 9]);
 
@@ -177,6 +197,17 @@ impl Encoder {
     }
     true
   }
+
+  /// Whether readers heed the delay and padding stated beside this
+  /// string: whether it opens with `LAME`, `Lavf` or `Lavc`, which is
+  /// FFmpeg's rule (`mp3dec.c` 255–258) and symphonia's, the narrowest of
+  /// the readers'.
+  pub const fn is_heeded(&self) -> bool {
+    matches!(
+      &[self.0[0], self.0[1], self.0[2], self.0[3]],
+      b"LAME" | b"Lavf" | b"Lavc"
+    )
+  }
 }
 
 impl Default for Encoder {
@@ -195,6 +226,16 @@ impl Default for Encoder {
 /// its muxer takes it out again: `delay = skip − 529` of the first packet,
 /// `padding = discard + 529` of the last, neither below zero
 /// (`mp3enc.c` 369–375) — [`Gapless::from_skip_samples`].
+///
+/// **Stated beside an encoder, or not heeded.** The two numbers are
+/// written into every Xing frame, and readers take them only where the
+/// frame names an encoder: FFmpeg and symphonia beside a string that
+/// opens with `LAME`, `Lavf` or `Lavc` ([`Encoder::is_heeded`]), mpg123
+/// and LAME's decoder beside any string at all
+/// ([`Options::with_encoder`](crate::Options::with_encoder)). The options
+/// name none unless told to, and a stream finished so reports what was
+/// stated as written and not heeded
+/// ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Gapless {
   delay: u16,
@@ -210,6 +251,13 @@ impl Gapless {
 
   /// Nothing stated: a delay and a padding of zero, which is what the
   /// fields hold in a frame nobody stated them for.
+  ///
+  /// The tag has no bit for "not stated": twelve bits each, and no more.
+  /// So a delay and padding of zero stated on purpose and none stated at
+  /// all are the same file, and FFmpeg, beside an encoder it takes the
+  /// fields under ([`Encoder::is_heeded`]), trims by zeros either way:
+  /// the decoder's own 529 samples from the start, and nothing from the
+  /// end.
   pub const NONE: Self = Self {
     delay: 0,
     padding: 0,
@@ -234,6 +282,16 @@ impl Gapless {
   /// first packet skips and its last discards, the decoder's delay taken
   /// out of the one and put into the other (`mp3enc.c` 369–375); each
   /// refused past 4095, where FFmpeg clamps.
+  ///
+  /// A `discard` of zero is a last packet that says it discards nothing,
+  /// and makes a padding of 529. FFmpeg's muxer writes a padding of zero
+  /// for a last packet that says nothing at all — no side data — which
+  /// this function is not told of: a caller that follows FFmpeg to the
+  /// byte there states `Gapless::new(delay, 0)` instead. FFmpeg, mpg123
+  /// and LAME's decoder trim the same either way, `padding − 529` and
+  /// never below zero (`mp3dec.c` 264); Apple's decoder takes the padding
+  /// as it is written, and decodes 529 samples more of the file that
+  /// states zero.
   pub const fn from_skip_samples(skip: u32, discard: u32) -> Result<Self, LameRefusal> {
     let delay = skip.saturating_sub(Self::DECODER_DELAY);
     // Past `u32` it is past the field as well: the sum saturates and is

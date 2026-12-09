@@ -219,14 +219,20 @@ fn r1_an_independent_demuxer_reads_back_each_frame() {
 }
 
 /// **R2 — the Xing tag's CRC is the one a reader checks, wherever the tag
-/// lies.** symphonia checks the tag's CRC of a frame LAME names, over
-/// every byte before it, and drops the delay and padding of a tag that
-/// fails. It takes them from this crate's frame at each of the tag's four
-/// places — MPEG-1 and the lower sampling frequencies, one channel and two
-/// — and drops them once a bit of the frame is flipped; so the CRC written
-/// is the one checked. A frame whose encoder is not named states the
-/// trim all the same, and the reader does not take it: the reader's gate,
-/// which [`Encoder`] documents.
+/// lies; and the reader's gate on the encoder is the one the report goes
+/// by.** symphonia checks the tag's CRC of a frame LAME names, over every
+/// byte before it, and drops the delay and padding of a tag that fails.
+/// It takes them from this crate's frame at each of the tag's four places
+/// — MPEG-1 and the lower sampling frequencies, one channel and two — and
+/// drops them once a bit of the frame is flipped; so the CRC written is
+/// the one checked.
+///
+/// And it takes them only beside an encoder string that opens with
+/// `LAME`, `Lavf` or `Lavc`, as FFmpeg does (the law F9): beside any
+/// other, and beside none, the frame states the trim all the same and
+/// the reader takes none of it. That is [`Encoder::is_heeded`], string
+/// for string — and what the report said of each stream before a reader
+/// did ([`Uncarried::GaplessUnheeded`]).
 #[test]
 fn r2_the_tags_crc_is_the_one_a_reader_checks() {
   for (version, mode) in [
@@ -239,14 +245,14 @@ fn r2_the_tags_crc_is_the_one_a_reader_checks() {
     let gapless = Gapless::new(1000, 2000).unwrap();
     let stream = |encoder: Encoder| {
       let options = Options::new(Layer::III).with_encoder(encoder);
-      write(&options, made.iter().map(Vec::as_slice), |writer| {
+      let (stream, finished) = write(&options, made.iter().map(Vec::as_slice), |writer| {
         writer.set_gapless(gapless)
-      })
-      .0
+      });
+      (stream, *finished.report())
     };
     let what = format!("{version:?} {mode:?}");
 
-    let named = stream(Encoder::new(b"LAME3.100").unwrap());
+    let (named, _) = stream(Encoder::new(b"LAME3.100").unwrap());
     let read = demux(&named);
     assert_eq!(
       (read.delay, read.padding),
@@ -267,16 +273,52 @@ fn r2_the_tags_crc_is_the_one_a_reader_checks() {
     );
     assert_eq!(read.packets.len(), 60, "{what}");
 
-    // Not named: stated all the same, and not taken.
-    let unnamed = stream(Encoder::NONE);
-    let xing = Parsed::read(&unnamed).xing().expect("a Xing frame");
-    assert_eq!((xing.delay, xing.padding), (1000, 2000), "{what}");
-    let read = demux(&unnamed);
-    assert_eq!(
-      (read.delay, read.padding),
-      (Some(0), Some(0)),
-      "{what}: the reader's gate"
-    );
+    // The reader's gate, string for string: stated in the frame whoever
+    // is named, taken beside the names `is_heeded` knows, and reported
+    // beside the others — none among them, the options' default.
+    for name in [
+      &b"LAME3.100"[..],
+      b"LAME",
+      b"Lavf",
+      b"Lavf lame",
+      b"Lavc62.11",
+      b"",
+      b"lame3.100",
+      b"LAM",
+      b"Lav",
+      b"mpegoat",
+      b"XLAME",
+    ] {
+      let what = format!("{what} beside {:?}", String::from_utf8_lossy(name));
+      let encoder = Encoder::new(name).unwrap();
+      let (stream, report) = stream(encoder);
+      let xing = Parsed::read(&stream).xing().expect("a Xing frame");
+      assert_eq!((xing.delay, xing.padding), (1000, 2000), "{what}");
+      let read = demux(&stream);
+      if encoder.is_heeded() {
+        assert_eq!(
+          (read.delay, read.padding),
+          (Some(1529), Some(2000 - 529)),
+          "{what}"
+        );
+        assert!(report.is_empty(), "{what}: {report:?}");
+      } else {
+        assert_eq!(
+          (read.delay, read.padding),
+          (Some(0), Some(0)),
+          "{what}: the reader's gate"
+        );
+        assert_eq!(
+          report.uncarried(),
+          [Uncarried::GaplessUnheeded {
+            delay: 1000,
+            padding: 2000
+          }],
+          "{what}"
+        );
+      }
+    }
+    assert!(!Encoder::NONE.is_heeded());
   }
 }
 

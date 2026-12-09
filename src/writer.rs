@@ -168,8 +168,20 @@ impl<'a> Options<'a> {
   }
 
   /// Names the encoder that made the frames, for the Xing frame
-  /// (consuming builder). Readers take the delay and padding only from a
-  /// frame whose encoder they know (see [`Encoder`]).
+  /// (consuming builder).
+  ///
+  /// **Readers act on it.** FFmpeg and symphonia take the encoder delay
+  /// and padding only from a frame whose string opens with `LAME`, `Lavf`
+  /// or `Lavc` ([`Encoder::is_heeded`]); mpg123 and LAME's decoder only
+  /// from one that names any encoder. So a stream that states a delay
+  /// ([`Writer::set_gapless`]) names one of these — [`Encoder::LAVF`] is
+  /// what FFmpeg's own muxer writes — or its `finish` reports the delay
+  /// as written and not heeded ([`Uncarried::GaplessUnheeded`]).
+  ///
+  /// And beside a string it knows FFmpeg trims whether or not a delay
+  /// was stated: of a stream that states none it drops the decoder's own
+  /// 529 samples from the start, which it leaves in beside no string (see
+  /// [`Encoder`]).
   #[must_use]
   pub const fn with_encoder(mut self, encoder: Encoder) -> Self {
     self.encoder = encoder;
@@ -528,8 +540,17 @@ impl Writer {
   }
 
   /// States the encoder's delay and padding, for the Xing frame; the last
-  /// stated before `finish` is the one written. A stream with no Xing
-  /// frame reports it ([`Uncarried::Gapless`]).
+  /// stated before `finish` is the one written.
+  ///
+  /// **Readers take them only beside an encoder they know.** FFmpeg and
+  /// symphonia trim by them only where the frame's encoder string opens
+  /// with `LAME`, `Lavf` or `Lavc` ([`Encoder::is_heeded`]), and mpg123
+  /// and LAME's decoder only where it names any encoder; the options name
+  /// none unless told to ([`Options::with_encoder`]). Stated beside a
+  /// string the first two do not take them under, they are written, and
+  /// `finish` reports them as not heeded
+  /// ([`Uncarried::GaplessUnheeded`]). A stream with no Xing frame at
+  /// all reports them as not carried ([`Uncarried::Gapless`]).
   pub const fn set_gapless(&mut self, gapless: Gapless) {
     self.gapless = gapless;
   }
@@ -661,6 +682,14 @@ impl Writer {
           audio_crc,
         });
         len = len.saturating_add(frame.len() as u64);
+        // Written, and to FFmpeg and symphonia as good as not: named all
+        // the same.
+        if !gapless.is_none() && !encoder.is_heeded() {
+          report.push(Uncarried::GaplessUnheeded {
+            delay: gapless.delay(),
+            padding: gapless.padding(),
+          });
+        }
         Some(Patch {
           offset: head_len,
           frame,

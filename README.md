@@ -23,10 +23,10 @@ A pure-Rust writer for MPEG audio elementary streams (MP1, MP2 and MP3), with th
 
 - **Sans-I/O.** The core does no I/O and allocates nothing. It is handed coded frames, answers bytes for the caller to write, and at the end answers the one patch a finished stream is owed: an offset and the bytes to write there. `mpegoat::io` is a thin adapter over `std::io::Write`, and the only part that needs `std`.
 - **Frames as the encoder made them.** A frame is judged — its header, its length, its stream — and handed back as the caller's own slice, never copied. A raw MP1 or MP2 stream is frames and nothing else.
-- **The Xing/Info + LAME frame.** Reserved before the first MP3 frame and filled in after the last, from a bag of 400 byte counts and a CRC-16 of the audio, so the stream carries its frame count for VBR durations, a table of contents for seeking, and the encoder's delay and padding for gapless playback — with one seek back. A sink that cannot seek gets no Xing frame, and the loss is reported by name.
+- **The Xing/Info + LAME frame.** Reserved before the first MP3 frame and filled in after the last, from a bag of 400 byte counts and a CRC-16 of the audio, so the stream carries its frame count for VBR durations, a table of contents for seeking, and the encoder's delay and padding for gapless playback — with one seek back. Readers take the delay and padding only beside an encoder they know ([below](#what-readers-make-of-it)), so a stream that states them names its encoder, or the report says they are not heeded. A sink that cannot seek gets no Xing frame, and the loss is reported by name.
 - **Tags.** ID3v2.3 and ID3v2.4 — text frames, pictures (`APIC`), chapters (`CHAP`, `CTOC`) — and ID3v1. Cover art is given at open and written from the caller's own bytes; no audio is ever buffered for it.
 - **Constant memory.** A writer is about 5 KiB however long the stream. Nothing allocates, so no allocation can fail.
-- **Refused by name, reported by name.** What cannot be written is refused with a typed error and nothing written; what can only be written by leaving something out is written, and the report says what was left out.
+- **Refused by name, reported by name.** What cannot be written is refused with a typed error and nothing written; what can only be written by leaving something out is written, and the report says what was left out — and what was written where readers are known not to take it.
 
 ## Example
 
