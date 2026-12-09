@@ -729,8 +729,15 @@ mod tests {
   /// this target can fold and nothing holds it to the scalar road, the
   /// dispatcher takes the carry-less multiply, so C2 tested it — and the
   /// function itself, called directly, answers as the definition does.
+  /// A target with no folding has no such law.
   #[test]
-  #[cfg(not(mpegoat_force_scalar))]
+  #[cfg(all(
+    not(mpegoat_force_scalar),
+    any(
+      target_arch = "x86_64",
+      all(target_arch = "aarch64", target_endian = "little", not(miri))
+    )
+  ))]
   fn c3_the_instruction_set_the_cpu_has_is_the_one_tested() {
     let data = noise(if cfg!(miri) { 300 } else { 2048 }, 0x1234_5678);
     #[cfg(target_arch = "x86_64")]
