@@ -32,6 +32,18 @@
 //! wrong place: it gets neither ([`SinkFault::is_moved`]). Otherwise the
 //! tail is written, then the patch at its place, and the sink is left at
 //! the stream's end again.
+//!
+//! A sink may take the seek and write elsewhere all the same. **A file
+//! opened to append is one**: it seeks wherever it is sent and writes at
+//! its end, and nothing tells of it beforehand — an empty file opened so
+//! stands where a file opened to write would, until the patch is written.
+//! So `finish` asks once more, after the patch: a sink that does not
+//! stand at the patch's end did not take the patch at its place, and
+//! `finish` answers the same fault, though by then the patch's bytes lie
+//! wherever the sink put them — after the stream's end, in a file that
+//! appends — and the reserved frame is as it was reserved. Open such a
+//! sink with [`SinkWriter::open_unseekable`]: it is written to, and
+//! never back.
 
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -53,8 +65,8 @@ pub enum Stage {
   Frame,
   /// Writing the tail: the ID3v1 tag.
   Tail,
-  /// Asking where the sink stands, seeking back, writing the patch, and
-  /// seeking to the end again.
+  /// Asking where the sink stands, seeking back, writing the patch,
+  /// asking where the sink stands again, and seeking to the end again.
   Patch,
   /// Flushing the sink.
   Flush,
@@ -78,8 +90,10 @@ enum FaultCause {
   /// An earlier write failed, and nothing is written over what it left.
   #[error("an earlier write failed, and the stream ends where it did")]
   Failed,
-  /// The sink does not stand where the stream's frames end.
-  #[error("the sink stands at byte {found}, and the stream's frames end at {expected}")]
+  /// The sink does not stand where the stream has it: where the frames
+  /// end, before the tail is written, or where the patch ends, after the
+  /// patch is.
+  #[error("the sink stands at byte {found}, and the stream has it at {expected}")]
   Moved { expected: u64, found: u64 },
 }
 
@@ -110,8 +124,12 @@ impl SinkFault {
     matches!(self.cause, FaultCause::Failed)
   }
 
-  /// Whether `finish` found the sink elsewhere than where the stream's
-  /// frames end, and so wrote neither the tail nor the patch.
+  /// Whether `finish` found the sink elsewhere than where the stream has
+  /// it. Before a byte was written, where the sink did not stand at the
+  /// frames' end: it wrote neither the tail nor the patch. Or after the
+  /// patch, where the sink did not stand at the patch's end — a file
+  /// opened to append: the tail is written, and the patch's bytes lie
+  /// wherever the sink put them, not over the reserved frame.
   pub const fn is_moved(&self) -> bool {
     matches!(self.cause, FaultCause::Moved { .. })
   }
@@ -168,6 +186,12 @@ impl<W> core::fmt::Debug for SinkWriter<W> {
 impl<W: Write + Seek> SinkWriter<W> {
   /// Opens a stream over a sink that seeks, from where the sink stands,
   /// and writes its head.
+  ///
+  /// The sink must write where it was sent. A file opened to append
+  /// (`OpenOptions::append`) seeks and does not: it takes the patch at
+  /// its end, and `finish` can say so only afterwards
+  /// ([`SinkFault::is_moved`]). Open it with
+  /// [`open_unseekable`](Self::open_unseekable).
   ///
   /// The options are judged whole first, and a refusal writes nothing
   /// ([`SinkOpenError::Refused`]). `sink` is dropped with a refusal or a
@@ -312,12 +336,20 @@ impl<W: Write> SinkWriter<W> {
     }
     if let Some((patch, seek, end)) = owed {
       let fault = |error| SinkFault::io(Stage::Patch, error);
-      seek(
-        &mut sink,
-        SeekFrom::Start(start.saturating_add(patch.offset())),
-      )
-      .map_err(fault)?;
+      let at = start.saturating_add(patch.offset());
+      seek(&mut sink, SeekFrom::Start(at)).map_err(fault)?;
       sink.write_all(patch.bytes()).map_err(fault)?;
+      // A sink may take the seek and write elsewhere all the same: a file
+      // opened to append writes at its end, wherever it was sent. Where
+      // it stands now says whether the patch went to its place.
+      let expected = at.saturating_add(patch.bytes().len() as u64);
+      let found = seek(&mut sink, SeekFrom::Current(0)).map_err(fault)?;
+      if found != expected {
+        return Err(SinkFault {
+          stage: Stage::Patch,
+          cause: FaultCause::Moved { expected, found },
+        });
+      }
       seek(&mut sink, SeekFrom::Start(end)).map_err(fault)?;
     }
     sink
