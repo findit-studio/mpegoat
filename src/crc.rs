@@ -58,8 +58,8 @@ const fn tables() -> [[u16; 256]; 8] {
 /// Continues the checksum `crc` over `bytes`: slicing by eight, then a
 /// byte at a time. A checksum starts at zero.
 pub fn crc16(mut crc: u16, bytes: &[u8]) -> u16 {
-  let mut chunks = bytes.chunks_exact(8);
-  for chunk in &mut chunks {
+  let (chunks, rest) = bytes.as_chunks::<8>();
+  for chunk in chunks {
     let low = crc ^ u16::from_le_bytes([chunk[0], chunk[1]]);
     crc = TABLES[7][(low & 0xFF) as usize]
       ^ TABLES[6][(low >> 8) as usize]
@@ -70,7 +70,7 @@ pub fn crc16(mut crc: u16, bytes: &[u8]) -> u16 {
       ^ TABLES[1][chunk[6] as usize]
       ^ TABLES[0][chunk[7] as usize];
   }
-  bytewise(crc, chunks.remainder())
+  bytewise(crc, rest)
 }
 
 /// Continues the checksum `crc` over `bytes` a byte at a time, by one

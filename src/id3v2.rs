@@ -1418,8 +1418,8 @@ impl<'a> Head<'a> {
             let mut units = [0u16; 2];
             let mut bytes = [0u8; 4];
             let units = char.encode_utf16(&mut units);
-            for (pair, unit) in bytes.chunks_exact_mut(2).zip(units.iter()) {
-              pair.copy_from_slice(&unit.to_le_bytes());
+            for (pair, unit) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(units.iter()) {
+              *pair = unit.to_le_bytes();
             }
             let bytes = &bytes[..2 * units.len()];
             // A character is written whole or not yet: four bytes, each

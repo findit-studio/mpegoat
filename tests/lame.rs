@@ -604,8 +604,10 @@ fn e3_lames_own_id3v2_tag_frame_by_frame() {
     // ISO-8859-1: the same characters, a byte each.
     assert_eq!((theirs[0], ours[0]), (1, 0), "{what}");
     let wide: Vec<u16> = theirs[1..]
-      .chunks_exact(2)
-      .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+      .as_chunks::<2>()
+      .0
+      .iter()
+      .map(|&pair| u16::from_le_bytes(pair))
       .filter(|&unit| unit != 0xFEFF)
       .collect();
     let narrow: Vec<u16> = ours[1..].iter().map(|&byte| byte as u16).collect();
