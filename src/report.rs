@@ -18,6 +18,7 @@
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
 //! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
+//! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a stream of fewer than 1984 bytes before an ID3v1 tag, which FFmpeg takes for a concatenated file |
 
 use core::fmt;
 
@@ -89,6 +90,25 @@ pub enum Uncarried {
     /// The padding stated, in samples.
     padding: u16,
   },
+  /// The count of frames, to FFmpeg, and the padding with it: written,
+  /// into the Xing frame of a stream so short that the ID3v1 tag after it
+  /// makes FFmpeg take the file for a concatenated one.
+  ///
+  /// FFmpeg's reader measures the bytes from after the Xing frame's
+  /// header to the file's end, and where they are more than the frame
+  /// counts by over a sixteenth of the count, it drops the count of
+  /// frames (`mp3_parse_info_tag`, `libavformat/mp3dec.c` 176–199 in
+  /// FFmpeg 9.0.1): it states the duration by the bit rate, and, as it
+  /// cuts the padding off only by the count (263–266), decodes the
+  /// padding; it still takes the delay. The tag's 128 bytes are over a
+  /// sixteenth of a stream of fewer than 1984 bytes — about an eighth of
+  /// a second at 128 kbit/s, two seconds at 8 kbit/s. Without the ID3v1
+  /// tag ([`Options::with_id3v1`](crate::Options::with_id3v1)), FFmpeg
+  /// takes the count.
+  FrameCountUnheeded {
+    /// The bytes the Xing frame counts: its own and the frames'.
+    bytes: u32,
+  },
   /// The replay gain the caller stated: the LAME extension's.
   ReplayGain,
   /// The ID3v2 tag the options held: a layer I or II stream is frames
@@ -139,6 +159,12 @@ impl fmt::Display for Uncarried {
            Lavf or Lavc"
         )
       }
+      Self::FrameCountUnheeded { bytes } => write!(
+        f,
+        "the count of frames, and the padding with it, to FFmpeg: written, and dropped, as \
+         the ID3v1 tag after a stream of {bytes} bytes makes the file a concatenated one to \
+         FFmpeg"
+      ),
       Self::ReplayGain => f.write_str("the replay gain"),
       Self::Id3v2 => f.write_str("the ID3v2 tag"),
       Self::Id3v2Unsynchronised => f.write_str(
@@ -170,10 +196,11 @@ pub struct Report {
 impl Report {
   /// The most lines a report holds, which is every line there is, each
   /// once: the Xing frame's three, the encoder, the gapless fields not
-  /// carried and not heeded, the replay gain, the ID3v2 tag not carried
-  /// and misread, the ID3v1 tag, and each of ID3v1's five fields cut and
-  /// respelled.
-  const LINES: usize = 20;
+  /// carried and not heeded, the count not heeded, the replay gain, the
+  /// ID3v2 tag not carried and misread, the ID3v1 tag, and each of
+  /// ID3v1's five fields cut and respelled. No stream has them all at
+  /// once: some exclude others, and the most one stream has is 17.
+  const LINES: usize = 21;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

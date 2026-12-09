@@ -676,6 +676,20 @@ impl Corpus {
     serde_json::from_slice(&printed).expect("JSON")
   }
 
+  /// What FFprobe warns of as it opens `file`.
+  pub fn warnings(&self, file: &Path) -> String {
+    let output = Command::new("ffprobe")
+      .current_dir(self.dir.path())
+      .args(["-v", "warning", "-hide_banner"])
+      .arg(file)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| panic!("ffprobe does not run: {error}"));
+    let warnings = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "ffprobe failed: {warnings}");
+    warnings
+  }
+
   fn run(&self, tool: &str, first: &[&str], args: &[&str]) -> Vec<u8> {
     let output = Command::new(tool)
       .current_dir(self.dir.path())

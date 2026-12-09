@@ -823,3 +823,78 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
   let (writer, _) = Writer::open(&Options::new(Layer::II).with_id3v2(tag)).unwrap();
   assert_eq!(writer.report().uncarried(), [Uncarried::Id3v2]);
 }
+
+/// **W9 — a stream so short that FFmpeg takes the ID3v1 tag after it for
+/// more stream is reported at `finish`.** FFmpeg measures the file from
+/// after the Xing frame's header, and where that is more than the frame
+/// counts by over a sixteenth of the count, it drops the count of frames
+/// as a concatenated file's (F10 holds FFmpeg to that). Before an ID3v1
+/// tag, the measure is the count and 124 bytes more: a count of 1983
+/// bytes is named, and one of 1984 is not; nor is either without the
+/// tag, nor a stream of no Xing frame, which has no count to drop.
+#[test]
+fn w9_a_count_ffmpeg_will_drop_is_reported() {
+  let at = |bit_rate, padding, seed| {
+    filled(
+      header(
+        Version::Mpeg1,
+        Layer::III,
+        bit_rate,
+        0,
+        padding,
+        ChannelMode::Stereo,
+      ),
+      seed,
+    )
+  };
+  // The Xing frame is of the first frame's 128 kbit/s, 417 bytes; then
+  // 417, 1044 or 1045 at 320 kbit/s, and 105 at 32 kbit/s.
+  let short = [at(9, false, 1), at(14, false, 2), at(1, true, 3)];
+  let shortest_not = [at(9, false, 1), at(14, true, 2), at(1, true, 3)];
+  let long: Vec<Vec<u8>> = (0..10).map(|index| at(9, false, index)).collect();
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let lame = Encoder::new(b"LAME3.100").unwrap();
+  let options = Options::new(Layer::III).with_encoder(lame);
+  let tagged = options.with_id3v1(Id3v1::new().with_title("W9"));
+  for (frames, bytes, named) in [
+    (&short[..], 1983, true),
+    (&shortest_not[..], 1984, false),
+    (&long[..], 11 * 417, false),
+  ] {
+    for (options, tag) in [(&tagged, true), (&options, false)] {
+      let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |writer| {
+        writer.set_gapless(gapless)
+      });
+      // The count is the stream's, from the Xing frame's first byte.
+      assert_eq!(Parsed::read(&stream).xing().unwrap().bytes, bytes);
+      if named && tag {
+        assert_eq!(
+          finished.report().uncarried(),
+          [Uncarried::FrameCountUnheeded { bytes }],
+          "{bytes} bytes"
+        );
+      } else {
+        assert!(finished.report().is_empty(), "{bytes} bytes, tag: {tag}");
+      }
+    }
+  }
+  assert_eq!(
+    Uncarried::FrameCountUnheeded { bytes: 1983 }.to_string(),
+    "the count of frames, and the padding with it, to FFmpeg: written, and dropped, as the \
+     ID3v1 tag after a stream of 1983 bytes makes the file a concatenated one to FFmpeg"
+  );
+
+  // No Xing frame: no count to drop, but what a sink that cannot seek
+  // leaves out.
+  let unseekable = tagged.with_sink(Sink::Unseekable);
+  let (_, finished) = write(&unseekable, short.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::Encoder,
+    ]
+  );
+}

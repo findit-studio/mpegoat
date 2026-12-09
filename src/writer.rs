@@ -172,6 +172,13 @@ impl<'a> Options<'a> {
   }
 
   /// Sets the ID3v1 tag written after the last frame (consuming builder).
+  ///
+  /// **FFmpeg takes a very short stream before it for a concatenated
+  /// file.** It reads the tag's 128 bytes as more stream than the Xing
+  /// frame counts, and where they are over a sixteenth of the count — a
+  /// stream of fewer than 1984 bytes — it drops the count of frames: it
+  /// states the duration by the bit rate, and leaves the padding in.
+  /// `finish` reports such a stream ([`Uncarried::FrameCountUnheeded`]).
   #[must_use]
   pub const fn with_id3v1(mut self, tag: Id3v1<'a>) -> Self {
     self.id3v1 = Some(tag);
@@ -409,6 +416,17 @@ impl fmt::Debug for Finished {
       .field("len", &self.len)
       .finish()
   }
+}
+
+/// Whether FFmpeg takes a stream of `bytes` from its Xing frame's first,
+/// and `after` bytes after it, for a concatenated file, and drops the
+/// frame's count (`mp3_parse_info_tag`, `libavformat/mp3dec.c` 176–199 in
+/// FFmpeg 9.0.1): it measures from after the frame's four-byte header to
+/// the file's end, and where that is more than the count by over a
+/// sixteenth of the count, it is a concatenated file.
+const fn concatenated_to_ffmpeg(bytes: u64, after: u64) -> bool {
+  let measured = (bytes + after).saturating_sub(4);
+  measured > bytes && measured - bytes > bytes >> 4
 }
 
 /// An MPEG audio elementary stream, being written (see
@@ -708,6 +726,13 @@ impl Writer {
           audio_crc,
         });
         len = len.saturating_add(frame.len() as u64);
+        // Counted, and taken for a concatenated file's count by FFmpeg:
+        // named.
+        if id3v1.is_some() && concatenated_to_ffmpeg(bytes, ID3V1_LEN as u64) {
+          report.push(Uncarried::FrameCountUnheeded {
+            bytes: bytes as u32,
+          });
+        }
         // Written, and to FFmpeg and symphonia as good as not: named all
         // the same.
         if let Some(gapless) = gapless

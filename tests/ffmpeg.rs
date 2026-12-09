@@ -17,11 +17,13 @@ mod support;
 use std::num::NonZeroU8;
 
 use mpegoat::{
-  Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Version, Layer, Options,
-  Picture, PictureType, Sink, TextFrame, Uncarried, Version,
+  ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Version, Layer,
+  Options, Picture, PictureType, Sink, TextFrame, Uncarried, Version,
 };
 use serde_json::Value;
-use support::{ChapterSizes, Corpus, OwnedTag, Parsed, SOURCES, Source, Xing, crc16, write};
+use support::{
+  ChapterSizes, Corpus, OwnedTag, Parsed, SOURCES, Source, Xing, crc16, header, silent, write,
+};
 
 /// A number FFprobe prints, as a number or as a string of one.
 fn number(value: &Value) -> f64 {
@@ -986,6 +988,59 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
       let (samples, report) = heard(encoder, None);
       assert_eq!(samples, coded, "{what}");
       assert!(report.is_empty(), "{what}: {report:?}");
+    }
+  }
+}
+
+/// **F10 — FFmpeg drops the count of a stream so short that the ID3v1
+/// tag after it is over a sixteenth of it, and the report says so before
+/// FFmpeg does.** Three frames of silence, 1983 bytes with the Xing
+/// frame, and the same with a byte of padding more, 1984: each with
+/// LAME's string, a delay of 576 and a padding of 1000, and with an
+/// ID3v1 tag and without. FFmpeg warns of a concatenated file exactly
+/// where the report names the count ([`Uncarried::FrameCountUnheeded`]):
+/// there it takes the delay, and decodes what the count would have cut
+/// off; elsewhere it takes both.
+#[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
+fn f10_ffmpeg_drops_the_count_where_the_report_says() {
+  let corpus = Corpus::new();
+  let at = |bit_rate, padding| {
+    silent(header(
+      Version::Mpeg1,
+      Layer::III,
+      bit_rate,
+      0,
+      padding,
+      ChannelMode::Stereo,
+    ))
+  };
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let options = Options::new(Layer::III).with_encoder(Encoder::new(b"LAME3.100").unwrap());
+  let tagged = options.with_id3v1(Id3v1::new().with_title("F10"));
+  let coded = 3 * 1152;
+  let trimmed = coded - 576 - 1000;
+  let uncut = coded - 576 - Gapless::DECODER_DELAY as usize;
+  for (padded, bytes) in [(false, 1983), (true, 1984)] {
+    let frames = [at(9, false), at(14, padded), at(1, true)];
+    for (options, tag) in [(&tagged, true), (&options, false)] {
+      let what = format!("{bytes} bytes, tag: {tag}");
+      let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |writer| {
+        writer.set_gapless(gapless)
+      });
+      assert_eq!(Parsed::read(&stream).xing().unwrap().bytes, bytes);
+      let file = corpus.put("ours.mp3", &stream);
+      let warned = corpus
+        .warnings(&file)
+        .contains("invalid concatenated file detected");
+      let named = finished
+        .report()
+        .uncarried()
+        .contains(&Uncarried::FrameCountUnheeded { bytes });
+      assert_eq!(warned, named, "{what}");
+      assert_eq!(named, tag && bytes == 1983, "{what}");
+      let samples = corpus.decode(&file).len() / (2 * 2);
+      assert_eq!(samples, if named { uncut } else { trimmed }, "{what}");
     }
   }
 }
