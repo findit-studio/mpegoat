@@ -64,7 +64,7 @@ tar -xzf "$work/lame.tar.gz" -C "$work"
   # cached prefix depends on nothing outside itself. The laws encode and
   # never decode, so LAME's decoder (libmpg123) is left out.
   #
-  # Three answers are given to configure, and a flag to the compiler:
+  # Two answers are given to configure, and two flags to the compiler:
   #
   # - `am_cv_func_iconv_works=yes`: the law E3 holds LAME to the UTF-16
   #   text frames its program writes where it is built with iconv — as
@@ -76,8 +76,13 @@ tar -xzf "$work/lame.tar.gz" -C "$work"
   #   that same program calls ID3 functions `lame.h` no longer declares,
   #   which C23 refuses and earlier C lets by with this flag — Homebrew's
   #   formula builds it so (https://sourceforge.net/p/lame/bugs/517/).
+  # - `-Wno-incompatible-pointer-types`: `set_id3v2tag` in that program
+  #   hands a UTF-8 string, typed as UTF-16 units, to
+  #   `id3tag_set_textinfo_utf8`, which takes `char const *`. The bytes
+  #   are the UTF-8 ones whatever the type says; clang warns of it, and
+  #   GCC 14 on (Ubuntu 26.04's) refuses it unless told otherwise.
   ac_cv_prog_cc_c23=no am_cv_func_iconv_works=yes ./configure \
-    CFLAGS="-O2 -Wno-implicit-function-declaration" \
+    CFLAGS="-O2 -Wno-implicit-function-declaration -Wno-incompatible-pointer-types" \
     --prefix="$PREFIX" \
     --disable-shared \
     --enable-static \
