@@ -53,8 +53,11 @@
 //! after the tag's header as one unit, and its tag size counts the bytes
 //! as written; version 2.4 treats each frame's content apart, marks every
 //! frame (format flags `0x0003`) and gives each a data length indicator,
-//! the content's length before the zeros. Both set the header's flag
-//! `0x80`.
+//! the content's length before the zeros. Version 2.4 sets the header's
+//! flag `0x80`; version 2.3 sets it where a zero went in, for the flag
+//! says the tag holds a false synchronisation, now corrected (ID3v2.3
+//! §5), and a version 2.3 tag the scheme leaves as it was is written
+//! without it — the same bytes as a tag that never asked for it.
 //!
 //! **FFmpeg misreads version 2.3's.** A version 2.3 frame's size is its
 //! content's before the zeros went in — the tag is one unit, and a reader
@@ -67,9 +70,12 @@
 //! title. mutagen, and a reader written to the format, read the same tag
 //! whole. Version 2.4's, a frame at a time, FFmpeg reads right. So a tag
 //! FFmpeg is to read is of version 2.4, or is written without; and a
-//! version 2.3 tag that unsynchronisation changed — it changes nothing
-//! where no two bytes read as a sync word — is reported by name
+//! version 2.3 tag the scheme put a zero into before its last frame's
+//! end is reported by name
 //! ([`Uncarried::Id3v2Unsynchronised`](crate::Uncarried::Id3v2Unsynchronised)).
+//! A zero after that end — where the last frame ends on `0xFF`, before
+//! the padding or at the tag's end — FFmpeg takes for padding, which is
+//! where it lies, and reads the tag right: not reported.
 //!
 //! # What is refused, by name
 //!
@@ -103,7 +109,7 @@ pub enum Id3v2Version {
   /// ID3v2.3: plain 32-bit frame sizes, ISO-8859-1 or UTF-16 text.
   ///
   /// Its unsynchronisation is of the whole tag, which FFmpeg's reader
-  /// misreads wherever it put a zero in
+  /// misreads wherever it put a zero into a frame
   /// ([`Id3v2::with_unsynchronisation`]).
   V3,
   /// ID3v2.4: synchsafe frame sizes, UTF-8 text. FFmpeg's default
@@ -608,13 +614,15 @@ impl<'a> Id3v2<'a> {
   /// Turns unsynchronisation on or off (consuming builder).
   ///
   /// **A version 2.3 tag written so is one FFmpeg misreads**, wherever
-  /// the scheme put a zero in: it reads the frame the zero falls in cut
-  /// short, and the frames after it from the wrong place or not at all
-  /// (see [the module](self#unsynchronisation)). A tag FFmpeg is to read
-  /// is of version 2.4 ([`Id3v2Version::V4`], the default), whose
+  /// the scheme put a zero into a frame: it reads the frame the zero falls
+  /// in cut short, and the frames after it from the wrong place or not at
+  /// all (see [the module](self#unsynchronisation)). A tag FFmpeg is to
+  /// read is of version 2.4 ([`Id3v2Version::V4`], the default), whose
   /// unsynchronisation it reads right, or is written without. A stream
-  /// opened with a version 2.3 tag the scheme changed reports it
-  /// ([`Uncarried::Id3v2Unsynchronised`](crate::Uncarried::Id3v2Unsynchronised)).
+  /// opened with a version 2.3 tag the scheme put a zero into a frame of
+  /// reports it
+  /// ([`Uncarried::Id3v2Unsynchronised`](crate::Uncarried::Id3v2Unsynchronised));
+  /// a version 2.3 tag the scheme leaves as it was is written without it.
   #[must_use]
   pub const fn with_unsynchronisation(mut self, on: bool) -> Self {
     self.unsynchronisation = on;
@@ -657,8 +665,17 @@ impl<'a> Id3v2<'a> {
     if body > Self::SIZE_MAX {
       return Err(Id3v2Refusal::TooLarge { bytes: body });
     }
+    // A version 2.3 tag the scheme leaves as it was is written without
+    // it: the header's flag says the tag holds a false synchronisation,
+    // now corrected (ID3v2.3 §5), and this one holds none.
+    let plain = self.with_unsynchronisation(false);
+    let tag = if self.unsync_whole() && body == plain.body_len() {
+      plain
+    } else {
+      *self
+    };
     Ok(Head {
-      tag: Some(*self),
+      tag: Some(tag),
       body,
       at: Cursor::START,
       offset: 0,
@@ -717,11 +734,29 @@ impl<'a> Id3v2<'a> {
   }
 
   /// Whether this is a version 2.3 tag that unsynchronisation puts a zero
-  /// into: the tag FFmpeg's reader misreads (see [the module](self)). One
-  /// more count of the tag, made only of a version 2.3 tag that asks for
-  /// the scheme.
-  pub(crate) fn unsync_changes_whole(&self) -> bool {
-    self.unsync_whole() && self.body_len() != self.with_unsynchronisation(false).body_len()
+  /// into before its last frame's end: the tag FFmpeg's reader misreads
+  /// (see [the module](self)). A zero after the last frame's last byte —
+  /// where that byte is `0xFF`, before the padding or at the tag's end —
+  /// FFmpeg takes for the padding it lies in, and reads the tag right.
+  /// One more count of the tag, to its first zero, made only of a version
+  /// 2.3 tag that asks for the scheme.
+  pub(crate) fn unsync_misread(&self) -> bool {
+    if !self.unsync_whole() {
+      return false;
+    }
+    let mut unsync = Unsync::new();
+    let mut at = Cursor::START;
+    while let Some((run, zone, next)) = self.step(at) {
+      if zone == Zone::Padding {
+        break;
+      }
+      let len = run.len();
+      if unsync.count(run) != len {
+        return true;
+      }
+      at = next;
+    }
+    false
   }
 
   /// The top-level frames: the text frames, the table of contents where
@@ -1665,13 +1700,17 @@ mod tests {
       frame(&mut body, b"APIC", &content);
     }
     body.resize(body.len() + tag.padding as usize, 0);
+    // Version 2.3 flags the tag only where a zero went in.
+    let mut flagged = by_frame;
     if tag.unsynchronisation && !v4 {
-      body = unsynchronise(&body);
+      let written = unsynchronise(&body);
+      flagged = written != body;
+      body = written;
     }
 
     let mut out = b"ID3".to_vec();
     out.extend_from_slice(&[if v4 { 4 } else { 3 }, 0]);
-    out.push(if tag.unsynchronisation { 0x80 } else { 0 });
+    out.push(if flagged { 0x80 } else { 0 });
     out.extend_from_slice(&safe(body.len()));
     out.extend_from_slice(&body);
     out
@@ -1930,20 +1969,27 @@ mod tests {
     /// a frame; and with the zeros a reader takes out, it is the tag as it
     /// would be written plain — the whole body in version 2.3, each
     /// frame's content in 2.4, whose data length indicator is that
-    /// content's length.
+    /// content's length. Version 2.4 flags it; version 2.3 flags it where
+    /// a zero went in, and where none did, it is the plain tag, byte for
+    /// byte.
     #[test]
     fn i3_an_unsynchronised_tag_holds_no_sync_word_and_reads_back(parts in owned()) {
       parts.with(|tag| {
         let plain = collect(tag.with_unsynchronisation(false).encode().unwrap());
         let written = collect(tag.with_unsynchronisation(true).encode().unwrap());
-        prop_assert_eq!(written[5], 0x80);
         prop_assert!(!written.windows(2).any(|pair| pair[0] == 0xFF && pair[1] >= 0xE0));
         prop_assert_ne!(*written.last().unwrap(), 0xFF);
         match tag.version {
           Id3v2Version::V3 => {
             prop_assert!(resynchronise(&written[10..]) == plain[10..]);
+            if written[10..] == plain[10..] {
+              prop_assert!(written == plain);
+            } else {
+              prop_assert_eq!(written[5], 0x80);
+            }
           }
           Id3v2Version::V4 => {
+            prop_assert_eq!(written[5], 0x80);
             // Frame by frame, both tags in step.
             let (mut at, mut plain_at) = (10, 10);
             while at < written.len() && written[at] != 0 {
@@ -1975,7 +2021,8 @@ mod tests {
     /// string's own bytes — which the head never copies when they do not
     /// fit and need no zeros put in. So every picture too long for the
     /// buffer is lent, and an unsynchronised tag, which is written through
-    /// the buffer, lends nothing.
+    /// the buffer, lends nothing — but a version 2.3 tag the scheme leaves
+    /// as it was, which is written plain, its flag unset.
     #[test]
     fn i4_a_run_is_the_heads_buffer_or_the_callers_own_bytes(parts in owned()) {
       parts.with(|tag| {
@@ -2003,7 +2050,8 @@ mod tests {
           .iter()
           .filter(|picture| picture.data.len() > Head::BUFFER)
           .count();
-        if tag.unsynchronisation {
+        let flagged = collect(tag.encode().unwrap())[5] == 0x80;
+        if flagged {
           prop_assert_eq!(long, 0);
         } else {
           prop_assert!(pictures >= lendable);

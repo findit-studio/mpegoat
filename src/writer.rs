@@ -488,7 +488,7 @@ impl Writer {
       Some(tag) if tagged => {
         let head = tag.encode()?;
         // Written as the format has it, and misread by FFmpeg: named.
-        if tag.unsync_changes_whole() {
+        if tag.unsync_misread() {
           report.push(Uncarried::Id3v2Unsynchronised);
         }
         head

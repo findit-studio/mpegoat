@@ -6,7 +6,7 @@ mod support;
 
 use mpegoat::{
   ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head, HeaderRefusal,
-  Id3v1, Id3v2, Layer, Options, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
+  Id3v1, Id3v2, Layer, Options, Picture, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use proptest::prelude::*;
 use support::{Parsed, crc16, filled, header, silent, write};
@@ -764,32 +764,52 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
   assert_eq!(finished.report().uncarried().len(), 3);
 }
 
-/// **W8 — a version 2.3 tag that unsynchronisation changed is reported at
-/// open, for FFmpeg misreads it.** The scheme puts a zero after a `0xFF`
-/// that would read as a sync word, and version 2.3 counts a frame's size
-/// before the zeros went in — which FFmpeg's reader does not (F4 holds
-/// FFmpeg to that). So a version 2.3 tag the scheme put a zero into is
-/// written as the format has it, and named in the report before a byte of
-/// it is yielded; a tag the scheme left as it was — no two of its bytes
-/// read as a sync word — is the same file as without, and is not named;
-/// nor is a version 2.4 tag, whose unsynchronisation FFmpeg reads right;
-/// nor a layer that carries no tag at all, which has its own name.
+/// **W8 — a version 2.3 tag that unsynchronisation put a zero into a
+/// frame of is reported at open, for FFmpeg misreads it.** The scheme
+/// puts a zero after a `0xFF` that would read as a sync word, and version
+/// 2.3 counts a frame's size before the zeros went in — which FFmpeg's
+/// reader does not (F4 holds FFmpeg to that). So a version 2.3 tag the
+/// scheme put a zero into a frame of is written as the format has it,
+/// and named in the report before a byte of it is yielded. A zero after
+/// the last frame's last byte, where that is `0xFF` — before the padding,
+/// or at the tag's end — FFmpeg reads as padding (F4 again): written, and
+/// not named. A tag the scheme left as it was — no two of its bytes read
+/// as a sync word — is written without it, the same bytes as a tag that
+/// never asked for it, its flag unset; nor is it named. Nor is a version
+/// 2.4 tag, whose unsynchronisation FFmpeg reads right, nor a layer that
+/// carries no tag at all, which has its own name.
 #[test]
 fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
+  use mpegoat::Id3v2Version::{V3, V4};
+
   let bytes = |options: &Options<'_>| write(options, [], |_| {}).0;
   // UTF-16 with its byte order mark, `FF FE`: a zero goes in.
   let marked = [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte")];
   // ISO-8859-1, and no `0xFF` in the tag: none does.
   let plain = [TextFrame::new(FrameId::TIT2, "W8")];
-  for (text, version, on, named) in [
-    (&marked, mpegoat::Id3v2Version::V3, true, true),
-    (&marked, mpegoat::Id3v2Version::V3, false, false),
-    (&plain, mpegoat::Id3v2Version::V3, true, false),
-    (&marked, mpegoat::Id3v2Version::V4, true, false),
-    (&plain, mpegoat::Id3v2Version::V4, true, false),
+  // And a last frame that ends on `0xFF`: a zero goes in after it.
+  let data = [0x89, b'P', b'N', b'G', 0xFF];
+  let ending = [Picture::new("image/png", &data)];
+  for (text, pictures, version, on, padding, named, changed) in [
+    (&marked, &[][..], V3, true, 0, true, true),
+    (&marked, &[], V3, false, 0, false, false),
+    (&plain, &[], V3, true, 0, false, false),
+    (&plain, &ending, V3, true, 0, false, true),
+    (&plain, &ending, V3, true, 10, false, true),
+    (&marked, &[], V4, true, 0, false, true),
+    // Version 2.4 marks every frame, a zero in it or none.
+    (&plain, &[], V4, true, 0, false, true),
   ] {
-    let what = format!("{:?} in {version:?}, unsynchronised: {on}", text[0]);
-    let tag = Id3v2::new().with_version(version).with_text(text);
+    let what = format!(
+      "{:?} and {} pictures in {version:?}, unsynchronised: {on}, padding: {padding}",
+      text[0],
+      pictures.len()
+    );
+    let tag = Id3v2::new()
+      .with_version(version)
+      .with_text(text)
+      .with_pictures(pictures)
+      .with_padding(padding);
     let options = Options::new(Layer::III).with_id3v2(tag.with_unsynchronisation(on));
     let (writer, _) = Writer::open(&options).unwrap();
     if named {
@@ -801,12 +821,16 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
     } else {
       assert!(writer.report().is_empty(), "{what}");
     }
-    // Named exactly where the scheme changed the tag's bytes.
     let without = bytes(&Options::new(Layer::III).with_id3v2(tag));
     let with = bytes(&options);
-    let changed = with[10..] != without[10..];
-    if matches!(version, mpegoat::Id3v2Version::V3) {
-      assert_eq!(changed, named, "{what}");
+    assert_eq!(with[10..] != without[10..], changed, "{what}");
+    if version == V3 {
+      // Flagged where a zero went in; and where none did, the tag that
+      // never asked for the scheme, byte for byte.
+      assert_eq!(with[5] == 0x80, changed, "{what}");
+      if !changed {
+        assert!(with == without, "{what}");
+      }
     }
   }
   assert_eq!(
@@ -817,7 +841,7 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
 
   // A layer that carries no tag: not carried, and nothing to misread.
   let tag = Id3v2::new()
-    .with_version(mpegoat::Id3v2Version::V3)
+    .with_version(V3)
     .with_unsynchronisation(true)
     .with_text(&marked);
   let (writer, _) = Writer::open(&Options::new(Layer::II).with_id3v2(tag)).unwrap();

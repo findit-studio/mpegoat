@@ -14,7 +14,7 @@
 //! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open | MP3 into a sink that cannot seek: no Xing frame is written, as its fields are known only after the stream |
 //! | [`Uncarried::Encoder`] | at open; at `finish` | at open the same, where an encoder was named, or a layer I or II stream, which has no place for it; at `finish` a stream of no frame, whose Xing frame was never reserved |
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
-//! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation changed: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
+//! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
 //! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
@@ -115,12 +115,13 @@ pub enum Uncarried {
   /// alone.
   Id3v2,
   /// The ID3v2 tag, to FFmpeg: a version 2.3 tag that unsynchronisation
-  /// put a zero into. It is written as the format has it, and FFmpeg's
-  /// reader takes a frame's size for its bytes in the file: it reads the
-  /// frame the first zero falls in cut short, and the frames after it
-  /// from the wrong place or not at all
+  /// put a zero into a frame of. It is written as the format has it, and
+  /// FFmpeg's reader takes a frame's size for its bytes in the file: it
+  /// reads the frame the first zero falls in cut short, and the frames
+  /// after it from the wrong place or not at all
   /// ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)).
-  /// Version 2.4's it reads right.
+  /// A zero after the last frame it takes for padding, and reads right;
+  /// version 2.4's tag it reads right.
   Id3v2Unsynchronised,
   /// The ID3v1 tag the options held: a layer I or II stream is frames
   /// alone.

@@ -527,6 +527,12 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
 /// four is — and FFmpeg does not read it back whole: were it ever to,
 /// this law fails, and the report's line has had its day. The `id3` crate
 /// reads such a tag as the format says (the laws in `tests/readers.rs`).
+///
+/// **Not named: a zero after the last frame.** A version 2.3 tag whose
+/// last frame ends on `0xFF`, and has no other byte the scheme changes,
+/// takes a zero after that frame — before the padding, or at the tag's
+/// end — which FFmpeg takes for padding: it reads the tag right, and the
+/// report is empty.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f4_ffmpegs_demuxer_reads_back_the_tags() {
@@ -657,6 +663,49 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       reference.audio().len() as f64,
       "{what}"
     );
+  }
+
+  // A zero after the last frame, and none before: read right, not named.
+  let text = [TextFrame::new(FrameId::TIT2, "Chirp")];
+  // A bitmap of one pixel, its row padded to four bytes with `0xFF`: no
+  // other `0xFF` in it.
+  let mut data = Vec::new();
+  data.extend_from_slice(b"BM");
+  for field in [58u32, 0, 54, 40, 1, 1] {
+    data.extend_from_slice(&field.to_le_bytes());
+  }
+  data.extend_from_slice(&[1, 0, 24, 0]);
+  for field in [0u32, 4, 2835, 2835, 0, 0] {
+    data.extend_from_slice(&field.to_le_bytes());
+  }
+  data.extend_from_slice(&[0x40, 0x80, 0xC0, 0xFF]);
+  assert_eq!(data.len(), 58);
+  let pictures = [Picture::new("image/bmp", &data).with_kind(PictureType::FrontCover)];
+  for padding in [0, 10] {
+    let tag = Id3v2::new()
+      .with_version(Id3v2Version::V3)
+      .with_unsynchronisation(true)
+      .with_text(&text)
+      .with_pictures(&pictures)
+      .with_padding(padding);
+    let plain = tag.with_unsynchronisation(false).encode().unwrap().len();
+    assert_eq!(tag.encode().unwrap().len(), plain + 1, "a zero went in");
+    let options = like(source, &xing).with_id3v2(tag);
+    let gapless = Gapless::new(xing.delay, xing.padding).expect("twelve bits each");
+    let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
+      writer.set_gapless(gapless)
+    });
+    assert!(finished.report().is_empty(), "padding {padding}");
+    corpus.put("ours.mp3", &stream);
+    let probed = corpus.probe(&["-show_format"], &corpus.path("ours.mp3"));
+    assert_eq!(
+      probed["format"]["tags"]["title"], "Chirp",
+      "padding {padding}"
+    );
+    let handed_back = corpus.ffmpeg(&[
+      "-i", "ours.mp3", "-map", "0:v:0", "-c", "copy", "-f", "data", "-",
+    ]);
+    assert_eq!(handed_back, data, "padding {padding}: the picture's bytes");
   }
 
   // The ID3v1 tag, which FFmpeg reads where no ID3v2 tag gave it a tag.
