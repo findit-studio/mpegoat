@@ -697,3 +697,80 @@ impl Writer {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A frame of silence: MPEG-1 layer III at 128 kbit/s and 44.1 kHz,
+  /// 417 bytes.
+  fn frame() -> [u8; 417] {
+    let mut frame = [0u8; 417];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    frame
+  }
+
+  /// **V1 — the frame that would take a stream past what its Xing frame
+  /// counts is refused, and the stream is finished at the count it
+  /// holds.** A stream's bytes are counted in 64 bits; the Xing frame
+  /// states them in 32. The frame that takes them to 2³² − 1 exactly is
+  /// taken; the next is refused by name, with the bytes it would have
+  /// made, and the writer is as it was; and the stream then finishes with
+  /// the count it reached, whole. A stream with no Xing frame has no such
+  /// end: its counts are the writer's own, and saturate.
+  #[test]
+  fn v1_a_stream_ends_where_its_xing_frame_stops_counting() {
+    let frame = frame();
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    assert_eq!(writer.frame(&frame).unwrap().reserved().len(), 417);
+    // As after frames up to one short of the count: a writer keeps no
+    // byte of a frame, so the count is all there is of them.
+    writer.audio_len = u32::MAX as u64 - 417 - 417;
+    writer.frames = 10_000_000;
+    assert!(writer.frame(&frame).is_ok());
+    assert_eq!(writer.len(), u32::MAX as u64);
+
+    let before = (writer.len(), writer.frames(), writer.samples(), writer.audio_crc);
+    assert_eq!(
+      writer.frame(&frame).map(|_| ()).unwrap_err(),
+      FrameRefusal::StreamTooLong {
+        bytes: u32::MAX as u64 + 417
+      }
+    );
+    assert_eq!(
+      (writer.len(), writer.frames(), writer.samples(), writer.audio_crc),
+      before
+    );
+    // A frame that is no frame is still refused for what it is.
+    assert_eq!(
+      writer.frame(&frame[..3]).map(|_| ()).unwrap_err(),
+      FrameRefusal::Truncated { len: 3 }
+    );
+
+    let finished = writer.finish();
+    assert_eq!(finished.len(), u32::MAX as u64);
+    assert_eq!(finished.frames(), 10_000_001);
+    let patch = finished.patch().expect("a patch");
+    // The tag lies 36 bytes in: its frames, its bytes, its music length.
+    let field = |at: usize| u32::from_be_bytes(patch.bytes()[36 + at..36 + at + 4].try_into().unwrap());
+    assert_eq!(field(8), 10_000_001);
+    assert_eq!(field(12), u32::MAX);
+    assert_eq!(field(148), u32::MAX);
+
+    // No Xing frame, no such end.
+    let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
+    let (mut writer, _) = Writer::open(&unseekable).unwrap();
+    writer.frame(&frame).unwrap();
+    writer.audio_len = u32::MAX as u64 * 4;
+    assert!(writer.frame(&frame).is_ok());
+    writer.audio_len = u64::MAX - 100;
+    writer.frames = u64::MAX;
+    writer.samples = u64::MAX - 1;
+    assert!(writer.frame(&frame).is_ok());
+    let finished = writer.finish();
+    assert_eq!(
+      (finished.len(), finished.frames(), finished.samples()),
+      (u64::MAX, u64::MAX, u64::MAX)
+    );
+  }
+}
