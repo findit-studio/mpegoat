@@ -16,7 +16,7 @@ use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v1Field, Id3v2,
   Id3v2Version, Layer, Options, Picture, PictureType, Place, TextFrame, Uncarried, Version,
 };
-use support::{Corpus, Parsed, SOURCES, filled, header, silent, write};
+use support::{Corpus, Parsed, SOURCES, filled, header, silent, symphonia_seek, write};
 use symphonia::core::{
   codecs::{
     CodecParameters,
@@ -757,4 +757,71 @@ fn r6_the_reserved_frame_is_a_frame_of_silence() {
   }
   // No tag in it yet, so the reserved frame is one of the packets.
   assert_eq!(packets, 21);
+}
+
+/// **R7 — an independent reader seeks to the frame that holds the time
+/// asked for, and the table of contents names a frame near it.** A
+/// variable bit rate stream of 576 frames made by hand, each told apart
+/// by its bytes. symphonia's sample-accurate seek — which finds its
+/// place by reading the frames' headers from the first, not by the table
+/// — to the first sample of the frame at 10, 25, 50, 75 and 90% of the
+/// stream states that sample, and hands out a packet that is byte for
+/// byte one of the frames handed in, at most three frames before the one
+/// asked for: the frames its decoder takes the bit reservoir from
+/// (`main_data_begin`; symphonia 0.6.1 keeps four frames back). The
+/// table's entry for the same percentage, read as FFmpeg reads it
+/// (`Parsed::toc_frame`), names a frame within a 64th of the stream of
+/// the one asked for, as FFmpeg's own muxer's does (F5, where FFmpeg's
+/// demuxer seeks by it). And a picture of 1 MiB before the stream moves
+/// every byte and no landing: the table's bytes are the same, and so is
+/// where both readers land.
+#[test]
+fn r7_an_independent_reader_seeks_to_the_frame_asked_for() {
+  let made = frames(
+    Version::Mpeg1,
+    Layer::III,
+    0,
+    ChannelMode::JointStereo,
+    &[9, 1, 14, 5, 11, 3],
+    576,
+  );
+  let picture = vec![0x5Au8; 1 << 20];
+  let pictures = [Picture::new("image/jpeg", &picture).with_kind(PictureType::FrontCover)];
+  let mut seen = Vec::new();
+  for tagged in [false, true] {
+    let mut options = Options::new(Layer::III);
+    if tagged {
+      options = options.with_id3v2(Id3v2::new().with_pictures(&pictures));
+    }
+    let (stream, finished) = write(&options, made.iter().map(Vec::as_slice), |_| {});
+    assert!(finished.report().is_empty());
+    let parsed = Parsed::read(&stream);
+    let toc = parsed.xing().expect("a Xing frame").toc;
+    let mut landings = Vec::new();
+    for percent in [10u64, 25, 50, 75, 90] {
+      let asked = percent * made.len() as u64 / 100;
+      let what = format!("{percent}%, tagged: {tagged}");
+      let seek = symphonia_seek(&stream, asked, 1152);
+      let landed = made
+        .iter()
+        .position(|frame| **frame == *seek.packet)
+        .unwrap_or_else(|| panic!("{what}: symphonia hands out no frame handed in"));
+      assert_eq!(seek.actual - seek.start, landed as i64 * 1152, "{what}");
+      assert!(
+        (asked.saturating_sub(3)..=asked).contains(&(landed as u64)),
+        "{what}: asked for frame {asked}, symphonia lands on {landed}"
+      );
+      let by_table = parsed.toc_frame(percent as usize);
+      assert!(
+        by_table.abs_diff(asked as usize) <= made.len() / 64,
+        "{what}: the table names frame {by_table} for frame {asked}"
+      );
+      eprintln!(
+        "{what}: frame {asked} asked, symphonia lands on {landed}, the table names {by_table}"
+      );
+      landings.push((landed, by_table));
+    }
+    seen.push((toc, landings));
+  }
+  assert_eq!(seen[0], seen[1], "a 1 MiB tag moves a landing");
 }

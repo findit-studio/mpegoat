@@ -1,7 +1,8 @@
 //! The laws of what readers make of a file, against what the caller
 //! offered: FFmpeg and mpg123 decode the samples, the duration and the
-//! gain the writer was given — or the writer refused it by name, or its
-//! report names the difference.
+//! gain the writer was given, and FFmpeg reads the text and the pictures
+//! of its tags — or the writer refused it by name, or its report names
+//! the difference.
 //!
 //! Every law here writes real encoder frames — libmp3lame's and FFmpeg's
 //! own layer II encoder's, through the `ffmpeg` CLI at run time — and
@@ -20,8 +21,9 @@ mod support;
 use std::path::Path;
 
 use mpegoat::{
-  Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Id3v2, Layer, Options, Originator,
-  ReplayGain, Sink, TextFrame, Uncarried, Writer,
+  Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Id3v1, Id3v1Field, Id3v2,
+  Id3v2Refusal, Layer, OpenError, Options, Originator, Picture, PictureType, Place, ReplayGain,
+  Sink, TextFrame, Uncarried, Writer,
 };
 use serde_json::Value;
 use support::{Corpus, Parsed, SOURCES, write};
@@ -383,4 +385,215 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
   assert!(corpus.opens(&corpus.put("tag.mp3", &stream)).is_err());
   let (stream, finished) = write(&Options::new(Layer::III), [], |_| {});
   assert!(stream.is_empty() && finished.report().is_empty());
+}
+
+/// The tags FFprobe reads of `file`.
+fn tags(corpus: &Corpus, file: &Path) -> Value {
+  corpus.probe(&["-show_format"], file)["format"]["tags"].clone()
+}
+
+/// **B6 — the text FFmpeg reads of the tags is the text given, or the
+/// report names it.** Over libmp3lame's frames, a version 2.4 tag of a
+/// title of no character, a list of two artists, a genre that opens with
+/// a number and two musicians' pairs: FFprobe reads no title, the first
+/// artist, ID3v1's genre 80 for `80s Pop` and the first value of the
+/// pairs — and the report names the first of each kind, while an album,
+/// a `TXXX` of an empty value and the genres `17` and `Electronic` read
+/// as given, and are not named. An ID3v1 tag alone, of `Déjà vu`, a
+/// field that ends in spaces, `ÿ` and a year of spaces: FFprobe reads
+/// each otherwise, and the report names each by its field, the ASCII
+/// comment read as given and not named. Beside an ID3v2 tag that gives
+/// FFmpeg text, FFmpeg reads no ID3v1 field, and none is named.
+#[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
+fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let artists = ["Alice", "Bob"];
+  let musicians = ["piano", "Alice", "drums", "Bob"];
+  let text = [
+    TextFrame::new(FrameId::TIT2, ""),
+    TextFrame::list(FrameId::TPE1, &artists),
+    TextFrame::new(FrameId::TCON, "80s Pop"),
+    TextFrame::new(FrameId::TALB, "Laws"),
+    TextFrame::user("mood", ""),
+    TextFrame::list(FrameId::new(*b"TMCL"), &musicians),
+  ];
+  let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let read = tags(&corpus, &corpus.put("v2.mp3", &stream));
+  assert_eq!(read["title"], Value::Null);
+  assert_eq!(read["artist"], "Alice");
+  assert_eq!(read["genre"], "Folk");
+  assert_eq!(read["TMCL"], "piano");
+  assert_eq!(read["album"], "Laws");
+  assert_eq!(read["mood"], "");
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::Id3v2EmptyText { at: Place::Text(0) },
+      Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
+      Uncarried::Id3v2GenreRenamed { at: Place::Text(2) },
+    ]
+  );
+  // A number alone is the format's way to name ID3v1's genre, and read
+  // so; a name, as it is.
+  for (genre, as_read) in [
+    ("17", "Rock"),
+    ("(17)", "Rock"),
+    ("Electronic", "Electronic"),
+  ] {
+    let text = [TextFrame::new(FrameId::TCON, genre)];
+    let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let read = tags(&corpus, &corpus.put("genre.mp3", &stream));
+    assert_eq!(read["genre"], as_read, "{genre}");
+    assert!(
+      finished.report().is_empty(),
+      "{genre}: {:?}",
+      finished.report()
+    );
+  }
+
+  // ID3v1 alone: each field read as given, or named.
+  let v1 = Id3v1::new()
+    .with_title("Déjà vu")
+    .with_artist("hello  ")
+    .with_album("ÿ")
+    .with_year("    ")
+    .with_comment("two words");
+  let (stream, finished) = write(
+    &Options::new(Layer::III).with_id3v1(v1),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
+  let read = tags(&corpus, &corpus.put("v1.mp3", &stream));
+  for (field, key, given) in [
+    (Id3v1Field::Title, "title", "Déjà vu"),
+    (Id3v1Field::Artist, "artist", "hello  "),
+    (Id3v1Field::Album, "album", "ÿ"),
+    (Id3v1Field::Year, "date", "    "),
+    (Id3v1Field::Comment, "comment", "two words"),
+  ] {
+    let named = finished
+      .report()
+      .uncarried()
+      .contains(&Uncarried::Id3v1Misread { field });
+    assert_eq!(
+      read[key].as_str() != Some(given),
+      named,
+      "{key}: FFmpeg reads {}",
+      read[key]
+    );
+  }
+  assert_eq!(finished.report().uncarried().len(), 4);
+
+  // Beside an ID3v2 tag of text, FFmpeg reads no ID3v1 field: none named.
+  let title = [TextFrame::new(FrameId::TIT2, "B6")];
+  let options = Options::new(Layer::III)
+    .with_id3v2(Id3v2::new().with_text(&title))
+    .with_id3v1(v1);
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let read = tags(&corpus, &corpus.put("both.mp3", &stream));
+  assert_eq!(read["title"], "B6");
+  assert_eq!(read["artist"], Value::Null);
+  assert!(finished.report().is_empty(), "{:?}", finished.report());
+}
+
+/// **B7 — every picture the format allows reads back, and the ones it
+/// does not are refused by name.** Two front covers of their own
+/// descriptions and the two file icons, once each: FFprobe reads four
+/// attached pictures, each with its description and its type, and the
+/// report is empty. (The `id3` crate keeps one picture of a type, so it
+/// cannot read the two covers back: FFmpeg's reader can.) Two pictures of
+/// one description, or two icons of one type, are refused at open.
+#[test]
+#[ignore = "requires the ffmpeg and ffprobe CLIs"]
+fn b7_every_picture_the_format_allows_reads_back() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  corpus.ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=32x32:rate=1",
+    "-frames:v",
+    "1",
+    "-c:v",
+    "png",
+    "icon.png",
+  ]);
+  let png = std::fs::read(corpus.path("icon.png")).expect("the PNG");
+  let picture = |kind, description| {
+    Picture::new("image/png", &png)
+      .with_kind(kind)
+      .with_description(description)
+  };
+  let pictures = [
+    picture(PictureType::FrontCover, "front"),
+    picture(PictureType::FrontCover, "front, inside"),
+    picture(PictureType::FileIcon, "icon"),
+    picture(PictureType::OtherFileIcon, "other icon"),
+  ];
+  let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  let probed = corpus.probe(&["-show_streams"], &corpus.put("pictures.mp3", &stream));
+  let read: Vec<(String, String)> = probed["streams"]
+    .as_array()
+    .expect("streams")
+    .iter()
+    .filter(|stream| stream["disposition"]["attached_pic"] == 1)
+    .map(|stream| {
+      (
+        stream["tags"]["title"]
+          .as_str()
+          .unwrap_or_default()
+          .to_owned(),
+        stream["tags"]["comment"]
+          .as_str()
+          .unwrap_or_default()
+          .to_owned(),
+      )
+    })
+    .collect();
+  assert_eq!(
+    read,
+    [
+      ("front", "Cover (front)"),
+      ("front, inside", "Cover (front)"),
+      ("icon", "32x32 pixels 'file icon'"),
+      ("other icon", "Other file icon"),
+    ]
+    .map(|(title, kind)| (title.to_owned(), kind.to_owned()))
+  );
+
+  for (pictures, refusal) in [
+    (
+      [
+        picture(PictureType::FrontCover, "front"),
+        picture(PictureType::BackCover, "front"),
+      ],
+      Id3v2Refusal::Repeated {
+        at: Place::Picture(1),
+        first: Place::Picture(0),
+      },
+    ),
+    (
+      [
+        picture(PictureType::FileIcon, "one"),
+        picture(PictureType::FileIcon, "two"),
+      ],
+      Id3v2Refusal::Repeated {
+        at: Place::Picture(1),
+        first: Place::Picture(0),
+      },
+    ),
+  ] {
+    let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
+    assert_eq!(
+      Writer::open(&options).map(|_| ()).unwrap_err(),
+      OpenError::Id3v2(refusal)
+    );
+  }
 }

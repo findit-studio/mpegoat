@@ -211,6 +211,104 @@ impl<'a> Parsed<'a> {
       None => &self.frames,
     }
   }
+
+  /// Where each audio frame starts in the file.
+  pub fn audio_starts(&self) -> Vec<usize> {
+    let mut at = self.id3v2.len() + (self.frames.len() - self.audio().len()) * self.frames[0].len();
+    self
+      .audio()
+      .iter()
+      .map(|frame| {
+        let start = at;
+        at += frame.len();
+        start
+      })
+      .collect()
+  }
+
+  /// The audio frame FFmpeg's demuxer seeks back to by the table of
+  /// contents' entry `entry`: the entry's 256ths of the Xing frame's byte
+  /// count, rounded (`av_rescale`), after the first audio frame's first
+  /// byte — FFmpeg's index "is relative to the end of the xing vbr
+  /// headers" (`read_xing_toc` and `mp3_read_header`,
+  /// `libavformat/mp3dec.c` 147–154, 442–443 in FFmpeg 9.0.1) — and from
+  /// there, seeking back as FFprobe's `-read_intervals` does, the last
+  /// frame that starts at or before it (`mp3_sync`, 502–546). Read from
+  /// the table's bytes and the frames' places alone.
+  pub fn toc_frame(&self, entry: usize) -> usize {
+    let xing = self.xing().expect("a Xing frame");
+    let starts = self.audio_starts();
+    let byte = (xing.toc[entry] as u64 * xing.bytes as u64 + 128) / 256;
+    let at = starts[0] + byte as usize;
+    starts
+      .partition_point(|&start| start <= at)
+      .saturating_sub(1)
+  }
+}
+
+/// Where symphonia's sample-accurate seek lands in `stream`, read from
+/// the stream's first byte as a reader would.
+pub struct SymphoniaSeek {
+  /// The timestamp of the stream's first packet, unseeked: where its
+  /// samples start (below zero where it takes a delay).
+  pub start: i64,
+  /// The timestamp it states it went to.
+  pub actual: i64,
+  /// The packet it then hands out.
+  pub packet: Box<[u8]>,
+}
+
+/// Seeks `stream` with symphonia to `frames` frames of `samples` each
+/// after its first sample: [`SymphoniaSeek`].
+pub fn symphonia_seek(stream: &[u8], frames: u64, samples: u64) -> SymphoniaSeek {
+  use symphonia::core::{
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, probe::Hint},
+    io::{MediaSourceStream, MediaSourceStreamOptions},
+    meta::MetadataOptions,
+    units::Timestamp,
+  };
+  let open = || -> Box<dyn FormatReader> {
+    let source = MediaSourceStream::new(
+      Box::new(std::io::Cursor::new(stream.to_vec())),
+      MediaSourceStreamOptions::default(),
+    );
+    symphonia::default::get_probe()
+      .probe(
+        Hint::new().with_extension("mp3"),
+        source,
+        FormatOptions::default(),
+        MetadataOptions::default(),
+      )
+      .expect("symphonia takes the stream for MPEG audio")
+  };
+  let start = open()
+    .next_packet()
+    .expect("a packet")
+    .expect("a first packet")
+    .pts
+    .get();
+  let ts = start + (frames * samples) as i64;
+  let mut reader = open();
+  let seeked = reader
+    .seek(
+      SeekMode::Accurate,
+      SeekTo::Timestamp {
+        ts: Timestamp::from(ts),
+        track_id: 0,
+      },
+    )
+    .expect("a seek within the stream");
+  assert_eq!(seeked.required_ts.get(), ts);
+  let packet = reader
+    .next_packet()
+    .expect("a packet")
+    .expect("a packet after the seek");
+  assert_eq!(packet.pts, seeked.actual_ts);
+  SymphoniaSeek {
+    start,
+    actual: seeked.actual_ts.get(),
+    packet: packet.data,
+  }
 }
 
 /// Twenty-eight bits of four bytes of seven.

@@ -885,13 +885,21 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
 }
 
 /// **F5 — FFmpeg's demuxer seeks by the table of contents to a frame of
-/// the stream, near the time asked for.** In a variable bit rate file,
-/// asked for a time with `-usetoc 1`, FFmpeg's demuxer lands on the first
-/// byte of one of the frames that were handed in — the table's entry is a
-/// 256th of the file, and the demuxer goes on from it to the next frame —
-/// and that frame's own time is within a 64th of the stream of the time
-/// asked for. The table is FFmpeg's entry for entry (law F2), so FFmpeg
-/// lands in its own muxer's file on the same frame.
+/// the stream, near the time asked for, and the frame the table's bytes
+/// name; symphonia, which seeks without the table, lands beside it.** In
+/// a variable bit rate file of libmp3lame's frames, asked for a time with
+/// `-usetoc 1`, FFmpeg's demuxer lands on the first byte of one of the
+/// frames that were handed in, and states the time of the table's entry
+/// it took. That frame is the last to start at or before the byte the
+/// entry names, read from the table's bytes and the frames' places alone
+/// (`Parsed::toc_frame`), as FFprobe seeks back; its
+/// own time is within a 64th of the stream of the time asked for; and
+/// FFmpeg lands in its own muxer's file on the same frame, the table
+/// being FFmpeg's entry for entry (law F2). symphonia's sample-accurate
+/// seek on the same file to the entry's time — found by reading the
+/// frames, not the table — hands out the frame that holds that time or
+/// one of the three before it, which its decoder takes the bit reservoir
+/// from. A picture of 1 MiB before the stream moves no landing.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
@@ -903,60 +911,93 @@ fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
   let theirs = corpus.reference(source, "reference.mp3", &[]);
   let reference = Parsed::read(&theirs);
   let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
-  let ours = rewrite(&reference, &like(source, &xing));
-  corpus.put("ours.mp3", &ours);
-
-  // Where each audio frame lies in a file, and the time its first sample
-  // is at: the frame's place among them, times a frame's duration.
+  let picture = vec![0x5Au8; 1 << 20];
+  let pictures = [Picture::new("image/jpeg", &picture).with_kind(PictureType::FrontCover)];
   let header = FrameHeader::parse(reference.audio()[0][..4].try_into().unwrap()).unwrap();
-  let spf = header.samples() as f64 / source.sample_rate as f64;
-  let starts = |file: &[u8]| -> Vec<usize> {
-    let parsed = Parsed::read(file);
-    let mut at = parsed.id3v2.len() + parsed.frames[0].len();
-    parsed
-      .audio()
-      .iter()
-      .map(|frame| {
-        let start = at;
-        at += frame.len();
-        start
-      })
-      .collect()
-  };
-  let (mine, reference_starts) = (starts(&ours), starts(&theirs));
-  let duration = mine.len() as f64 * spf;
+  let spf = header.samples() as u64;
+  let frames = reference.audio().len() as u64;
+  // FFmpeg's time base, 1/14112000, which every sample rate divides.
+  let tick = 14_112_000 / source.sample_rate as u64;
+  let duration = frames * spf * tick;
+
+  // Where FFmpeg lands in `file`, asked for `seconds`: the frame, by its
+  // first byte, and the time it states.
   let landing = |file: &str, starts: &[usize], seconds: f64| {
     let interval = format!("{seconds}%+#1");
     let probed = corpus.probe(
       &[
         "-usetoc",
         "1",
+        "-select_streams",
+        "a:0",
         "-read_intervals",
         &interval,
         "-show_entries",
-        "packet=pos",
+        "packet=pos,pts",
       ],
       &corpus.path(file),
     );
     let pos = number(&probed["packets"][0]["pos"]) as usize;
-    starts
+    let frame = starts
       .binary_search(&pos)
-      .unwrap_or_else(|_| panic!("{file}, {seconds:.3} s: byte {pos} is no frame's first"))
+      .unwrap_or_else(|_| panic!("{file}, {seconds:.3} s: byte {pos} is no frame's first"));
+    (frame, number(&probed["packets"][0]["pts"]) as u64)
   };
-  for percent in [10, 25, 40, 50, 65, 80, 95] {
-    let asked = duration * percent as f64 / 100.0;
-    let frame = landing("ours.mp3", &mine, asked);
-    let found = frame as f64 * spf;
-    assert!(
-      (found - asked).abs() <= duration / 64.0,
-      "at {percent}%: asked for {asked:.3} s, landed at {found:.3} s"
-    );
-    assert_eq!(
-      frame,
-      landing("reference.mp3", &reference_starts, asked),
-      "at {percent}%"
-    );
+  let reference_starts = reference.audio_starts();
+  let mut seen = Vec::new();
+  for tagged in [false, true] {
+    let mut options = like(source, &xing);
+    if tagged {
+      options = options.with_id3v2(Id3v2::new().with_pictures(&pictures));
+    }
+    let ours = rewrite(&reference, &options);
+    corpus.put("ours.mp3", &ours);
+    let written = Parsed::read(&ours);
+    let starts = written.audio_starts();
+    let mut landings = Vec::new();
+    for percent in [10, 25, 40, 50, 65, 75, 80, 90, 95] {
+      let what = format!("{percent}%, tagged: {tagged}");
+      let asked = (duration * percent / 100) as f64 / 14_112_000.0;
+      let (frame, pts) = landing("ours.mp3", &starts, asked);
+      // The entry FFmpeg took, by the time it states (`av_rescale`), and
+      // the frame its byte names.
+      let entry = (0..100u64)
+        .find(|&entry| (entry * duration + 50) / 100 == pts)
+        .unwrap_or_else(|| panic!("{what}: {pts} is no entry's time"));
+      assert_eq!(frame, written.toc_frame(entry as usize), "{what}");
+      let found = (frame as u64 * spf * tick) as f64 / 14_112_000.0;
+      let stream = (duration as f64) / 14_112_000.0;
+      assert!(
+        (found - asked).abs() <= stream / 64.0,
+        "{what}: asked for {asked:.3} s, landed at {found:.3} s"
+      );
+      if !tagged {
+        assert_eq!(
+          frame,
+          landing("reference.mp3", &reference_starts, asked).0,
+          "{what}"
+        );
+      }
+      // symphonia, to the entry's time, by the frames.
+      let held = entry * frames / 100;
+      let seek = support::symphonia_seek(&ours, held, spf);
+      let landed = reference
+        .audio()
+        .iter()
+        .position(|audio| **audio == *seek.packet)
+        .unwrap_or_else(|| panic!("{what}: symphonia hands out no frame handed in"));
+      assert!(
+        (held.saturating_sub(3)..=held).contains(&(landed as u64)),
+        "{what}: frame {held} asked, symphonia lands on {landed}"
+      );
+      eprintln!(
+        "{what}: entry {entry}, frame {held}; FFmpeg lands on {frame}, symphonia on {landed}"
+      );
+      landings.push((frame, landed));
+    }
+    seen.push(landings);
   }
+  assert_eq!(seen[0], seen[1], "a 1 MiB tag moves a landing");
 }
 
 /// **F6 — a sink that cannot seek gets FFmpeg's stream too: no Xing
