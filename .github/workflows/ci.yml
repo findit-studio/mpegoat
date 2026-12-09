@@ -60,7 +60,8 @@ jobs:
     - name: Install cargo-hack
       run: cargo install cargo-hack
     - name: Apply clippy lints
-      run: cargo hack clippy --each-feature --exclude-no-default-features
+      # `--all-targets`: the laws and the benches are linted too.
+      run: cargo hack clippy --each-feature --exclude-no-default-features --all-targets
 
   # Run tests on some extra platforms
   cross:

@@ -58,6 +58,17 @@
 //! One frame is one call. An encoder's packet of several frames is the
 //! caller's to split: [`FrameHeader::frame_len`] is each one's length.
 //!
+//! What is not judged is what a frame says of its own coding: the writer
+//! does not stand in for the encoder. A layer II frame of a bit rate the
+//! standard does not allow its channel mode (ISO/IEC 11172-3, 2.4.2.3),
+//! and a layer I or II frame of the MPEG-2.5 extension, which defines
+//! layer III alone, are taken as any other frame.
+//!
+//! Nor is a stream's length: a stream of one frame is written as any
+//! other, and FFmpeg's demuxer refuses it — it looks for two consecutive
+//! frames after the Xing frame (`mp3_read_header`, `libavformat/mp3dec.c`
+//! 419–430 in FFmpeg 9.0.1) — where mpg123 and afinfo read it.
+//!
 //! # Memory
 //!
 //! A [`Writer`] is about 5 KiB, a [`Head`] about 600 bytes, and neither

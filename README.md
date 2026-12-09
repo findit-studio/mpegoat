@@ -123,6 +123,16 @@ What the folding saves is a part of each frame's sum, and no more: a tenth to a 
 
 The stream is what FFmpeg's MP3 muxer writes of the same frames, and what LAME writes around its own: the tests compare the files field by field, and name each deliberate difference — the Xing tag's CRC follows LAME's rule (FFmpeg's fails its own reader's check on anything but MPEG-1 stereo), a text frame's last string has no terminator (as the format says, and as LAME writes it), a chapter frame's size in an ID3v2.4 tag is synchsafe. Each is laid out in the module it belongs to.
 
+## What readers make of it
+
+The bytes are the format's. What a reader does with them is the reader's, and where that is known to be less than what was stated, the writer says so: in the report where it can tell, and here.
+
+- **Gapless playback needs the encoder named.** The delay and padding are in every Xing frame. FFmpeg and symphonia trim by them only where the frame's encoder string opens with `LAME`, `Lavf` or `Lavc`; mpg123 and LAME's decoder only where it names an encoder at all. `Options` names none unless told to, so a delay stated with nothing else is written, FFmpeg decodes the file untrimmed, and `finish` reports the delay as not heeded (`Uncarried::GaplessUnheeded`). `Options::with_encoder(Encoder::LAVF)` names what FFmpeg's own muxer writes. Beside a string it knows FFmpeg trims whether or not a delay was stated: with none stated, the decoder's own 529 samples from the start, which it leaves in beside no string.
+- **A replay gain is written as determined automatically**, which is how LAME marks its own. FFmpeg's muxer leaves the mark out, and the format reads a gain without one as not set: mpg123 does not apply it. `Gain::with_originator` sets another, FFmpeg's none among them.
+- **FFmpeg misreads an unsynchronised ID3v2.3 tag.** Version 2.3 counts a frame's size before unsynchronisation's zeros go in; FFmpeg's reader does not, and loses the frames from the first zero on. A stream opened with such a tag reports it (`Uncarried::Id3v2Unsynchronised`). Version 2.4, the default, FFmpeg reads right, unsynchronised or not.
+- **A file opened to append does not seek.** It takes the seek and writes at its end all the same, so the Xing frame's patch lands after the stream. `SinkWriter::finish` finds the sink in the wrong place and answers a fault rather than `Ok`, but only once the bytes are there: open such a file with `SinkWriter::open_unseekable`.
+- **A constant bit rate stream of very short frames opens with an `Info` frame of a higher bit rate** — 16 kbit/s at 8 kHz, 32 kbit/s mono at 44.1 kHz — for the frame must hold the tag. FFmpeg's muxer writes the same; LAME writes no tag there. FFmpeg, MediaInfo and afinfo state the stream's duration and bit rate all the same; ExifTool takes the first frame's bit rate for the stream's, and states a shorter duration.
+- **A stream of one frame is one FFmpeg refuses**: its demuxer looks for two consecutive frames after the Xing frame. mpg123 and afinfo read it.
 
 ## Tests
 

@@ -51,6 +51,18 @@
 //! | a last packet that states no discard | a padding of zero (374) | [`Gapless::from_skip_samples`] is told a discard, and makes a padding of 529 of a discard of zero | a function of two numbers is not told that one of them was missing. FFmpeg, mpg123 and LAME's decoder trim the same either way (`mp3dec.c` 264); Apple's decoder takes the padding as it is written, and decodes 529 samples more of a file that states zero |
 //! | the byte counts past 2³¹ − 1 | signed overflow, undefined (`int32_t size`, 121, 298) | counted in 64 bits, and a frame that would pass the field's 2³² − 1 refused by name | [`FrameRefusal::StreamTooLong`](crate::FrameRefusal::StreamTooLong) |
 //!
+//! **Where the stream's own frame is too short for the tag**, the Xing
+//! frame is of another bit rate than the stream, a constant one too: the
+//! tag ends 156 bytes after the side information, and a frame of
+//! 16 kbit/s at 8 kHz, or of 32 kbit/s for one channel at 44.1 kHz, is
+//! shorter than that. The frame is then of the first higher bit rate
+//! that holds the tag — FFmpeg's muxer writes the same, and LAME writes
+//! no tag there (the law E1). FFmpeg, MediaInfo and afinfo state such a
+//! stream's duration and bit rate by the tag's counts all the same. A
+//! reader that takes a constant bit rate stream's rate from its first
+//! frame alone does not: ExifTool states the `Info` frame's bit rate for
+//! the stream's, and a duration as much too short.
+//!
 //! # The table of contents
 //!
 //! A hundred bytes: entry `i` is where, in 256ths of the stream's bytes,
