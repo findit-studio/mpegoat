@@ -115,7 +115,7 @@ assert_eq!(finished.report().uncarried()[0], Uncarried::FrameCount);
 
 With neither, the crate is `no_std` and the whole writer is there: `Writer`, the tags, the Xing frame, the report.
 
-The CRC-16 of the audio is summed by slicing by eight, from four kibibytes of tables computed at compile time: the same code on every target.
+The CRC-16 of the audio is summed by slicing by eight, from four kibibytes of tables computed at compile time: the same code on every target. The crate holds no `unsafe` (`#![forbid(unsafe_code)]`).
 
 ## Against FFmpeg and LAME
 
