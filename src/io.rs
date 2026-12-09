@@ -1,0 +1,315 @@
+//! The I/O adapter: a [`Writer`] over a [`std::io::Write`].
+//!
+//! [`SinkWriter`] is the writer's three steps with the writing done: it
+//! writes the head at open, each frame as it is handed in, and at
+//! [`SinkWriter::finish`] the tail and — over a sink that seeks — the one
+//! patch, at its place, before it hands the sink back. It holds no buffer
+//! of its own, and decides nothing the [`Writer`] does not.
+//!
+//! | opened by | over | the Xing frame |
+//! |---|---|---|
+//! | [`SinkWriter::open`] | a sink that seeks: a file | reserved, and patched at `finish`, as the options say |
+//! | [`SinkWriter::open_unseekable`] | any sink: a pipe, a socket | not written, whatever the options say ([`Sink::Unseekable`]) |
+//!
+//! # A sink's failure
+//!
+//! A write the sink fails is a [`SinkFault`], which names where
+//! ([`Stage`]). The stream is then cut where the failure left it — how
+//! many of a write's bytes a failed sink took, nobody knows — so nothing
+//! more is written over it: every later frame and `finish` answer
+//! [`SinkFault`] again, and the Xing frame is not patched. A frame the
+//! writer refuses ([`FrameRefusal`]) is no failure: nothing of it was
+//! written, and the next may be handed in.
+//!
+//! # The one seek back
+//!
+//! A stream is written from wherever the sink stands at open: the patch
+//! goes that far in, plus [`Patch::offset`](crate::Patch::offset).
+//! `finish` checks that the sink stands where the stream's bytes end
+//! before it seeks — a sink moved or written by another hand since open
+//! would take the patch in the wrong place — and leaves it at the
+//! stream's end again.
+
+use std::io::{self, Seek, SeekFrom, Write};
+
+use crate::{
+  report::Report,
+  writer::{Finished, FrameRefusal, OpenError, Options, Sink, Writer},
+  xing::{Gapless, ReplayGain},
+};
+
+/// Where a sink's fault happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Stage {
+  /// Asking the sink where it stands, at open.
+  Open,
+  /// Writing the head: the ID3v2 tag.
+  Head,
+  /// Writing a frame, or the reserved Xing frame before the first.
+  Frame,
+  /// Writing the tail: the ID3v1 tag.
+  Tail,
+  /// Seeking back, writing the patch, and seeking to the end again.
+  Patch,
+  /// Flushing the sink.
+  Flush,
+}
+
+/// A sink's fault: where, and what.
+#[derive(Debug, thiserror::Error)]
+#[error("{stage:?}: {cause}")]
+pub struct SinkFault {
+  stage: Stage,
+  #[source]
+  cause: FaultCause,
+}
+
+/// What a [`SinkFault`] was.
+#[derive(Debug, thiserror::Error)]
+enum FaultCause {
+  /// The sink's own account.
+  #[error(transparent)]
+  Io(io::Error),
+  /// An earlier write failed, and nothing is written over what it left.
+  #[error("an earlier write failed, and the stream ends where it did")]
+  Failed,
+  /// The sink does not stand where the stream's bytes end.
+  #[error("the sink stands at byte {found}, and the stream's bytes end at {expected}")]
+  Moved { expected: u64, found: u64 },
+}
+
+impl SinkFault {
+  const fn io(stage: Stage, error: io::Error) -> Self {
+    Self {
+      stage,
+      cause: FaultCause::Io(error),
+    }
+  }
+
+  /// Where it happened.
+  pub const fn stage(&self) -> Stage {
+    self.stage
+  }
+
+  /// The sink's own error, where the fault is one.
+  pub const fn io_error(&self) -> Option<&io::Error> {
+    match &self.cause {
+      FaultCause::Io(error) => Some(error),
+      _ => None,
+    }
+  }
+
+  /// Whether this is the answer to a call made after an earlier write
+  /// failed.
+  pub const fn is_after_failure(&self) -> bool {
+    matches!(self.cause, FaultCause::Failed)
+  }
+
+  /// Whether `finish` found the sink elsewhere than where the stream's
+  /// bytes end, and so did not patch it.
+  pub const fn is_moved(&self) -> bool {
+    matches!(self.cause, FaultCause::Moved { .. })
+  }
+}
+
+/// Why a stream was not opened over a sink. The sink is dropped.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SinkOpenError {
+  /// The options were refused: nothing was written.
+  #[error(transparent)]
+  Refused(#[from] OpenError),
+  /// The sink failed: some of the head may be written.
+  #[error(transparent)]
+  Fault(#[from] SinkFault),
+}
+
+/// Why a frame was not written.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteError {
+  /// The frame was refused: nothing of it was written, the stream is as
+  /// it was, and the next frame may be handed in.
+  #[error(transparent)]
+  Refused(#[from] FrameRefusal),
+  /// The sink failed: the stream is cut where the failure left it.
+  #[error(transparent)]
+  Fault(#[from] SinkFault),
+}
+
+/// A [`Writer`] over a sink (see [the module](self)).
+pub struct SinkWriter<W> {
+  sink: W,
+  writer: Writer,
+  /// How the sink seeks: of a sink opened as one that does.
+  seek: Option<fn(&mut W, SeekFrom) -> io::Result<u64>>,
+  /// Where the sink stood at open.
+  start: u64,
+  /// Whether a write failed.
+  failed: bool,
+}
+
+impl<W> core::fmt::Debug for SinkWriter<W> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("SinkWriter")
+      .field("writer", &self.writer)
+      .field("seeks", &self.seek.is_some())
+      .field("start", &self.start)
+      .field("failed", &self.failed)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<W: Write + Seek> SinkWriter<W> {
+  /// Opens a stream over a sink that seeks, from where the sink stands,
+  /// and writes its head.
+  ///
+  /// The options are judged whole first, and a refusal writes nothing
+  /// ([`SinkOpenError::Refused`]). `sink` is dropped with a refusal or a
+  /// fault.
+  pub fn open(mut sink: W, options: &Options<'_>) -> Result<Self, SinkOpenError> {
+    // Judged before the sink is so much as asked where it stands.
+    let (writer, head) = Writer::open(options)?;
+    let start = sink
+      .stream_position()
+      .map_err(|error| SinkFault::io(Stage::Open, error))?;
+    Self::begin(sink, writer, head, Some(W::seek), start)
+  }
+}
+
+impl<W: Write> SinkWriter<W> {
+  /// Opens a stream over a sink that is only written to, and writes its
+  /// head. No Xing frame is written, whatever the options say of the
+  /// sink, and the report says what that leaves out.
+  ///
+  /// The options are judged whole first, and a refusal writes nothing
+  /// ([`SinkOpenError::Refused`]). `sink` is dropped with a refusal or a
+  /// fault.
+  pub fn open_unseekable(sink: W, options: &Options<'_>) -> Result<Self, SinkOpenError> {
+    let (writer, head) = Writer::open(&options.with_sink(Sink::Unseekable))?;
+    Self::begin(sink, writer, head, None, 0)
+  }
+
+  /// Writes the head, and answers the writer over the sink.
+  fn begin(
+    mut sink: W,
+    writer: Writer,
+    mut head: crate::Head<'_>,
+    seek: Option<fn(&mut W, SeekFrom) -> io::Result<u64>>,
+    start: u64,
+  ) -> Result<Self, SinkOpenError> {
+    while let Some(run) = head.next() {
+      sink
+        .write_all(run)
+        .map_err(|error| SinkFault::io(Stage::Head, error))?;
+    }
+    Ok(Self {
+      sink,
+      writer,
+      seek,
+      start,
+      failed: false,
+    })
+  }
+
+  /// What the stream will not carry, as far as is known
+  /// ([`Writer::report`]).
+  pub const fn report(&self) -> &Report {
+    self.writer.report()
+  }
+
+  /// The writer: the stream's first header, its frames and its bytes so
+  /// far.
+  pub const fn writer(&self) -> &Writer {
+    &self.writer
+  }
+
+  /// The sink.
+  pub const fn get_ref(&self) -> &W {
+    &self.sink
+  }
+
+  /// States the encoder's delay and padding ([`Writer::set_gapless`]).
+  pub const fn set_gapless(&mut self, gapless: Gapless) {
+    self.writer.set_gapless(gapless);
+  }
+
+  /// States the replay gain ([`Writer::set_replay_gain`]).
+  pub const fn set_replay_gain(&mut self, replay_gain: ReplayGain) {
+    self.writer.set_replay_gain(replay_gain);
+  }
+
+  /// Writes one coded frame — before the stream's first, the reserved
+  /// Xing frame.
+  pub fn write_frame(&mut self, frame: &[u8]) -> Result<(), WriteError> {
+    if self.failed {
+      return Err(WriteError::Fault(SinkFault {
+        stage: Stage::Frame,
+        cause: FaultCause::Failed,
+      }));
+    }
+    let yielded = self.writer.frame(frame)?;
+    for slice in yielded.slices() {
+      if slice.is_empty() {
+        continue;
+      }
+      if let Err(error) = self.sink.write_all(slice) {
+        self.failed = true;
+        return Err(WriteError::Fault(SinkFault::io(Stage::Frame, error)));
+      }
+    }
+    Ok(())
+  }
+
+  /// Ends the stream: writes the tail, patches the Xing frame where
+  /// there is one, flushes, and hands the sink back with what the stream
+  /// was. The sink is dropped with a fault.
+  pub fn finish(self) -> Result<(W, Finished), SinkFault> {
+    let Self {
+      mut sink,
+      writer,
+      seek,
+      start,
+      failed,
+    } = self;
+    if failed {
+      return Err(SinkFault {
+        stage: Stage::Tail,
+        cause: FaultCause::Failed,
+      });
+    }
+    let finished = writer.finish();
+    if !finished.tail().is_empty() {
+      sink
+        .write_all(finished.tail())
+        .map_err(|error| SinkFault::io(Stage::Tail, error))?;
+    }
+    // A patch is owed only by a stream opened over a sink that seeks.
+    if let (Some(patch), Some(seek)) = (finished.patch(), seek) {
+      let fault = |error| SinkFault::io(Stage::Patch, error);
+      let end = seek(&mut sink, SeekFrom::Current(0)).map_err(fault)?;
+      let expected = start.saturating_add(finished.len());
+      if end != expected {
+        return Err(SinkFault {
+          stage: Stage::Patch,
+          cause: FaultCause::Moved {
+            expected,
+            found: end,
+          },
+        });
+      }
+      seek(
+        &mut sink,
+        SeekFrom::Start(start.saturating_add(patch.offset())),
+      )
+      .map_err(fault)?;
+      sink.write_all(patch.bytes()).map_err(fault)?;
+      seek(&mut sink, SeekFrom::Start(end)).map_err(fault)?;
+    }
+    sink
+      .flush()
+      .map_err(|error| SinkFault::io(Stage::Flush, error))?;
+    Ok((sink, finished))
+  }
+}

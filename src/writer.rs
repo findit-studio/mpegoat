@@ -1,0 +1,699 @@
+//! The writer: a stream's bytes, in the order a sink takes them, and the
+//! one patch a finished stream is owed.
+//!
+//! [`Writer`] does no I/O. It is told what the stream is ([`Options`]),
+//! handed the coded frames one at a time, and answers with bytes for the
+//! caller to write:
+//!
+//! | step | handed | answered |
+//! |---|---|---|
+//! | [`Writer::open`] | the options: the layer, the sink's kind, the tags, the pictures | the writer, and the [`Head`]: the ID3v2 tag in runs, to write first |
+//! | [`Writer::frame`] | one coded frame, as the encoder made it | [`Yielded`]: before the first frame the reserved Xing frame, then the frame itself |
+//! | [`Writer::finish`] | — | [`Finished`]: the tail to write at the stream's end, and the [`Patch`] — the Xing frame filled in, and where it lies |
+//!
+//! [`mpegoat::io`](crate::io) is the same three steps over a
+//! [`std::io::Write`].
+//!
+//! # What a stream is
+//!
+//! - **Layer III** (MP3): the ID3v2 tag, where the options hold one; the
+//!   Xing frame, where the sink can seek; the frames, as they were handed;
+//!   the ID3v1 tag, where the options hold one.
+//! - **Layer I and II** (MP1, MP2): the frames, as they were handed, and
+//!   nothing else — no header and no trailer, as FFmpeg's raw muxers write
+//!   them (`ff_mp2_muxer`, `rawenc.c` in FFmpeg 9.0.1). Tags offered to
+//!   such a stream are reported ([`Uncarried::Id3v2`],
+//!   [`Uncarried::Id3v1`]), not written.
+//!
+//! # The Xing frame, and the one seek back
+//!
+//! What the Xing frame states — the frames, the bytes, the table of
+//! contents, the audio's CRC, the delay and padding — is known only once
+//! the stream is whole, and the frame lies before the first audio frame.
+//! So it is **reserved**: yielded before the first frame as a frame of
+//! silence, of the stream's version, sample rate and channel count, at
+//! the lowest bit rate that holds the tag ([the Xing module](crate::xing)); and at `finish` the same
+//! bytes are answered filled in, as the one [`Patch`] the caller writes
+//! at [`Patch::offset`]. A stream of no frame reserves nothing, and is
+//! owed no patch.
+//!
+//! A sink that cannot seek ([`Sink::Unseekable`]) is owed no patch
+//! either, so no Xing frame is written at all — a frame of silence that
+//! stayed one would shift every sample by a frame — and what it would
+//! have held is reported at open: [`Uncarried::FrameCount`],
+//! [`Uncarried::SeekTable`], [`Uncarried::AudioChecksum`].
+//!
+//! # What is refused, by name
+//!
+//! A frame is judged whole before the writer changes ([`FrameRefusal`]),
+//! so a refused frame leaves the stream as it was, and the next frame may
+//! be handed in: bytes that open with no frame header, a frame of another
+//! layer than the options named, a free format frame — whose header
+//! states no length to check it by — a frame of another length than its
+//! header states, a frame of another sample rate or channel count than
+//! the stream's first, and the frame that would take a stream with a Xing
+//! frame past the 2³² − 1 bytes the frame counts in.
+//!
+//! One frame is one call. An encoder's packet of several frames is the
+//! caller's to split: [`FrameHeader::frame_len`] is each one's length.
+//!
+//! # Memory
+//!
+//! A [`Writer`] is about 5 KiB, a [`Head`] about 600 bytes, and neither
+//! grows: the table of contents is made from a bag of 400 counts however
+//! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
+//! are the caller's own, borrowed until the head is written. Nothing here
+//! allocates, so no allocation can fail.
+
+use core::fmt;
+
+use crate::{
+  crc,
+  header::{FrameHeader, HeaderRefusal, Layer},
+  id3v1::{ID3V1_LEN, Id3v1},
+  id3v2::{Head, Id3v2, Id3v2Refusal},
+  report::{Report, Uncarried},
+  xing::{Bag, Encoder, Fields, Gapless, ReplayGain, XingFrame},
+};
+
+/// Whether the bytes a stream is written to can be written again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Sink {
+  /// A sink that can seek back: a file. A layer III stream reserves its
+  /// Xing frame, and `finish` answers the patch that fills it in.
+  #[default]
+  Seekable,
+  /// A sink that cannot: a pipe, a socket. No Xing frame is written, and
+  /// what it would have held is reported at open.
+  Unseekable,
+}
+
+/// What a stream is, settled before its first byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options<'a> {
+  layer: Layer,
+  sink: Sink,
+  id3v2: Option<Id3v2<'a>>,
+  id3v1: Option<Id3v1<'a>>,
+  encoder: Encoder,
+  bit_rate: Option<u32>,
+}
+
+impl<'a> Options<'a> {
+  /// A stream of `layer` into a sink that can seek, with no tag and no
+  /// encoder named.
+  pub const fn new(layer: Layer) -> Self {
+    Self {
+      layer,
+      sink: Sink::Seekable,
+      id3v2: None,
+      id3v1: None,
+      encoder: Encoder::NONE,
+      bit_rate: None,
+    }
+  }
+
+  /// The layer every frame of the stream is of.
+  pub const fn layer(&self) -> Layer {
+    self.layer
+  }
+
+  /// Whether the sink can seek back.
+  pub const fn sink(&self) -> Sink {
+    self.sink
+  }
+
+  /// The ID3v2 tag written before the first frame.
+  pub const fn id3v2(&self) -> Option<&Id3v2<'a>> {
+    self.id3v2.as_ref()
+  }
+
+  /// The ID3v1 tag written after the last frame.
+  pub const fn id3v1(&self) -> Option<&Id3v1<'a>> {
+    self.id3v1.as_ref()
+  }
+
+  /// The encoder's short version string, for the Xing frame.
+  pub const fn encoder(&self) -> Encoder {
+    self.encoder
+  }
+
+  /// The bit rate the encoder states for the stream, in bits a second.
+  pub const fn bit_rate(&self) -> Option<u32> {
+    self.bit_rate
+  }
+
+  /// Sets whether the sink can seek back (consuming builder).
+  #[must_use]
+  pub const fn with_sink(mut self, sink: Sink) -> Self {
+    self.sink = sink;
+    self
+  }
+
+  /// Sets the ID3v2 tag written before the first frame (consuming
+  /// builder). Its pictures are part of it, so they are known at open: no
+  /// frame waits for one.
+  #[must_use]
+  pub const fn with_id3v2(mut self, tag: Id3v2<'a>) -> Self {
+    self.id3v2 = Some(tag);
+    self
+  }
+
+  /// Sets the ID3v1 tag written after the last frame (consuming builder).
+  #[must_use]
+  pub const fn with_id3v1(mut self, tag: Id3v1<'a>) -> Self {
+    self.id3v1 = Some(tag);
+    self
+  }
+
+  /// Names the encoder that made the frames, for the Xing frame
+  /// (consuming builder). Readers take the delay and padding only from a
+  /// frame whose encoder they know (see [`Encoder`]).
+  #[must_use]
+  pub const fn with_encoder(mut self, encoder: Encoder) -> Self {
+    self.encoder = encoder;
+    self
+  }
+
+  /// States the bit rate the encoder was set to, in bits a second
+  /// (consuming builder). It has one use: the reserved Xing frame is of
+  /// the bit rate nearest it — raised until the frame holds the tag — as
+  /// FFmpeg's muxer picks it by the codec parameters' bit rate, which is
+  /// zero for libmp3lame's variable bit rate (`mp3enc.c` 194–220). Not
+  /// stated, the frame is of the first audio frame's own bit rate, which
+  /// is the same choice for a constant bit rate stream.
+  #[must_use]
+  pub const fn with_bit_rate(mut self, bit_rate: u32) -> Self {
+    self.bit_rate = Some(bit_rate);
+    self
+  }
+}
+
+/// Why a stream was not opened. Nothing of it was yielded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum OpenError {
+  /// The ID3v2 tag the options hold cannot be written.
+  #[error("the ID3v2 tag: {0}")]
+  Id3v2(#[from] Id3v2Refusal),
+}
+
+/// Why a frame was not taken. The writer is as it was before the frame
+/// was handed in, and nothing of the frame is to be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum FrameRefusal {
+  /// Fewer bytes than a frame's header.
+  #[error("{len} bytes are fewer than the four of a frame's header")]
+  Truncated {
+    /// The bytes handed in.
+    len: usize,
+  },
+  /// The first four bytes are no frame header.
+  #[error("the frame's header: {0}")]
+  Header(#[from] HeaderRefusal),
+  /// A frame of another layer than the options named.
+  #[error("a layer {offered:?} frame in a stream opened as layer {declared:?}")]
+  Layer {
+    /// The layer the options named.
+    declared: Layer,
+    /// The frame's.
+    offered: Layer,
+  },
+  /// A free format frame: its header states no bit rate, so no length to
+  /// check the frame by, and no reader finds its end without searching.
+  #[error("a free format frame, whose header states no length")]
+  FreeFormat,
+  /// A frame of another length than its header states: cut short, or
+  /// more than one frame.
+  #[error("{offered} bytes handed in as a frame whose header states {expected}")]
+  Length {
+    /// The length the header states.
+    expected: u32,
+    /// The bytes handed in.
+    offered: usize,
+  },
+  /// A frame of another version, sample rate or channel count than the
+  /// stream's first: the duration a reader takes from the frame count
+  /// would be wrong.
+  #[error("a frame of another stream than the first frame's: {offered:?} after {first:?}")]
+  Stream {
+    /// The stream's first frame's header.
+    first: FrameHeader,
+    /// The frame's.
+    offered: FrameHeader,
+  },
+  /// The frame would take a stream with a Xing frame past the bytes the
+  /// frame counts in 32 bits. The stream as it stands can be finished.
+  #[error(
+    "the frame would take the stream to {bytes} bytes, past the 4294967295 a Xing frame counts"
+  )]
+  StreamTooLong {
+    /// The stream's bytes with the frame, from the Xing frame's first.
+    bytes: u64,
+  },
+}
+
+/// What a frame's turn yields, for the caller to write in this order.
+#[derive(Debug, Clone, Copy)]
+pub struct Yielded<'a> {
+  reserved: &'a [u8],
+  frame: &'a [u8],
+}
+
+impl<'a> Yielded<'a> {
+  /// The reserved Xing frame, before the stream's first frame; of no byte
+  /// at every other frame, and in every stream that has no Xing frame.
+  pub const fn reserved(&self) -> &'a [u8] {
+    self.reserved
+  }
+
+  /// The frame, as it was handed in.
+  pub const fn frame(&self) -> &'a [u8] {
+    self.frame
+  }
+
+  /// Both, in the order they are written.
+  pub const fn slices(&self) -> [&'a [u8]; 2] {
+    [self.reserved, self.frame]
+  }
+}
+
+/// The one patch a finished stream is owed: the Xing frame, filled in.
+#[derive(Clone)]
+pub struct Patch {
+  offset: u64,
+  frame: XingFrame,
+}
+
+impl Patch {
+  /// Where the bytes go, counted from the stream's first byte — the
+  /// head's first, where there is one. It is the head's length: the Xing
+  /// frame follows the ID3v2 tag.
+  pub const fn offset(&self) -> u64 {
+    self.offset
+  }
+
+  /// The bytes: as many as were reserved.
+  pub fn bytes(&self) -> &[u8] {
+    self.frame.as_bytes()
+  }
+}
+
+impl fmt::Debug for Patch {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Patch")
+      .field("offset", &self.offset)
+      .field("len", &self.frame.len())
+      .finish()
+  }
+}
+
+/// A finished stream: what is still to be written, and what it was.
+#[derive(Clone)]
+pub struct Finished {
+  tail: Option<[u8; ID3V1_LEN]>,
+  patch: Option<Patch>,
+  report: Report,
+  header: Option<FrameHeader>,
+  frames: u64,
+  samples: u64,
+  len: u64,
+}
+
+impl Finished {
+  /// The bytes to write at the stream's end, after the last frame: the
+  /// ID3v1 tag, or nothing.
+  pub fn tail(&self) -> &[u8] {
+    match &self.tail {
+      Some(tag) => tag,
+      None => &[],
+    }
+  }
+
+  /// The patch to write at its offset once the tail is written: the one
+  /// seek back. `None` for a stream with no Xing frame.
+  pub const fn patch(&self) -> Option<&Patch> {
+    self.patch.as_ref()
+  }
+
+  /// What the stream could not carry: what was known at open, and what
+  /// `finish` learned.
+  pub const fn report(&self) -> &Report {
+    &self.report
+  }
+
+  /// The stream's first frame's header: every frame is of its version,
+  /// layer, sample rate and channel count. `None` for a stream of no
+  /// frame.
+  pub const fn header(&self) -> Option<FrameHeader> {
+    self.header
+  }
+
+  /// The frames handed in and taken. The Xing frame is not one.
+  pub const fn frames(&self) -> u64 {
+    self.frames
+  }
+
+  /// The samples the frames code, per channel: the encoder's delay and
+  /// padding among them.
+  pub const fn samples(&self) -> u64 {
+    self.samples
+  }
+
+  /// The stream's bytes in all: the head, the Xing frame, the frames and
+  /// the tail.
+  pub const fn len(&self) -> u64 {
+    self.len
+  }
+
+  /// Whether the stream is of no byte: no tag and no frame.
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+}
+
+impl fmt::Debug for Finished {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Finished")
+      .field("tail", &self.tail().len())
+      .field("patch", &self.patch)
+      .field("report", &self.report)
+      .field("header", &self.header)
+      .field("frames", &self.frames)
+      .field("samples", &self.samples)
+      .field("len", &self.len)
+      .finish()
+  }
+}
+
+/// An MPEG audio elementary stream, being written (see
+/// [the module](self)).
+pub struct Writer {
+  layer: Layer,
+  /// Whether a Xing frame is reserved before the first frame: a layer III
+  /// stream into a sink that can seek.
+  reserves: bool,
+  encoder: Encoder,
+  /// The bit rate the options state, which picks the Xing frame's.
+  bit_rate: Option<u32>,
+  /// The head's bytes: where the Xing frame lies.
+  head_len: u64,
+  id3v1: Option<[u8; ID3V1_LEN]>,
+  report: Report,
+  /// The first frame's header.
+  first: Option<FrameHeader>,
+  xing: Option<XingFrame>,
+  bag: Bag,
+  frames: u64,
+  /// The frames' bytes.
+  audio_len: u64,
+  samples: u64,
+  /// Whether two frames differed in bit rate.
+  vbr: bool,
+  /// The CRC-16 of the frames, kept only where a Xing frame states it.
+  audio_crc: u16,
+  gapless: Gapless,
+  replay_gain: ReplayGain,
+}
+
+impl fmt::Debug for Writer {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Writer")
+      .field("layer", &self.layer)
+      .field("header", &self.first)
+      .field("frames", &self.frames)
+      .field("samples", &self.samples)
+      .field("len", &self.len())
+      .field("report", &self.report)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Writer {
+  /// Opens a stream: judges the options whole, and answers the writer and
+  /// the head — the bytes to write before the first frame — or the
+  /// refusal, with nothing yielded. What the stream will not carry of the
+  /// options is already in [`Self::report`].
+  pub fn open<'a>(options: &Options<'a>) -> Result<(Self, Head<'a>), OpenError> {
+    let mut report = Report::new();
+    // Layer I and II streams are frames alone.
+    let tagged = matches!(options.layer, Layer::III);
+    let head = match options.id3v2 {
+      Some(tag) if tagged => tag.encode()?,
+      Some(_) => {
+        report.push(Uncarried::Id3v2);
+        Head::none()
+      }
+      None => Head::none(),
+    };
+    let id3v1 = match options.id3v1 {
+      Some(tag) if tagged => Some(tag.encode(&mut report)),
+      Some(_) => {
+        report.push(Uncarried::Id3v1);
+        None
+      }
+      None => None,
+    };
+    let reserves = tagged && matches!(options.sink, Sink::Seekable);
+    if tagged && !reserves {
+      report.push(Uncarried::FrameCount);
+      report.push(Uncarried::SeekTable);
+      report.push(Uncarried::AudioChecksum);
+    }
+    if !reserves && !options.encoder.is_none() {
+      report.push(Uncarried::Encoder);
+    }
+    let writer = Self {
+      layer: options.layer,
+      reserves,
+      encoder: options.encoder,
+      bit_rate: options.bit_rate,
+      head_len: head.len(),
+      id3v1,
+      report,
+      first: None,
+      xing: None,
+      bag: Bag::new(),
+      frames: 0,
+      audio_len: 0,
+      samples: 0,
+      vbr: false,
+      audio_crc: 0,
+      gapless: Gapless::NONE,
+      replay_gain: ReplayGain::new(),
+    };
+    Ok((writer, head))
+  }
+
+  /// What the stream will not carry, as far as is known: of the options
+  /// at open, and of what the caller stated once `finish` has the stream
+  /// whole ([`Finished::report`]).
+  pub const fn report(&self) -> &Report {
+    &self.report
+  }
+
+  /// The stream's first frame's header, once a frame is taken.
+  pub const fn header(&self) -> Option<FrameHeader> {
+    self.first
+  }
+
+  /// The frames taken so far.
+  pub const fn frames(&self) -> u64 {
+    self.frames
+  }
+
+  /// The samples the frames taken so far code, per channel.
+  pub const fn samples(&self) -> u64 {
+    self.samples
+  }
+
+  /// The bytes yielded so far, the head's among them: where the next
+  /// frame lies in the stream.
+  pub const fn len(&self) -> u64 {
+    let xing = match &self.xing {
+      Some(frame) => frame.len() as u64,
+      None => 0,
+    };
+    self
+      .head_len
+      .saturating_add(xing)
+      .saturating_add(self.audio_len)
+  }
+
+  /// Whether nothing was yielded: no head and no frame.
+  pub const fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  /// States the encoder's delay and padding, for the Xing frame; the last
+  /// stated before `finish` is the one written. A stream with no Xing
+  /// frame reports it ([`Uncarried::Gapless`]).
+  pub const fn set_gapless(&mut self, gapless: Gapless) {
+    self.gapless = gapless;
+  }
+
+  /// States the replay gain, for the Xing frame; the last stated before
+  /// `finish` is the one written. A stream with no Xing frame reports it
+  /// ([`Uncarried::ReplayGain`]).
+  pub const fn set_replay_gain(&mut self, replay_gain: ReplayGain) {
+    self.replay_gain = replay_gain;
+  }
+
+  /// Judges `frame` against the stream: its header, or the refusal. The
+  /// writer is not changed.
+  fn judge(&self, frame: &[u8]) -> Result<FrameHeader, FrameRefusal> {
+    let Some(&opening) = frame.first_chunk::<4>() else {
+      return Err(FrameRefusal::Truncated { len: frame.len() });
+    };
+    let header = FrameHeader::parse(opening)?;
+    if header.layer() != self.layer {
+      return Err(FrameRefusal::Layer {
+        declared: self.layer,
+        offered: header.layer(),
+      });
+    }
+    let Some(expected) = header.frame_len() else {
+      return Err(FrameRefusal::FreeFormat);
+    };
+    if frame.len() as u64 != expected as u64 {
+      return Err(FrameRefusal::Length {
+        expected,
+        offered: frame.len(),
+      });
+    }
+    match self.first {
+      Some(first) if !first.same_stream(header) => Err(FrameRefusal::Stream {
+        first,
+        offered: header,
+      }),
+      _ => Ok(header),
+    }
+  }
+
+  /// Takes one coded frame, and answers what to write for it: before the
+  /// stream's first frame the reserved Xing frame, then the frame — or
+  /// the refusal, by name, with the writer as it was.
+  pub fn frame<'a>(&'a mut self, frame: &'a [u8]) -> Result<Yielded<'a>, FrameRefusal> {
+    let header = self.judge(frame)?;
+    let opens = self.first.is_none();
+    // The Xing frame this frame opens the stream with. Every layer III
+    // header has one (the Xing module's law X1).
+    let reserved = if opens && self.reserves {
+      XingFrame::header_for(header, self.bit_rate).and_then(XingFrame::reserve)
+    } else {
+      None
+    };
+    if let Some(xing) = reserved.as_ref().or(self.xing.as_ref()) {
+      let bytes = (xing.len() as u64)
+        .saturating_add(self.audio_len)
+        .saturating_add(frame.len() as u64);
+      if bytes > u32::MAX as u64 {
+        return Err(FrameRefusal::StreamTooLong { bytes });
+      }
+    }
+
+    // Judged: from here the frame is the stream's.
+    if opens {
+      self.first = Some(header);
+      self.xing = reserved;
+      if self.reserves && self.xing.is_none() {
+        self.report.push(Uncarried::FrameCount);
+        self.report.push(Uncarried::SeekTable);
+        self.report.push(Uncarried::AudioChecksum);
+      }
+    }
+    self.vbr |= self
+      .first
+      .is_some_and(|first| first.bit_rate_index() != header.bit_rate_index());
+    self.frames = self.frames.saturating_add(1);
+    self.samples = self.samples.saturating_add(header.samples() as u64);
+    self.audio_len = self.audio_len.saturating_add(frame.len() as u64);
+    if let Some(xing) = &self.xing {
+      self.audio_crc = crc::crc16(self.audio_crc, frame);
+      self.bag.push(xing.len() as u64 + self.audio_len);
+    }
+
+    let this: &'a Self = self;
+    let reserved: &'a [u8] = match &this.xing {
+      Some(xing) if opens => xing.as_bytes(),
+      _ => &[],
+    };
+    Ok(Yielded { reserved, frame })
+  }
+
+  /// Ends the stream, and answers what is still to be written: the tail,
+  /// at the stream's end, and the patch, at its offset.
+  pub fn finish(self) -> Finished {
+    let Self {
+      reserves,
+      encoder,
+      head_len,
+      id3v1,
+      mut report,
+      first,
+      xing,
+      bag,
+      frames,
+      audio_len,
+      samples,
+      vbr,
+      audio_crc,
+      gapless,
+      replay_gain,
+      ..
+    } = self;
+    let mut len = head_len.saturating_add(audio_len);
+    let patch = match xing {
+      Some(mut frame) => {
+        // Within 32 bits, both: `frame` refused the frame that would have
+        // taken the bytes past them, and no frame is shorter than a byte.
+        let bytes = frame.len() as u64 + audio_len;
+        frame.fill(&Fields {
+          vbr,
+          frames: frames as u32,
+          bytes: bytes as u32,
+          toc: bag.toc(bytes),
+          encoder,
+          replay_gain,
+          gapless,
+          audio_crc,
+        });
+        len = len.saturating_add(frame.len() as u64);
+        Some(Patch {
+          offset: head_len,
+          frame,
+        })
+      }
+      None => {
+        // No frame to hold what the caller stated — nor, in a stream of
+        // no frame, the encoder the options named.
+        if reserves && !encoder.is_none() {
+          report.push(Uncarried::Encoder);
+        }
+        if !gapless.is_none() {
+          report.push(Uncarried::Gapless {
+            delay: gapless.delay(),
+            padding: gapless.padding(),
+          });
+        }
+        if !replay_gain.is_empty() {
+          report.push(Uncarried::ReplayGain);
+        }
+        None
+      }
+    };
+    if id3v1.is_some() {
+      len = len.saturating_add(ID3V1_LEN as u64);
+    }
+    Finished {
+      tail: id3v1,
+      patch,
+      report,
+      header: first,
+      frames,
+      samples,
+      len,
+    }
+  }
+}

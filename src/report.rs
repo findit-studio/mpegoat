@@ -1,0 +1,180 @@
+//! The report: what the stream could not carry, by name.
+//!
+//! A writer refuses what it cannot write at all — a frame that is not one
+//! ([`FrameRefusal`](crate::FrameRefusal)), a tag past its size field
+//! ([`OpenError`](crate::OpenError)) — and writes nothing of it. What it
+//! can write only by leaving something out it writes, and **reports**
+//! ([`Report`], [`Uncarried`]): each thing left out, by name, known at
+//! open where the options settle it and at `finish` where the stream
+//! does.
+//!
+//! | what | when | why |
+//! |---|---|---|
+//! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open | MP3 into a sink that cannot seek: no Xing frame is written, as its fields are known only after the stream |
+//! | [`Uncarried::Encoder`] | at open | the same, where an encoder was named; or a layer I or II stream, which has no place for it |
+//! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
+//! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
+//! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
+
+use core::fmt;
+
+/// A field of an ID3v1 tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Id3v1Field {
+  /// The title: 30 bytes.
+  Title,
+  /// The artist: 30 bytes.
+  Artist,
+  /// The album: 30 bytes.
+  Album,
+  /// The year: four bytes.
+  Year,
+  /// The comment: 30 bytes, or 28 beside a track number.
+  Comment,
+}
+
+impl fmt::Display for Id3v1Field {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::Title => "title",
+      Self::Artist => "artist",
+      Self::Album => "album",
+      Self::Year => "year",
+      Self::Comment => "comment",
+    })
+  }
+}
+
+/// Something the stream could not carry, which was written without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Uncarried {
+  /// The count of frames and of bytes, from which a reader takes a
+  /// variable bit rate stream's duration without reading all of it: the
+  /// Xing frame's, which an MP3 stream into a sink that cannot seek is
+  /// written without.
+  FrameCount,
+  /// The table of contents a reader seeks by: the Xing frame's.
+  SeekTable,
+  /// The music length and the CRC-16 of the audio: the LAME extension's.
+  AudioChecksum,
+  /// The encoder's short version string the options named: the LAME
+  /// extension's.
+  Encoder,
+  /// The encoder delay and padding the caller stated, without which
+  /// playback is not gapless: the LAME extension's.
+  Gapless {
+    /// The delay stated, in samples.
+    delay: u16,
+    /// The padding stated, in samples.
+    padding: u16,
+  },
+  /// The replay gain the caller stated: the LAME extension's.
+  ReplayGain,
+  /// The ID3v2 tag the options held: a layer I or II stream is frames
+  /// alone.
+  Id3v2,
+  /// The ID3v1 tag the options held: a layer I or II stream is frames
+  /// alone.
+  Id3v1,
+  /// An ID3v1 field longer than its place, written cut.
+  Id3v1Cut {
+    /// The field.
+    field: Id3v1Field,
+  },
+  /// An ID3v1 field holding a character ISO-8859-1 has none for, written
+  /// as `?`.
+  Id3v1Respelled {
+    /// The field.
+    field: Id3v1Field,
+  },
+}
+
+impl fmt::Display for Uncarried {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::FrameCount => f.write_str("the count of frames and bytes"),
+      Self::SeekTable => f.write_str("the table of contents"),
+      Self::AudioChecksum => f.write_str("the music length and CRC"),
+      Self::Encoder => f.write_str("the encoder's short version string"),
+      Self::Gapless { delay, padding } => {
+        write!(
+          f,
+          "the encoder delay of {delay} samples and padding of {padding}"
+        )
+      }
+      Self::ReplayGain => f.write_str("the replay gain"),
+      Self::Id3v2 => f.write_str("the ID3v2 tag"),
+      Self::Id3v1 => f.write_str("the ID3v1 tag"),
+      Self::Id3v1Cut { field } => write!(f, "the end of the ID3v1 {field}"),
+      Self::Id3v1Respelled { field } => {
+        write!(f, "the ID3v1 {field}'s characters outside ISO-8859-1")
+      }
+    }
+  }
+}
+
+/// What the stream could not carry: what is known at open, and what
+/// `finish` learns ([`Writer::report`](crate::Writer::report),
+/// [`Finished::report`](crate::Finished::report)).
+///
+/// Empty when the stream holds everything the options and the caller
+/// stated. It is of a fixed size — every line it can hold is one of a
+/// closed set — so it allocates nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+  lines: [Uncarried; Self::LINES],
+  len: usize,
+}
+
+impl Report {
+  /// The most lines a report holds: the Xing frame's three, the encoder,
+  /// the gapless fields, the replay gain, the two tags, and each of
+  /// ID3v1's five fields cut and respelled.
+  const LINES: usize = 18;
+
+  /// A report of nothing.
+  pub(crate) const fn new() -> Self {
+    Self {
+      lines: [Uncarried::FrameCount; Self::LINES],
+      len: 0,
+    }
+  }
+
+  /// One more line; a line already there is not repeated.
+  pub(crate) fn push(&mut self, line: Uncarried) {
+    if self.uncarried().contains(&line) {
+      return;
+    }
+    // Every line is one of the closed set counted in `LINES`, each held
+    // once, so there is room; a line past it would be dropped rather than
+    // panic.
+    if let Some(slot) = self.lines.get_mut(self.len) {
+      *slot = line;
+      self.len += 1;
+    }
+  }
+
+  /// Each thing not carried: what was known at open first — the Xing
+  /// frame's fields, then the tags — then what `finish` learned.
+  pub fn uncarried(&self) -> &[Uncarried] {
+    &self.lines[..self.len]
+  }
+
+  /// Whether everything was carried.
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+}
+
+impl Default for Report {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl fmt::Debug for Report {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.uncarried()).finish()
+  }
+}

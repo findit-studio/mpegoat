@@ -1,0 +1,832 @@
+//! What the laws share: frames made by hand, the corpus FFmpeg's CLI
+//! makes at run time, a driver that writes a stream into memory as a
+//! file would hold it, and readers of a written stream that share none of
+//! the writer's code.
+
+#![allow(dead_code)]
+
+use std::{
+  path::{Path, PathBuf},
+  process::{Command, Stdio},
+};
+
+use mpegoat::{
+  ChannelMode, Chapter, Finished, FrameHeader, FrameId, Id3v2, Id3v2Version, Layer, Options,
+  Picture, PictureType, TextFrame, Version, Writer,
+};
+
+/// The header of a frame of `version` and `layer`, at the bit rate and
+/// sample rate of those indices.
+pub fn header(
+  version: Version,
+  layer: Layer,
+  bit_rate: u32,
+  sample_rate: u32,
+  padding: bool,
+  mode: ChannelMode,
+) -> FrameHeader {
+  let version = match version {
+    Version::Mpeg1 => 3,
+    Version::Mpeg2 => 2,
+    Version::Mpeg25 => 0,
+  };
+  let layer = match layer {
+    Layer::I => 3,
+    Layer::II => 2,
+    Layer::III => 1,
+  };
+  let mode = match mode {
+    ChannelMode::Stereo => 0,
+    ChannelMode::JointStereo => 1,
+    ChannelMode::DualChannel => 2,
+    ChannelMode::Mono => 3,
+  };
+  FrameHeader::from_bits(
+    0xFFE0_0000
+      | (version << 19)
+      | (layer << 17)
+      // Unprotected: no CRC follows the header.
+      | (1 << 16)
+      | (bit_rate << 12)
+      | (sample_rate << 10)
+      | ((padding as u32) << 9)
+      | (mode << 6),
+  )
+  .expect("a header")
+}
+
+/// A frame of silence: `header`, and zeros to the length it states. Every
+/// layer decodes it — no subband is allocated a bit, and a layer III
+/// granule of no bits is a granule of zeros.
+pub fn silent(header: FrameHeader) -> Vec<u8> {
+  let mut frame = vec![0u8; header.frame_len().expect("not free format") as usize];
+  frame[..4].copy_from_slice(&header.to_bytes());
+  frame
+}
+
+/// A frame of `header` whose bytes after the header are told apart by
+/// `seed`: no decoder's, but a writer's and a demuxer's all the same.
+pub fn filled(header: FrameHeader, seed: u64) -> Vec<u8> {
+  let mut frame = silent(header);
+  let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+  for byte in &mut frame[4..] {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    *byte = state as u8;
+  }
+  frame
+}
+
+/// The stream a writer makes of `frames`, as a file would hold it: the
+/// head, each frame's yield, the tail, and the patch written at its
+/// offset. `settle` runs once the frames are in, before `finish`.
+// The lint would have the lifetime elided, which `impl Trait` does not
+// yet allow.
+#[allow(single_use_lifetimes)]
+pub fn write<'a>(
+  options: &Options<'_>,
+  frames: impl IntoIterator<Item = &'a [u8]>,
+  settle: impl FnOnce(&mut Writer),
+) -> (Vec<u8>, Finished) {
+  let (mut writer, mut head) = Writer::open(options).expect("the stream opens");
+  let mut stream = Vec::new();
+  while let Some(run) = head.next() {
+    stream.extend_from_slice(run);
+  }
+  assert_eq!(stream.len() as u64, head.len());
+  for frame in frames {
+    let before = writer.len();
+    assert_eq!(before, stream.len() as u64);
+    let yielded = writer.frame(frame).expect("the frame is taken");
+    for slice in yielded.slices() {
+      stream.extend_from_slice(slice);
+    }
+  }
+  settle(&mut writer);
+  let finished = writer.finish();
+  stream.extend_from_slice(finished.tail());
+  if let Some(patch) = finished.patch() {
+    let at = patch.offset() as usize;
+    stream[at..at + patch.bytes().len()].copy_from_slice(patch.bytes());
+  }
+  assert_eq!(stream.len() as u64, finished.len());
+  (stream, finished)
+}
+
+/// CRC-16/ARC by its definition, a bit at a time: none of the crate's
+/// code.
+pub fn crc16(bytes: &[u8]) -> u16 {
+  let mut crc = 0u16;
+  for &byte in bytes {
+    crc ^= byte as u16;
+    for _ in 0..8 {
+      crc = if crc & 1 == 1 {
+        (crc >> 1) ^ 0xA001
+      } else {
+        crc >> 1
+      };
+    }
+  }
+  crc
+}
+
+/// A written stream, taken apart: the ID3v2 tag, the frames end to end —
+/// the Xing frame first, where there is one — and the ID3v1 tag.
+pub struct Parsed<'a> {
+  /// The ID3v2 tag: its header, its frames and its padding.
+  pub id3v2: &'a [u8],
+  /// Every frame, in order.
+  pub frames: Vec<&'a [u8]>,
+  /// The ID3v1 tag.
+  pub id3v1: Option<&'a [u8]>,
+}
+
+impl<'a> Parsed<'a> {
+  /// Takes `stream` apart. It panics where the bytes between the tags are
+  /// not frames end to end.
+  pub fn read(stream: &'a [u8]) -> Self {
+    let mut at = 0;
+    if stream.starts_with(b"ID3") {
+      at = 10 + unsafe_size(&stream[6..10]);
+    }
+    let id3v2 = &stream[..at];
+    let mut end = stream.len();
+    let mut id3v1 = None;
+    if end >= at + 128 && stream[end - 128..].starts_with(b"TAG") {
+      end -= 128;
+      id3v1 = Some(&stream[end..]);
+    }
+    let mut frames = Vec::new();
+    while at < end {
+      let opening: [u8; 4] = stream[at..]
+        .first_chunk()
+        .copied()
+        .unwrap_or_else(|| panic!("{} bytes at {at} are no frame", end - at));
+      let header = FrameHeader::parse(opening)
+        .unwrap_or_else(|refusal| panic!("no frame at byte {at}: {refusal} ({opening:02X?})"));
+      let len = header.frame_len().expect("not free format") as usize;
+      assert!(at + len <= end, "the frame at byte {at} is cut short");
+      frames.push(&stream[at..at + len]);
+      at += len;
+    }
+    Self {
+      id3v2,
+      frames,
+      id3v1,
+    }
+  }
+
+  /// The Xing frame's fields, where the first frame is one.
+  pub fn xing(&self) -> Option<Xing> {
+    self.frames.first().and_then(|frame| Xing::read(frame))
+  }
+
+  /// The audio frames: every frame but the Xing frame.
+  pub fn audio(&self) -> &[&'a [u8]] {
+    match self.xing() {
+      Some(_) => &self.frames[1..],
+      None => &self.frames,
+    }
+  }
+}
+
+/// Twenty-eight bits of four bytes of seven.
+fn unsafe_size(bytes: &[u8]) -> usize {
+  bytes.iter().fold(0, |size, &byte| {
+    assert!(byte < 0x80, "a synchsafe size has no high bit");
+    (size << 7) | byte as usize
+  })
+}
+
+/// The Xing frame's fields, read where the format puts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Xing {
+  /// Where the tag lies in its frame.
+  pub at: usize,
+  /// `Xing` or `Info`.
+  pub id: [u8; 4],
+  pub flags: u32,
+  pub frames: u32,
+  pub bytes: u32,
+  pub toc: [u8; 100],
+  pub quality: u32,
+  pub encoder: [u8; 9],
+  /// The revision and the method.
+  pub revision: u8,
+  pub lowpass: u8,
+  pub peak: u32,
+  pub track_gain: u16,
+  pub album_gain: u16,
+  pub encoding_flags: u8,
+  pub bit_rate: u8,
+  pub delay: u32,
+  pub padding: u32,
+  pub misc: u8,
+  pub mp3_gain: u8,
+  pub preset: u16,
+  pub music_len: u32,
+  pub music_crc: u16,
+  pub tag_crc: u16,
+}
+
+impl Xing {
+  /// The tag of `frame`: at the place its version and channel count
+  /// give it, found here by looking at each of the three.
+  pub fn read(frame: &[u8]) -> Option<Self> {
+    let at = [4 + 9, 4 + 17, 4 + 32]
+      .into_iter()
+      .find(|&at| matches!(frame.get(at..at + 4), Some(b"Xing" | b"Info")))?;
+    let tag = frame.get(at..at + 156)?;
+    let be32 = |at: usize| u32::from_be_bytes(tag[at..at + 4].try_into().unwrap());
+    let be16 = |at: usize| u16::from_be_bytes(tag[at..at + 2].try_into().unwrap());
+    let delays = be32(140) & 0x00FF_FFFF;
+    Some(Self {
+      at,
+      id: tag[..4].try_into().unwrap(),
+      flags: be32(4),
+      frames: be32(8),
+      bytes: be32(12),
+      toc: tag[16..116].try_into().unwrap(),
+      quality: be32(116),
+      encoder: tag[120..129].try_into().unwrap(),
+      revision: tag[129],
+      lowpass: tag[130],
+      peak: be32(131),
+      track_gain: be16(135),
+      album_gain: be16(137),
+      encoding_flags: tag[139],
+      bit_rate: tag[140],
+      delay: delays >> 12,
+      padding: delays & 0xFFF,
+      misc: tag[144],
+      mp3_gain: tag[145],
+      preset: be16(146),
+      music_len: be32(148),
+      music_crc: be16(152),
+      tag_crc: be16(154),
+    })
+  }
+}
+
+/// A frame of an ID3v2 tag, read back and owned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedFrame {
+  /// A text frame: its identifier, `TXXX`'s description, its text.
+  Text {
+    id: [u8; 4],
+    description: Option<String>,
+    text: String,
+  },
+  /// The table of contents: the element identifiers it lists.
+  Contents { elements: Vec<String> },
+  /// A chapter: its element identifier, its span and its text frames.
+  Chapter {
+    element: String,
+    start_ms: u32,
+    end_ms: u32,
+    text: Vec<OwnedFrame>,
+  },
+  /// A picture.
+  Picture {
+    mime_type: String,
+    kind: u8,
+    description: String,
+    data: Vec<u8>,
+  },
+}
+
+/// An ID3v2 tag, read back and owned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedTag {
+  /// 3 or 4.
+  pub version: u8,
+  pub frames: Vec<OwnedFrame>,
+  /// The zero bytes after the last frame.
+  pub padding: u32,
+  /// The bytes of the terminators found after text frames' last strings:
+  /// FFmpeg writes one after each (`id3v2enc.c` 62–72), this crate none.
+  pub terminators: usize,
+}
+
+/// How a chapter frame's size is read in a version 2.4 tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChapterSizes {
+  /// As the format says: synchsafe.
+  Synchsafe,
+  /// As FFmpeg writes them: 32 plain bits (`id3v2enc.c` 283, 321).
+  Plain,
+}
+
+impl OwnedTag {
+  /// Reads a tag that is not unsynchronised: FFmpeg's, or this crate's.
+  pub fn read(tag: &[u8], chapters: ChapterSizes) -> Self {
+    assert_eq!(&tag[..3], b"ID3");
+    let version = tag[3];
+    assert!(matches!(version, 3 | 4), "version 2.{version}");
+    assert_eq!(tag[5], 0, "no header flags");
+    assert_eq!(10 + unsafe_size(&tag[6..10]), tag.len());
+    let (frames, padding, terminators) = read_frames(&tag[10..], version, chapters, true);
+    Self {
+      version,
+      frames,
+      padding,
+      terminators,
+    }
+  }
+
+  /// Whether `other` is the same tag: its version, its frames in their
+  /// order, and its padding — whatever terminators either holds.
+  pub fn same(&self, other: &Self) -> bool {
+    (self.version, &self.frames, self.padding) == (other.version, &other.frames, other.padding)
+  }
+
+  /// Runs `law` on the tag as this crate describes it: the same frames,
+  /// in their order.
+  pub fn with<R>(&self, law: impl FnOnce(Id3v2<'_>) -> R) -> R {
+    // The order a tag is written in: text, the table, chapters, pictures.
+    let order = |frame: &OwnedFrame| match frame {
+      OwnedFrame::Text { .. } => 0,
+      OwnedFrame::Contents { .. } => 1,
+      OwnedFrame::Chapter { .. } => 2,
+      OwnedFrame::Picture { .. } => 3,
+    };
+    assert!(
+      self
+        .frames
+        .windows(2)
+        .all(|pair| order(&pair[0]) <= order(&pair[1])),
+      "the frames are in another order than a tag is written in"
+    );
+
+    let text: Vec<TextFrame<'_>> = self
+      .frames
+      .iter()
+      .filter(|frame| order(frame) == 0)
+      .map(text_frame)
+      .collect();
+    let inner: Vec<Vec<TextFrame<'_>>> = self
+      .frames
+      .iter()
+      .filter_map(|frame| match frame {
+        OwnedFrame::Chapter { text, .. } => Some(text.iter().map(text_frame).collect()),
+        _ => None,
+      })
+      .collect();
+    let chapters: Vec<Chapter<'_>> = self
+      .frames
+      .iter()
+      .filter_map(|frame| match frame {
+        OwnedFrame::Chapter {
+          start_ms, end_ms, ..
+        } => Some((*start_ms, *end_ms)),
+        _ => None,
+      })
+      .zip(&inner)
+      .map(|((start_ms, end_ms), text)| Chapter::new(start_ms, end_ms, text))
+      .collect();
+    let pictures: Vec<Picture<'_>> = self
+      .frames
+      .iter()
+      .filter_map(|frame| match frame {
+        OwnedFrame::Picture {
+          mime_type,
+          kind,
+          description,
+          data,
+        } => Some(
+          Picture::new(mime_type, data)
+            .with_kind(PictureType::from_byte(*kind).expect("a picture type"))
+            .with_description(description),
+        ),
+        _ => None,
+      })
+      .collect();
+    law(
+      Id3v2::new()
+        .with_version(match self.version {
+          3 => Id3v2Version::V3,
+          _ => Id3v2Version::V4,
+        })
+        .with_padding(self.padding)
+        .with_text(&text)
+        .with_chapters(&chapters)
+        .with_pictures(&pictures),
+    )
+  }
+}
+
+/// The text frame this crate makes of one read back.
+fn text_frame(frame: &OwnedFrame) -> TextFrame<'_> {
+  match frame {
+    OwnedFrame::Text {
+      id,
+      description: Some(description),
+      text,
+    } => {
+      assert_eq!(id, b"TXXX");
+      TextFrame::user(description, text)
+    }
+    OwnedFrame::Text {
+      id,
+      description: None,
+      text,
+    } => TextFrame::new(FrameId::new(*id), text),
+    other => panic!("not a text frame: {other:?}"),
+  }
+}
+
+/// The frames of `body`, where `top` the zero bytes after them, and the
+/// bytes of the terminators after text frames' last strings.
+fn read_frames(
+  body: &[u8],
+  version: u8,
+  chapters: ChapterSizes,
+  top: bool,
+) -> (Vec<OwnedFrame>, u32, usize) {
+  let mut frames = Vec::new();
+  let mut terminators = 0;
+  let mut at = 0;
+  while at < body.len() && body[at] != 0 {
+    let id: [u8; 4] = body[at..at + 4].try_into().unwrap();
+    let size = &body[at + 4..at + 8];
+    let plain =
+      version == 3 || (chapters == ChapterSizes::Plain && top && matches!(&id, b"CHAP" | b"CTOC"));
+    let size = if plain {
+      u32::from_be_bytes(size.try_into().unwrap()) as usize
+    } else {
+      unsafe_size(size)
+    };
+    assert_eq!(&body[at + 8..at + 10], &[0, 0], "no frame flags");
+    let content = &body[at + 10..at + 10 + size];
+    at += 10 + size;
+    frames.push(match &id {
+      b"CTOC" => {
+        let (element, rest) = latin1(content);
+        assert_eq!(element, "toc");
+        assert_eq!(rest[0], 0x03, "top-level and ordered");
+        let mut rest = &rest[1..];
+        let count = rest[0] as usize;
+        rest = &rest[1..];
+        let mut elements = Vec::new();
+        while !rest.is_empty() {
+          let (element, after) = latin1(rest);
+          elements.push(element);
+          rest = after;
+        }
+        // The count is the list's, but for FFmpeg's past 255 chapters.
+        assert_eq!(count, elements.len() & 0xFF);
+        OwnedFrame::Contents { elements }
+      }
+      b"CHAP" => {
+        let (element, rest) = latin1(content);
+        let be32 = |at: usize| u32::from_be_bytes(rest[at..at + 4].try_into().unwrap());
+        assert_eq!((be32(8), be32(12)), (u32::MAX, u32::MAX), "no byte offsets");
+        let (text, _, inner) = read_frames(&rest[16..], version, chapters, false);
+        terminators += inner;
+        OwnedFrame::Chapter {
+          element,
+          start_ms: be32(0),
+          end_ms: be32(4),
+          text,
+        }
+      }
+      b"APIC" => {
+        let encoding = content[0];
+        let (mime_type, rest) = latin1(&content[1..]);
+        let kind = rest[0];
+        let (description, data, terminated) = string(&rest[1..], encoding);
+        assert!(terminated > 0, "a picture's description is terminated");
+        OwnedFrame::Picture {
+          mime_type,
+          kind,
+          description,
+          data: data.to_vec(),
+        }
+      }
+      [b'T', ..] => {
+        let encoding = content[0];
+        let (first, rest, terminated) = string(&content[1..], encoding);
+        if &id == b"TXXX" {
+          assert!(terminated > 0, "a description is terminated");
+          let (text, rest, terminated) = string(rest, encoding);
+          assert!(rest.is_empty());
+          terminators += terminated;
+          OwnedFrame::Text {
+            id,
+            description: Some(first),
+            text,
+          }
+        } else {
+          assert!(
+            rest.is_empty(),
+            "{:?} holds more than its string",
+            id.escape_ascii()
+          );
+          terminators += terminated;
+          OwnedFrame::Text {
+            id,
+            description: None,
+            text: first,
+          }
+        }
+      }
+      other => panic!("a frame the laws do not read: {}", other.escape_ascii()),
+    });
+  }
+  let padding = &body[at..];
+  assert!(
+    padding.iter().all(|&byte| byte == 0),
+    "the padding is zeros"
+  );
+  assert!(top || padding.is_empty());
+  (frames, padding.len() as u32, terminators)
+}
+
+/// A terminated ISO-8859-1 string, and what follows it.
+fn latin1(bytes: &[u8]) -> (String, &[u8]) {
+  let end = bytes
+    .iter()
+    .position(|&byte| byte == 0)
+    .expect("a terminator");
+  (
+    bytes[..end].iter().map(|&byte| byte as char).collect(),
+    &bytes[end + 1..],
+  )
+}
+
+/// A string in `encoding`, what follows it, and the bytes of its
+/// terminator — none where the string ends with the bytes.
+fn string(bytes: &[u8], encoding: u8) -> (String, &[u8], usize) {
+  match encoding {
+    0 | 3 => {
+      let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+      let terminated = (end < bytes.len()) as usize;
+      let text = match encoding {
+        0 => {
+          assert!(
+            bytes[..end].is_ascii(),
+            "ISO-8859-1 is taken only for ASCII"
+          );
+          bytes[..end].iter().map(|&byte| byte as char).collect()
+        }
+        _ => String::from_utf8(bytes[..end].to_vec()).expect("UTF-8"),
+      };
+      (text, &bytes[end + terminated..], terminated)
+    }
+    1 => {
+      assert_eq!(
+        &bytes[..2],
+        &[0xFF, 0xFE],
+        "a little-endian byte order mark"
+      );
+      let units: Vec<u16> = bytes[2..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+      let end = 2 + 2 * units.len();
+      let terminated = if end < bytes.len() { 2 } else { 0 };
+      (
+        String::from_utf16(&units).expect("UTF-16"),
+        &bytes[end + terminated..],
+        terminated,
+      )
+    }
+    other => panic!("encoding {other}"),
+  }
+}
+
+/// A directory of files the `ffmpeg` CLI makes for the laws, removed when
+/// dropped. It lies under Cargo's target directory.
+pub struct Corpus {
+  dir: tempfile::TempDir,
+}
+
+impl Corpus {
+  /// The corpus, or `None` — and the law that asked skips — where the
+  /// `ffmpeg` and `ffprobe` CLIs are not installed, or have no MP3
+  /// encoder, or cannot run at all (Miri).
+  pub fn new() -> Option<Self> {
+    if cfg!(miri) {
+      return None;
+    }
+    let runs = |tool: &str, args: &[&str]| {
+      Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let encoders = runs("ffmpeg", &["-hide_banner", "-encoders"]);
+    let probe = runs("ffprobe", &["-version"]);
+    match (encoders, probe) {
+      (Some(encoders), Some(_)) if encoders.contains("libmp3lame") => {}
+      _ => {
+        eprintln!("skipped: no ffmpeg CLI with libmp3lame, or no ffprobe");
+        return None;
+      }
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
+    Some(Self { dir })
+  }
+
+  /// The path of the file `name` in the corpus.
+  pub fn path(&self, name: &str) -> PathBuf {
+    self.dir.path().join(name)
+  }
+
+  /// Writes `bytes` as the file `name`, and answers its path.
+  pub fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = self.path(name);
+    std::fs::write(&path, bytes).expect("written");
+    path
+  }
+
+  /// Runs `ffmpeg` with `args` in the corpus's directory, and answers what
+  /// it wrote to its standard output. It panics, with FFmpeg's own
+  /// account, where FFmpeg fails.
+  pub fn ffmpeg(&self, args: &[&str]) -> Vec<u8> {
+    self.run(
+      "ffmpeg",
+      &["-hide_banner", "-loglevel", "error", "-nostdin", "-y"],
+      args,
+    )
+  }
+
+  /// Runs `ffprobe` with `args` and JSON output on `file`, and answers
+  /// what it printed.
+  pub fn probe(&self, args: &[&str], file: &Path) -> serde_json::Value {
+    let mut all = args.to_vec();
+    let file = file.to_str().expect("a path");
+    all.extend_from_slice(&["-of", "json", file]);
+    let printed = self.run("ffprobe", &["-v", "error"], &all);
+    serde_json::from_slice(&printed).expect("JSON")
+  }
+
+  fn run(&self, tool: &str, first: &[&str], args: &[&str]) -> Vec<u8> {
+    let output = Command::new(tool)
+      .current_dir(self.dir.path())
+      .args(first)
+      .args(args)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| panic!("{tool} does not run: {error}"));
+    assert!(
+      output.status.success(),
+      "{tool} {args:?} failed: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+  }
+
+  /// The audio of `file` as FFmpeg decodes it: 16-bit samples, the
+  /// channels interleaved. Its length is the samples a player hears, the
+  /// encoder's delay and padding taken off where the file states them.
+  pub fn decode(&self, file: &Path) -> Vec<u8> {
+    let file = file.to_str().expect("a path");
+    self.ffmpeg(&[
+      "-i",
+      file,
+      "-map",
+      "0:a:0",
+      "-f",
+      "s16le",
+      "-c:a",
+      "pcm_s16le",
+      "-",
+    ])
+  }
+}
+
+/// One of the corpus's sources: a signal, and how libmp3lame codes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Source {
+  /// Its name in the corpus.
+  pub name: &'static str,
+  /// The lavfi graph that makes the signal.
+  pub signal: &'static str,
+  /// The samples the signal holds, per channel.
+  pub samples: u64,
+  /// The sample rate.
+  pub sample_rate: u32,
+  /// The channels.
+  pub channels: u8,
+  /// The encoder's arguments.
+  pub coding: &'static [&'static str],
+  /// Whether the frames differ in bit rate.
+  pub vbr: bool,
+  /// The bit rate the encoder was set to, which is what FFmpeg's muxer
+  /// reads from the codec parameters: zero for a variable bit rate.
+  pub bit_rate: u32,
+}
+
+/// A signal that alternates a second of sweep with a second of silence
+/// on one channel, so a variable bit rate encoder's frames differ widely.
+macro_rules! sweep {
+  ($rate:literal, $seconds:literal) => {
+    concat!(
+      "aevalsrc=0.4*sin(2*PI*(300+200*t)*t)*gt(mod(t\\,2)\\,1)|0.3*sin(2*PI*660*t):s=",
+      $rate,
+      ":d=",
+      $seconds
+    )
+  };
+}
+
+/// The sources: every version of the format, one channel and two, at a
+/// constant bit rate and a variable one — so each of the four places a
+/// Xing tag lies at is met.
+pub const SOURCES: &[Source] = &[
+  Source {
+    name: "mpeg1-stereo-cbr",
+    signal: "sine=frequency=440:sample_rate=44100:duration=3",
+    samples: 132_300,
+    sample_rate: 44_100,
+    channels: 2,
+    coding: &["-ac", "2", "-b:a", "128k"],
+    vbr: false,
+    bit_rate: 128_000,
+  },
+  Source {
+    name: "mpeg1-stereo-vbr",
+    signal: sweep!("48000", "12"),
+    samples: 576_000,
+    sample_rate: 48_000,
+    channels: 2,
+    coding: &["-q:a", "5"],
+    vbr: true,
+    bit_rate: 0,
+  },
+  Source {
+    name: "mpeg1-mono-cbr",
+    signal: "sine=frequency=330:sample_rate=32000:duration=2",
+    samples: 64_000,
+    sample_rate: 32_000,
+    channels: 1,
+    coding: &["-ac", "1", "-b:a", "64k"],
+    vbr: false,
+    bit_rate: 64_000,
+  },
+  Source {
+    name: "mpeg2-stereo-vbr",
+    signal: sweep!("24000", "8"),
+    samples: 192_000,
+    sample_rate: 24_000,
+    channels: 2,
+    coding: &["-q:a", "6"],
+    vbr: true,
+    bit_rate: 0,
+  },
+  Source {
+    name: "mpeg2-mono-cbr",
+    signal: "sine=frequency=440:sample_rate=22050:duration=3",
+    samples: 66_150,
+    sample_rate: 22_050,
+    channels: 1,
+    coding: &["-ac", "1", "-b:a", "32k"],
+    vbr: false,
+    bit_rate: 32_000,
+  },
+  Source {
+    name: "mpeg25-mono-vbr",
+    signal: "aevalsrc=0.4*sin(2*PI*(300+200*t)*t)*gt(mod(t\\,2)\\,1):s=11025:d=8",
+    samples: 88_200,
+    sample_rate: 11_025,
+    channels: 1,
+    coding: &["-q:a", "7"],
+    vbr: true,
+    bit_rate: 0,
+  },
+  Source {
+    name: "mpeg25-stereo-cbr",
+    signal: "sine=frequency=220:sample_rate=8000:duration=3",
+    samples: 24_000,
+    sample_rate: 8_000,
+    channels: 2,
+    coding: &["-ac", "2", "-b:a", "24k"],
+    vbr: false,
+    bit_rate: 24_000,
+  },
+];
+
+impl Corpus {
+  /// The MP3 FFmpeg's own muxer writes of `source`, coded by libmp3lame,
+  /// with `more` arguments before the output's name: the file the laws
+  /// take their frames from, and compare with.
+  pub fn reference(&self, source: &Source, name: &str, more: &[&str]) -> Vec<u8> {
+    let mut args = vec!["-f", "lavfi", "-i", source.signal];
+    args.extend_from_slice(more);
+    args.extend_from_slice(&["-c:a", "libmp3lame"]);
+    args.extend_from_slice(source.coding);
+    args.extend_from_slice(&["-f", "mp3", name]);
+    self.ffmpeg(&args);
+    std::fs::read(self.path(name)).expect("the reference")
+  }
+}

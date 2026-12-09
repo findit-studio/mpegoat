@@ -1,0 +1,902 @@
+//! The laws FFmpeg holds the writer to: its demuxer reads back what was
+//! written, and its muxer writes the same file from the same frames — but
+//! for the differences each law names.
+//!
+//! Every law here takes its frames from libmp3lame through the `ffmpeg`
+//! CLI at run time, and skips where the CLI is not installed
+//! ([`Corpus::new`]).
+
+// The CLIs cannot be run under Miri.
+#![cfg(not(miri))]
+
+mod support;
+
+use std::num::NonZeroU8;
+
+use mpegoat::{
+  Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Version, Layer, Options,
+  Picture, PictureType, Sink, TextFrame, Uncarried, Version,
+};
+use serde_json::Value;
+use support::{ChapterSizes, Corpus, OwnedTag, Parsed, SOURCES, Source, Xing, crc16, write};
+
+/// A number FFprobe prints, as a number or as a string of one.
+fn number(value: &Value) -> f64 {
+  value
+    .as_f64()
+    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    .unwrap_or_else(|| panic!("not a number: {value}"))
+}
+
+/// The audio stream of what FFprobe printed.
+fn audio(probed: &Value) -> &Value {
+  probed["streams"]
+    .as_array()
+    .expect("streams")
+    .iter()
+    .find(|stream| stream["codec_type"] == "audio")
+    .expect("an audio stream")
+}
+
+/// The options that make the stream FFmpeg's muxer made of `source`'s
+/// frames: its encoder string, the bit rate it read from the codec
+/// parameters, and no tag.
+fn like(source: &Source, xing: &Xing) -> Options<'static> {
+  Options::new(Layer::III)
+    .with_encoder(Encoder::new(&xing.encoder).expect("nine bytes"))
+    .with_bit_rate(source.bit_rate)
+}
+
+/// The stream written from `reference`'s own audio frames, with its
+/// encoder string and its delay and padding, under `options`' tags.
+fn rewrite(reference: &Parsed<'_>, options: &Options<'_>) -> Vec<u8> {
+  let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+  let gapless = Gapless::new(xing.delay, xing.padding).expect("twelve bits each");
+  let (stream, finished) = write(options, reference.audio().iter().copied(), |writer| {
+    writer.set_gapless(gapless)
+  });
+  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  stream
+}
+
+/// **F1 — FFmpeg's demuxer reads back the frames, the duration and the
+/// gapless trim that were written.** For each source — every version of
+/// the format, one channel and two, constant and variable bit rate —
+/// FFprobe counts as many packets as frames were handed in, of the codec,
+/// the sample rate and the channels they are; the duration it states is
+/// the frames' samples less the delay and padding that were stated, and
+/// its start the delay with the decoder's own; and FFmpeg decodes the
+/// file to the samples of the source, no more and no fewer, and to the
+/// very samples it decodes its own muxer's file to.
+#[test]
+fn f1_ffmpegs_demuxer_reads_back_what_was_written() {
+  let Some(corpus) = Corpus::new() else { return };
+  for source in SOURCES {
+    let reference = corpus.reference(source, "reference.mp3", &[]);
+    let reference = Parsed::read(&reference);
+    let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+    let ours = corpus.put("ours.mp3", &rewrite(&reference, &like(source, &xing)));
+
+    let probed = corpus.probe(&["-count_packets", "-show_streams", "-show_format"], &ours);
+    let stream = audio(&probed);
+    let frames = reference.audio().len() as u64;
+    let header = FrameHeader::parse(reference.audio()[0][..4].try_into().unwrap()).unwrap();
+    let coded = frames * header.samples() as u64;
+    assert_eq!(stream["codec_name"], "mp3", "{}", source.name);
+    assert_eq!(number(&stream["sample_rate"]), source.sample_rate as f64);
+    assert_eq!(number(&stream["channels"]), source.channels as f64);
+    assert_eq!(
+      number(&stream["nb_read_packets"]),
+      frames as f64,
+      "{}",
+      source.name
+    );
+    // The stream's time base is 1/14112000, which every sample rate
+    // divides.
+    assert_eq!(stream["time_base"], "1/14112000");
+    let tick = 14_112_000 / source.sample_rate as u64;
+    let heard = coded - xing.delay as u64 - xing.padding as u64;
+    assert_eq!(
+      number(&stream["duration_ts"]),
+      (heard * tick) as f64,
+      "{}",
+      source.name
+    );
+    let skipped = xing.delay as u64 + Gapless::DECODER_DELAY as u64;
+    assert_eq!(
+      number(&stream["start_pts"]),
+      (skipped * tick) as f64,
+      "{}",
+      source.name
+    );
+
+    // What a player hears: the source's samples, as from FFmpeg's own file.
+    let decoded = corpus.decode(&ours);
+    assert_eq!(
+      decoded.len() as u64,
+      source.samples * source.channels as u64 * 2,
+      "{}",
+      source.name
+    );
+    assert_eq!(heard, source.samples, "{}", source.name);
+    assert!(
+      decoded == corpus.decode(&corpus.path("reference.mp3")),
+      "{}: decoded otherwise than FFmpeg's own file",
+      source.name
+    );
+  }
+}
+
+/// The metadata the comparison's files carry. ASCII where ID3v1 holds it
+/// too, so that tag is FFmpeg's byte for byte; the user-defined frame is
+/// not ASCII, so version 2.3 writes it as UTF-16.
+const METADATA: &[&str] = &[
+  "-metadata",
+  "title=Chirp",
+  "-metadata",
+  "artist=The Sweeps",
+  "-metadata",
+  "album=Laws of the Writer",
+  "-metadata",
+  "date=2026",
+  "-metadata",
+  "track=3",
+  "-metadata",
+  "genre=Electronic",
+  "-metadata",
+  "comment=by hand",
+  "-metadata",
+  "mood=café ☃ 𝄞",
+];
+
+/// The ID3v1 tag of [`METADATA`], as this crate states it. `Electronic`
+/// is genre 52.
+fn id3v1() -> Id3v1<'static> {
+  Id3v1::new()
+    .with_title("Chirp")
+    .with_artist("The Sweeps")
+    .with_album("Laws of the Writer")
+    .with_year("2026")
+    .with_comment("by hand")
+    .with_track(NonZeroU8::new(3).unwrap())
+    .with_genre(52)
+}
+
+/// Holds this crate's ID3v2 tag to FFmpeg's of the same frames: the same
+/// version, the same frames in the same order with the same strings,
+/// pictures and chapters, and the same padding — FFmpeg's longer by the
+/// terminator it writes after each text frame's last string, and by
+/// nothing else.
+fn same_tag(ours: &[u8], theirs: &[u8], what: &str) {
+  let mine = OwnedTag::read(ours, ChapterSizes::Synchsafe);
+  let reference = OwnedTag::read(theirs, ChapterSizes::Plain);
+  assert!(
+    mine.same(&reference),
+    "{what}: {mine:?} is not {reference:?}"
+  );
+  assert_eq!(mine.terminators, 0, "{what}");
+  assert!(reference.terminators > 0, "{what}");
+  assert_eq!(theirs.len() - ours.len(), reference.terminators, "{what}");
+}
+
+/// Where `ours` and `theirs` differ, as runs of bytes.
+fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
+  assert_eq!(ours.len(), theirs.len(), "the files differ in length");
+  let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+  for at in (0..ours.len()).filter(|&at| ours[at] != theirs[at]) {
+    match runs.last_mut() {
+      Some(run) if run.end == at => run.end = at + 1,
+      _ => runs.push(at..at + 1),
+    }
+  }
+  runs
+}
+
+/// **F2 — the file is the file FFmpeg's muxer writes from the same frames
+/// and tags, but for two things, each named.** For each source and each
+/// ID3v2 version, FFmpeg's own MP3 — its ID3v2 tag of text frames, its
+/// Xing frame, libmp3lame's frames, its ID3v1 tag — is read apart, and
+/// written again by this crate from those frames, those tag frames, that
+/// encoder string, that bit rate and that delay and padding. Every field
+/// of the two Xing frames is the same: the `Info` or `Xing`, the flags,
+/// the frame and byte counts, the hundred entries of the table of
+/// contents, the encoder, the delay and padding, the music length and
+/// the music CRC; so is the reserved frame's header; and from the Xing
+/// frame's first byte to the ID3v1 tag's last the two files are the same
+/// bytes, but for:
+///
+/// 1. **the Xing tag's own CRC.** FFmpeg takes it over the frame's first
+///    190 bytes (`mp3enc.c` 465), which end at the CRC only where the tag
+///    lies 36 bytes in — MPEG-1 with two channels — and on every other
+///    stream run on past the CRC's own place, and past the end of a frame
+///    shorter than that. This crate takes it over every byte before the
+///    CRC, as LAME does and as FFmpeg's own reader checks it (`mp3dec.c`
+///    290–296), so the two bytes are FFmpeg's for MPEG-1 with two
+///    channels and differ for every other stream;
+/// 2. **a text frame's last terminator.** The ID3v2 tags hold the same
+///    frames in the same order, with the same strings in the same
+///    encodings and the same padding; FFmpeg's is longer by the
+///    terminator it writes after each text frame's last string
+///    (`id3v2enc.c` 62–72), which the format ends with the frame
+///    ([`mpegoat::id3v2`]).
+#[test]
+fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
+  let Some(corpus) = Corpus::new() else { return };
+  for source in SOURCES {
+    for version in ["3", "4"] {
+      let mut more = METADATA.to_vec();
+      more.extend_from_slice(&["-id3v2_version", version, "-write_id3v1", "1"]);
+      let theirs = corpus.reference(source, "reference.mp3", &more);
+      let reference = Parsed::read(&theirs);
+      let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+      let tag = OwnedTag::read(reference.id3v2, ChapterSizes::Plain);
+      assert_eq!(tag.version, version.as_bytes()[0] - b'0');
+      assert_eq!(
+        tag.padding,
+        Id3v2::PADDING,
+        "FFmpeg's padding is this crate's default"
+      );
+      // One terminator a frame: two bytes of the one version 2.3 frame
+      // that is not ASCII, one of each other.
+      let utf16 = (tag.version == 3) as usize;
+      assert_eq!(tag.terminators, tag.frames.len() + utf16);
+      let ours = tag.with(|tag| {
+        rewrite(
+          &reference,
+          &like(source, &xing).with_id3v2(tag).with_id3v1(id3v1()),
+        )
+      });
+      let written = Parsed::read(&ours);
+      let what = format!("{}, ID3v2.{version}", source.name);
+
+      // The tags.
+      same_tag(written.id3v2, reference.id3v2, &what);
+      assert_eq!(written.id3v1, reference.id3v1, "{what}");
+      // The Xing frame, field by field: all but the tag's CRC.
+      let mine = written.xing().expect("a Xing frame");
+      assert_eq!(
+        &mine.id,
+        if source.vbr { b"Xing" } else { b"Info" },
+        "{what}"
+      );
+      assert_eq!(
+        Xing {
+          tag_crc: 0,
+          ..mine.clone()
+        },
+        Xing {
+          tag_crc: 0,
+          ..xing.clone()
+        },
+        "{what}"
+      );
+      assert_eq!(
+        written.frames[0][..4],
+        reference.frames[0][..4],
+        "{what}: the frame's header"
+      );
+      assert_eq!(written.frames[0].len(), reference.frames[0].len(), "{what}");
+      // What the counts are of.
+      assert_eq!(mine.frames as usize, reference.audio().len(), "{what}");
+      let audio: usize = reference.audio().iter().map(|frame| frame.len()).sum();
+      assert_eq!(
+        mine.bytes as usize,
+        written.frames[0].len() + audio,
+        "{what}"
+      );
+      assert_eq!(mine.music_len, mine.bytes, "{what}");
+      assert_eq!(mine.music_crc, crc16(&reference.audio().concat()), "{what}");
+
+      // The tag's CRC: this crate's over all that lies before it, FFmpeg's
+      // over 190 bytes wherever the tag lies.
+      let before = mine.at + 154;
+      assert_eq!(mine.tag_crc, crc16(&written.frames[0][..before]), "{what}");
+      // FFmpeg's 190 bytes run past the field itself on every other
+      // stream — it takes them while the field is still zero — and past
+      // the end of a frame shorter than 190 bytes, into the zeros its
+      // buffer is padded with.
+      let mut theirs_190 = reference.frames[0].to_vec();
+      theirs_190.resize(190, 0);
+      if let Some(field) = theirs_190.get_mut(before..before + 2) {
+        field.fill(0);
+      }
+      assert_eq!(xing.tag_crc, crc16(&theirs_190), "{what}");
+
+      // And so the files, from the Xing frame's first byte on.
+      let header = FrameHeader::parse(reference.frames[0][..4].try_into().unwrap()).unwrap();
+      let named = if header.version() == Version::Mpeg1 && header.channels() == 2 {
+        assert_eq!(before, 190);
+        vec![]
+      } else {
+        assert!(before < 190);
+        vec![before..before + 2]
+      };
+      let found = differences(
+        &ours[written.id3v2.len()..],
+        &theirs[reference.id3v2.len()..],
+      );
+      assert_eq!(
+        found, named,
+        "{what}: where the files differ after their tags"
+      );
+    }
+  }
+}
+
+/// A picture for the laws: a PNG FFmpeg makes, large enough to pass the
+/// head's buffer many times.
+fn cover(corpus: &Corpus) -> Vec<u8> {
+  corpus.ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=160x120:rate=1,noise=alls=40",
+    "-frames:v",
+    "1",
+    "-c:v",
+    "png",
+    "cover.png",
+  ]);
+  std::fs::read(corpus.path("cover.png")).expect("the cover")
+}
+
+/// The chapters of the comparison's files, as an FFmpeg metadata file.
+const CHAPTERS: &str = "\
+;FFMETADATA1
+[CHAPTER]
+TIMEBASE=1/1000
+START=0
+END=1000
+title=Opening
+[CHAPTER]
+TIMEBASE=1/1000
+START=1000
+END=2500
+title=Zwischenspiel — entr’acte
+[CHAPTER]
+TIMEBASE=1/1000
+START=2500
+END=3000
+title=End
+";
+
+/// **F3 — the pictures and chapters are FFmpeg's too, but for the size
+/// of a version 2.4 chapter frame of 128 bytes or more.** FFmpeg's own
+/// MP3 with an attached picture and three chapters is read apart and
+/// written again by this crate: the `APIC` frame, the `CTOC` and each
+/// `CHAP` hold what FFmpeg's hold, in FFmpeg's order — the text frames,
+/// the table, the chapters, the pictures — and the picture's bytes are
+/// the file's that was attached.
+///
+/// **The deliberate difference:** a version 2.4 `CHAP` or `CTOC` of 128
+/// bytes or more. FFmpeg writes its size in 32 plain bits
+/// (`id3v2enc.c` 283, 321), which a reader of the format takes for
+/// another number; this crate writes 28 synchsafe bits, as for every
+/// version 2.4 frame. (And a text frame's last terminator, law F2: a
+/// chapter's own text frames are text frames.)
+#[test]
+fn f3_the_pictures_and_chapters_are_ffmpegs() {
+  let Some(corpus) = Corpus::new() else { return };
+  let picture = cover(&corpus);
+  assert!(picture.len() > 4 * mpegoat::Head::BUFFER);
+  let source = &SOURCES[0];
+  let long = "a title long enough that its chapter's frame passes 127 bytes, where the two \
+              sizes part ways: one hundred and twenty-eight is 0x80 plain and 0x0100 synchsafe";
+  for version in ["3", "4"] {
+    for long_title in [false, true] {
+      let chapters = if long_title {
+        CHAPTERS.replace("Opening", long)
+      } else {
+        CHAPTERS.to_owned()
+      };
+      corpus.put("chapters.txt", chapters.as_bytes());
+      let theirs = corpus.reference(
+        source,
+        "reference.mp3",
+        &[
+          "-i",
+          "cover.png",
+          "-f",
+          "ffmetadata",
+          "-i",
+          "chapters.txt",
+          "-map",
+          "0:a",
+          "-map",
+          "1:v",
+          "-map_metadata",
+          "2",
+          "-map_chapters",
+          "2",
+          "-c:v",
+          "copy",
+          "-disposition:v",
+          "attached_pic",
+          "-metadata:s:v",
+          "title=Front",
+          "-metadata:s:v",
+          "comment=Cover (front)",
+          "-metadata",
+          "title=Chirp",
+          "-id3v2_version",
+          version,
+        ],
+      );
+      let reference = Parsed::read(&theirs);
+      let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+      let tag = OwnedTag::read(reference.id3v2, ChapterSizes::Plain);
+      let kinds: Vec<&str> = tag
+        .frames
+        .iter()
+        .map(|frame| match frame {
+          support::OwnedFrame::Text { .. } => "text",
+          support::OwnedFrame::Contents { .. } => "CTOC",
+          support::OwnedFrame::Chapter { .. } => "CHAP",
+          support::OwnedFrame::Picture { .. } => "APIC",
+        })
+        .collect();
+      assert_eq!(
+        kinds,
+        ["text", "text", "CTOC", "CHAP", "CHAP", "CHAP", "APIC"]
+      );
+      let Some(support::OwnedFrame::Picture {
+        mime_type,
+        kind,
+        description,
+        data,
+      }) = tag.frames.last()
+      else {
+        unreachable!()
+      };
+      assert_eq!(
+        (mime_type.as_str(), *kind, description.as_str()),
+        ("image/png", 3, "Front")
+      );
+      assert!(*data == picture);
+
+      let ours = tag.with(|tag| rewrite(&reference, &like(source, &xing).with_id3v2(tag)));
+      let written = Parsed::read(&ours);
+      let what = format!("ID3v2.{version}, long title: {long_title}");
+      same_tag(written.id3v2, reference.id3v2, &what);
+      // MPEG-1 with two channels: after the tags, the same bytes.
+      let found = differences(
+        &ours[written.id3v2.len()..],
+        &theirs[reference.id3v2.len()..],
+      );
+      assert!(
+        found.is_empty(),
+        "{what}: the files differ at {found:?} after their tags"
+      );
+
+      // The first chapter's size, as each wrote it: 16 bytes of times,
+      // `ch0` and its NUL, and a `TIT2` of the title — its ten bytes of
+      // header and its encoding, and in FFmpeg's its terminator.
+      let title = if long_title { long } else { "Opening" };
+      let field = |tag: &[u8]| -> [u8; 4] {
+        let chap = tag
+          .windows(4)
+          .position(|id| id == b"CHAP")
+          .expect("a chapter frame");
+        tag[chap + 4..chap + 8].try_into().unwrap()
+      };
+      let size = 4 + 16 + 10 + 1 + title.len();
+      assert_eq!(size >= 128, long_title);
+      let synchsafe = [0, 0, (size >> 7) as u8, (size & 0x7F) as u8];
+      let plain = (size as u32).to_be_bytes();
+      match version {
+        "3" => assert_eq!(field(written.id3v2), plain, "{what}"),
+        _ => assert_eq!(field(written.id3v2), synchsafe, "{what}"),
+      }
+      // FFmpeg's, plain in either version: the same bytes as synchsafe
+      // below 128, and another number from there on.
+      let theirs_size = (size as u32 + 1).to_be_bytes();
+      assert_eq!(field(reference.id3v2), theirs_size, "{what}");
+      assert_eq!(
+        theirs_size[2] == 0 && theirs_size[3] < 0x80,
+        !long_title,
+        "{what}"
+      );
+    }
+  }
+}
+
+/// **F4 — FFmpeg's demuxer reads back the tags, the chapters and the
+/// picture, in either version, unsynchronised or not.** A file of text
+/// frames, a user-defined frame, a picture whose bytes are rich in `0xFF`
+/// and three chapters: FFprobe states each tag under FFmpeg's name for
+/// its frame, each chapter's span and title, and the picture as an
+/// attached one of its codec, title and type — and FFmpeg hands the
+/// picture's bytes back as they were.
+///
+/// **Named:** version 2.3 is read back here only with unsynchronisation
+/// off. The format unsynchronises a version 2.3 tag whole, its frames'
+/// sizes counting the bytes before the zeros went in; FFmpeg's reader
+/// takes each size as the bytes in the file (`id3v2.c` 995–1018), so it
+/// loses a frame's end to every zero put in. The `id3` crate reads such
+/// a tag as the format says (the laws in `tests/readers.rs`).
+#[test]
+fn f4_ffmpegs_demuxer_reads_back_the_tags() {
+  let Some(corpus) = Corpus::new() else { return };
+  let picture = cover(&corpus);
+  let source = &SOURCES[0];
+  let reference = corpus.reference(source, "reference.mp3", &[]);
+  let reference = Parsed::read(&reference);
+  let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+
+  let titles = [
+    [TextFrame::new(FrameId::TIT2, "Opening")],
+    [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte")],
+    [TextFrame::new(FrameId::TIT2, "End")],
+  ];
+  let chapters = [
+    Chapter::new(0, 1000, &titles[0]),
+    Chapter::new(1000, 2500, &titles[1]),
+    Chapter::new(2500, 3000, &titles[2]),
+  ];
+  let pictures = [Picture::new("image/png", &picture)
+    .with_kind(PictureType::FrontCover)
+    .with_description("Front")];
+  for (version, unsynchronisation) in [
+    (Id3v2Version::V3, false),
+    (Id3v2Version::V4, false),
+    (Id3v2Version::V4, true),
+  ] {
+    let year = match version {
+      Id3v2Version::V3 => FrameId::TYER,
+      Id3v2Version::V4 => FrameId::TDRC,
+    };
+    let text = [
+      TextFrame::new(FrameId::TIT2, "Chirp ÿ\u{FFE0}"),
+      TextFrame::new(FrameId::TPE1, "The Sweeps"),
+      TextFrame::new(FrameId::TALB, "Laws of the Writer"),
+      TextFrame::new(year, "2026"),
+      TextFrame::new(FrameId::TRCK, "3/12"),
+      TextFrame::new(FrameId::TCON, "Electronic"),
+      TextFrame::user("mood", "café ☃ 𝄞"),
+    ];
+    let tag = Id3v2::new()
+      .with_version(version)
+      .with_unsynchronisation(unsynchronisation)
+      .with_text(&text)
+      .with_pictures(&pictures)
+      .with_chapters(&chapters);
+    let ours = corpus.put(
+      "ours.mp3",
+      &rewrite(&reference, &like(source, &xing).with_id3v2(tag)),
+    );
+    let what = format!("{version:?}, unsynchronised: {unsynchronisation}");
+
+    let probed = corpus.probe(&["-show_format", "-show_streams", "-show_chapters"], &ours);
+    let tags = &probed["format"]["tags"];
+    for (name, value) in [
+      ("title", "Chirp ÿ\u{FFE0}"),
+      ("artist", "The Sweeps"),
+      ("album", "Laws of the Writer"),
+      ("date", "2026"),
+      ("track", "3/12"),
+      ("genre", "Electronic"),
+      ("mood", "café ☃ 𝄞"),
+    ] {
+      assert_eq!(tags[name], value, "{what}: {name}");
+    }
+    let read: Vec<(f64, f64, &str)> = probed["chapters"]
+      .as_array()
+      .expect("chapters")
+      .iter()
+      .map(|chapter| {
+        (
+          number(&chapter["start_time"]),
+          number(&chapter["end_time"]),
+          chapter["tags"]["title"].as_str().expect("a title"),
+        )
+      })
+      .collect();
+    assert_eq!(
+      read,
+      [
+        (0.0, 1.0, "Opening"),
+        (1.0, 2.5, "Zwischenspiel — entr’acte"),
+        (2.5, 3.0, "End"),
+      ],
+      "{what}"
+    );
+    let attached = probed["streams"]
+      .as_array()
+      .expect("streams")
+      .iter()
+      .find(|stream| stream["codec_type"] == "video")
+      .unwrap_or_else(|| panic!("{what}: no picture"));
+    assert_eq!(attached["codec_name"], "png", "{what}");
+    assert_eq!(attached["disposition"]["attached_pic"], 1, "{what}");
+    assert_eq!(attached["tags"]["title"], "Front", "{what}");
+    assert_eq!(attached["tags"]["comment"], "Cover (front)", "{what}");
+    let handed_back = corpus.ffmpeg(&[
+      "-i", "ours.mp3", "-map", "0:v:0", "-c", "copy", "-f", "data", "-",
+    ]);
+    assert!(handed_back == picture, "{what}: the picture's bytes");
+    // And the audio behind the tag is all there.
+    let counted = corpus.probe(&["-count_packets", "-show_streams"], &ours);
+    assert_eq!(
+      number(&audio(&counted)["nb_read_packets"]),
+      reference.audio().len() as f64,
+      "{what}"
+    );
+  }
+
+  // The ID3v1 tag, which FFmpeg reads where no ID3v2 tag gave it a tag.
+  let ours = corpus.put(
+    "ours.mp3",
+    &rewrite(&reference, &like(source, &xing).with_id3v1(id3v1())),
+  );
+  let probed = corpus.probe(&["-show_format"], &ours);
+  let tags = &probed["format"]["tags"];
+  for (name, value) in [
+    ("title", "Chirp"),
+    ("artist", "The Sweeps"),
+    ("album", "Laws of the Writer"),
+    ("date", "2026"),
+    ("comment", "by hand"),
+    ("track", "3"),
+    ("genre", "Electronic"),
+  ] {
+    assert_eq!(tags[name], value, "ID3v1: {name}");
+  }
+}
+
+/// **F5 — FFmpeg's demuxer seeks by the table of contents to a frame of
+/// the stream, near the time asked for.** In a variable bit rate file,
+/// asked for a time with `-usetoc 1`, FFmpeg's demuxer lands on the first
+/// byte of one of the frames that were handed in — the table's entry is a
+/// 256th of the file, and the demuxer goes on from it to the next frame —
+/// and that frame's own time is within a 64th of the stream of the time
+/// asked for. The table is FFmpeg's entry for entry (law F2), so FFmpeg
+/// lands in its own muxer's file on the same frame.
+#[test]
+fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = SOURCES
+    .iter()
+    .find(|source| source.vbr)
+    .expect("a variable bit rate source");
+  let theirs = corpus.reference(source, "reference.mp3", &[]);
+  let reference = Parsed::read(&theirs);
+  let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
+  let ours = rewrite(&reference, &like(source, &xing));
+  corpus.put("ours.mp3", &ours);
+
+  // Where each audio frame lies in a file, and the time its first sample
+  // is at: the frame's place among them, times a frame's duration.
+  let header = FrameHeader::parse(reference.audio()[0][..4].try_into().unwrap()).unwrap();
+  let spf = header.samples() as f64 / source.sample_rate as f64;
+  let starts = |file: &[u8]| -> Vec<usize> {
+    let parsed = Parsed::read(file);
+    let mut at = parsed.id3v2.len() + parsed.frames[0].len();
+    parsed
+      .audio()
+      .iter()
+      .map(|frame| {
+        let start = at;
+        at += frame.len();
+        start
+      })
+      .collect()
+  };
+  let (mine, reference_starts) = (starts(&ours), starts(&theirs));
+  let duration = mine.len() as f64 * spf;
+  let landing = |file: &str, starts: &[usize], seconds: f64| {
+    let interval = format!("{seconds}%+#1");
+    let probed = corpus.probe(
+      &[
+        "-usetoc",
+        "1",
+        "-read_intervals",
+        &interval,
+        "-show_entries",
+        "packet=pos",
+      ],
+      &corpus.path(file),
+    );
+    let pos = number(&probed["packets"][0]["pos"]) as usize;
+    starts
+      .binary_search(&pos)
+      .unwrap_or_else(|_| panic!("{file}, {seconds:.3} s: byte {pos} is no frame's first"))
+  };
+  for percent in [10, 25, 40, 50, 65, 80, 95] {
+    let asked = duration * percent as f64 / 100.0;
+    let frame = landing("ours.mp3", &mine, asked);
+    let found = frame as f64 * spf;
+    assert!(
+      (found - asked).abs() <= duration / 64.0,
+      "at {percent}%: asked for {asked:.3} s, landed at {found:.3} s"
+    );
+    assert_eq!(
+      frame,
+      landing("reference.mp3", &reference_starts, asked),
+      "at {percent}%"
+    );
+  }
+}
+
+/// **F6 — a sink that cannot seek gets FFmpeg's stream too: no Xing
+/// frame.** Written to a pipe, FFmpeg's muxer writes its ID3v2 tag, the
+/// frames and its ID3v1 tag, and no Xing frame (`mp3enc.c` 162–163); this
+/// crate's stream for [`Sink::Unseekable`] is that stream — the same tag
+/// (law F2), and after it byte for byte — and its report names what the
+/// missing frame would have held. FFmpeg's
+/// demuxer still reads every frame back.
+#[test]
+fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
+  let Some(corpus) = Corpus::new() else { return };
+  for source in [&SOURCES[0], &SOURCES[1]] {
+    let mut args = vec!["-f", "lavfi", "-i", source.signal];
+    args.extend_from_slice(METADATA);
+    args.extend_from_slice(&["-c:a", "libmp3lame"]);
+    args.extend_from_slice(source.coding);
+    args.extend_from_slice(&["-write_id3v1", "1", "-f", "mp3", "pipe:1"]);
+    let theirs = corpus.ffmpeg(&args);
+    let reference = Parsed::read(&theirs);
+    assert!(
+      reference.xing().is_none(),
+      "FFmpeg wrote a Xing frame to a pipe"
+    );
+    let tag = OwnedTag::read(reference.id3v2, ChapterSizes::Plain);
+
+    let (ours, finished) = tag.with(|tag| {
+      let options = Options::new(Layer::III)
+        .with_sink(Sink::Unseekable)
+        .with_encoder(Encoder::LAVF)
+        .with_id3v2(tag)
+        .with_id3v1(id3v1());
+      write(&options, reference.frames.iter().copied(), |writer| {
+        writer.set_gapless(Gapless::new(576, 1000).unwrap())
+      })
+    });
+    assert!(finished.patch().is_none());
+    assert_eq!(
+      finished.report().uncarried(),
+      [
+        Uncarried::FrameCount,
+        Uncarried::SeekTable,
+        Uncarried::AudioChecksum,
+        Uncarried::Encoder,
+        Uncarried::Gapless {
+          delay: 576,
+          padding: 1000
+        },
+      ],
+      "{}",
+      source.name
+    );
+    let written = Parsed::read(&ours);
+    assert!(written.xing().is_none());
+    same_tag(written.id3v2, reference.id3v2, source.name);
+    assert!(
+      ours[written.id3v2.len()..] == theirs[reference.id3v2.len()..],
+      "{}: not FFmpeg's stream after the tag",
+      source.name
+    );
+
+    let path = corpus.put("ours.mp3", &ours);
+    let probed = corpus.probe(&["-count_packets", "-show_streams"], &path);
+    assert_eq!(
+      number(&audio(&probed)["nb_read_packets"]),
+      reference.frames.len() as f64,
+      "{}",
+      source.name
+    );
+  }
+}
+
+/// **F7 — a layer II stream is FFmpeg's raw stream: the frames, and
+/// nothing else.** FFmpeg's MP2 encoder's frames, written by its raw
+/// muxer (`ff_mp2_muxer`, `rawenc.c`), are the file this crate writes of
+/// them; tags offered to such a stream are reported, not written; and
+/// FFmpeg's demuxer reads the frames back as layer II.
+#[test]
+fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
+  let Some(corpus) = Corpus::new() else { return };
+  for (rate, coding) in [
+    ("44100", ["-ac", "2", "-b:a", "192k"]),
+    ("24000", ["-ac", "1", "-b:a", "64k"]),
+  ] {
+    let signal = format!("sine=frequency=440:sample_rate={rate}:duration=2");
+    let mut args = vec!["-f", "lavfi", "-i", signal.as_str(), "-c:a", "mp2"];
+    args.extend_from_slice(&coding);
+    args.extend_from_slice(&["-f", "mp2", "reference.mp2"]);
+    corpus.ffmpeg(&args);
+    let theirs = std::fs::read(corpus.path("reference.mp2")).unwrap();
+    let reference = Parsed::read(&theirs);
+    assert!(reference.id3v2.is_empty() && reference.id3v1.is_none());
+
+    let text = [TextFrame::new(FrameId::TIT2, "Chirp")];
+    let options = Options::new(Layer::II)
+      .with_id3v2(Id3v2::new().with_text(&text))
+      .with_id3v1(id3v1());
+    let (ours, finished) = write(&options, reference.frames.iter().copied(), |_| {});
+    assert!(ours == theirs, "{rate} Hz: not FFmpeg's stream");
+    assert_eq!(
+      finished.report().uncarried(),
+      [Uncarried::Id3v2, Uncarried::Id3v1]
+    );
+    assert_eq!(finished.frames(), reference.frames.len() as u64);
+    assert_eq!(finished.samples(), reference.frames.len() as u64 * 1152);
+
+    let path = corpus.put("ours.mp2", &ours);
+    let probed = corpus.probe(&["-count_packets", "-show_streams"], &path);
+    let stream = audio(&probed);
+    assert_eq!(stream["codec_name"], "mp2", "{rate} Hz");
+    assert_eq!(number(&stream["sample_rate"]), rate.parse::<f64>().unwrap());
+    assert_eq!(
+      number(&stream["nb_read_packets"]),
+      reference.frames.len() as f64,
+      "{rate} Hz"
+    );
+  }
+}
+
+/// **F8 — FFmpeg's demuxer reads back a layer I stream.** FFmpeg has no
+/// layer I encoder, so the frames are silence made by hand; its demuxer
+/// counts them, and names the codec.
+#[test]
+fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
+  let Some(corpus) = Corpus::new() else { return };
+  // MPEG-1 layer I at 192 kbit/s and 44.1 kHz, padded every other frame.
+  let frames: Vec<Vec<u8>> = (0..200)
+    .map(|index| {
+      support::silent(support::header(
+        Version::Mpeg1,
+        Layer::I,
+        6,
+        0,
+        index % 2 == 1,
+        mpegoat::ChannelMode::Stereo,
+      ))
+    })
+    .collect();
+  let (ours, finished) = write(
+    &Options::new(Layer::I),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
+  assert!(ours == frames.concat());
+  assert!(finished.report().is_empty());
+  assert_eq!(finished.samples(), 200 * 384);
+  let path = corpus.put("ours.mp1", &ours);
+  let probed = corpus.probe(&["-count_packets", "-show_streams"], &path);
+  let stream = audio(&probed);
+  assert_eq!(stream["codec_name"], "mp1");
+  assert_eq!(number(&stream["sample_rate"]), 44_100.0);
+  assert_eq!(number(&stream["channels"]), 2.0);
+  assert_eq!(number(&stream["nb_read_packets"]), 200.0);
+  // And decodes them: 384 samples a frame.
+  assert_eq!(corpus.decode(&path).len(), 200 * 384 * 2 * 2);
+}
+
+/// The sources are told apart by what the laws need of them.
+#[test]
+fn the_sources_meet_every_place_a_xing_tag_lies_at() {
+  let Some(corpus) = Corpus::new() else { return };
+  let mut places: Vec<usize> = SOURCES
+    .iter()
+    .map(|source: &Source| {
+      let reference = corpus.reference(source, "reference.mp3", &[]);
+      let parsed = Parsed::read(&reference);
+      let xing = parsed.xing().expect("a Xing frame");
+      // A source is of a variable bit rate where its frames say so.
+      let rates: std::collections::BTreeSet<Option<u32>> = parsed
+        .audio()
+        .iter()
+        .map(|frame| {
+          FrameHeader::parse(frame[..4].try_into().unwrap())
+            .unwrap()
+            .bit_rate()
+        })
+        .collect();
+      assert_eq!(rates.len() > 1, source.vbr, "{}", source.name);
+      xing.at
+    })
+    .collect();
+  places.sort_unstable();
+  places.dedup();
+  assert_eq!(places, [4 + 9, 4 + 17, 4 + 32]);
+}

@@ -1,0 +1,890 @@
+//! The Xing/Info frame and its LAME extension: the first frame of an MP3
+//! stream, which states what a reader cannot learn without reading the
+//! whole of it.
+//!
+//! It is a layer III frame of the stream's own version, sample rate and
+//! channel count, whose side information is all zeros — so a decoder that
+//! does not know it decodes silence — and whose main data holds, after the
+//! side information:
+//!
+//! | offset | bytes | field | here |
+//! |---|---|---|---|
+//! | 0 | 4 | `Xing`, or `Info` for a constant bit rate | by the frames written |
+//! | 4 | 4 | flags: frames, bytes, table of contents, quality | all four |
+//! | 8 | 4 | the count of audio frames, this one not among them | counted |
+//! | 12 | 4 | the stream's bytes, this frame's among them | counted |
+//! | 16 | 100 | the table of contents ([`TOC_ENTRIES`]) | from the bag |
+//! | 116 | 4 | the quality indicator | zero |
+//! | 120 | 9 | the encoder's short version string | [`Encoder`] |
+//! | 129 | 1 | the tag's revision and the VBR method | zero: unknown |
+//! | 130 | 1 | the lowpass filter | zero: unknown |
+//! | 131 | 4 | the peak signal amplitude | [`ReplayGain::peak`] |
+//! | 135 | 2 | the radio (track) replay gain | [`ReplayGain::track`] |
+//! | 137 | 2 | the audiophile (album) replay gain | [`ReplayGain::album`] |
+//! | 139 | 1 | the encoding flags and the ATH type | zero |
+//! | 140 | 1 | the ABR or minimal bit rate | zero: unknown |
+//! | 141 | 3 | the encoder delay and padding, twelve bits each | [`Gapless`] |
+//! | 144 | 1 | misc | zero |
+//! | 145 | 1 | the MP3 gain | zero |
+//! | 146 | 2 | the preset and surround information | zero |
+//! | 148 | 4 | the music length: the stream's bytes again | counted |
+//! | 152 | 2 | the music CRC: [`crc16`](crate::crc::crc16) of the audio frames | summed |
+//! | 154 | 2 | the tag CRC: of every byte of this frame before it | summed |
+//!
+//! The layout is LAME's (`libmp3lame/VbrTag.c`) and the one FFmpeg's MP3
+//! muxer writes (`mp3_write_xing` and `mp3_update_xing`,
+//! `libavformat/mp3enc.c` 145–286, 400–471 in FFmpeg 9.0.1), which this
+//! module follows field by field — the frame's header too: the stream's
+//! version and sample rate, stereo or mono by its channel count, no CRC,
+//! and every other bit zero (188–192). Where it does otherwise, it says
+//! so:
+//!
+//! | what | FFmpeg 9.0.1 | here | why |
+//! |---|---|---|---|
+//! | the tag CRC's reach | the frame's first 190 bytes, whatever the stream (465) | every byte before the field: 190 for MPEG-1's two channels, 175 for its one and for the lower sampling frequencies' two, 167 for their one | LAME's rule (`PutLameVBR`), and the one FFmpeg's own reader checks (`mp3_parse_info_tag`, `mp3dec.c` 316–323): on any other stream than MPEG-1 stereo FFmpeg's writer fails its own reader's check, which then drops the replay gain and the encoder's name |
+//! | the frame's bit rate | the nearest to the codec parameters' bit rate, raised until the tag fits (194–220) | the same where the caller states that rate ([`Options::with_bit_rate`](crate::Options::with_bit_rate)); else the first audio frame's, raised until the tag fits | the writer is handed frames, not codec parameters; the two agree on every constant bit rate stream |
+//! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | the header and zeros: a silent frame | a stream cut short before its patch states no count it does not have |
+//! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
+//! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
+//! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]) | the same |
+//! | the byte counts past 2³¹ − 1 | signed overflow, undefined (`int32_t size`, 121, 298) | counted in 64 bits, and a frame that would pass the field's 2³² − 1 refused by name | [`FrameRefusal::StreamTooLong`](crate::FrameRefusal::StreamTooLong) |
+//!
+//! # The table of contents
+//!
+//! A hundred bytes: entry `i` is where, in 256ths of the stream's bytes,
+//! the audio `i` percent into its duration lies. A writer cannot know the
+//! stream's length while it writes it, and keeps no list that grows with
+//! it: it keeps a **bag** of [`BAGS`] byte counts, one every `want` frames,
+//! and when the bag is full it drops every second count and doubles
+//! `want` — LAME's scheme (`addVbr`), and FFmpeg's (`mp3_xing_add_frame`,
+//! `mp3enc.c` 292–316). So the bag always holds between 200 and 399
+//! counts evenly spread over the frames so far, and entry `i` is the count
+//! at `i` percent of the bag ([`Bag`], law X2).
+
+use crate::{crc, header::FrameHeader};
+
+/// The entries of the table of contents: one a percent of the duration.
+pub const TOC_ENTRIES: usize = 100;
+
+/// The byte counts the bag holds at most: LAME's and FFmpeg's 400.
+pub const BAGS: usize = 400;
+
+/// The bytes from the tag's four letters to the end of the LAME extension
+/// (`XING_SIZE`, `mp3enc.c` 98).
+pub(crate) const TAG_LEN: usize = 156;
+
+/// The longest layer III frame without padding: 1440 bytes, of 320 kbit/s
+/// at 32 kHz, and of 160 kbit/s at 8 kHz.
+pub(crate) const FRAME_LEN_MAX: usize = 1440;
+
+/// Why a value of the LAME extension was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum LameRefusal {
+  /// An encoder's short version string past the nine bytes the tag holds.
+  #[error("the encoder's short version string is {len} bytes, and the LAME tag holds 9")]
+  EncoderLen {
+    /// The bytes offered.
+    len: usize,
+  },
+  /// An encoder delay past the twelve bits the tag holds.
+  #[error("an encoder delay of {samples} samples is past the 4095 the LAME tag holds")]
+  Delay {
+    /// The samples offered.
+    samples: u32,
+  },
+  /// An encoder padding past the twelve bits the tag holds.
+  #[error("an encoder padding of {samples} samples is past the 4095 the LAME tag holds")]
+  Padding {
+    /// The samples offered.
+    samples: u32,
+  },
+  /// A replay gain past the nine bits of tenths of a decibel the tag
+  /// holds, either way.
+  #[error("a replay gain of {tenths} tenths of a decibel is past the ±511 the LAME tag holds")]
+  Gain {
+    /// The tenths of a decibel offered.
+    tenths: i32,
+  },
+}
+
+/// The encoder's short version string: the nine bytes the LAME extension
+/// opens with, `LAME3.100` as LAME writes them.
+///
+/// **Readers gate the gapless fields on it.** FFmpeg's reader takes the
+/// encoder delay and padding only from a tag whose string opens with
+/// `LAME`, `Lavf` or `Lavc` (`mp3_parse_info_tag`, `libavformat/mp3dec.c`
+/// 288–291 in FFmpeg 9.0.1), and others keep lists of their own. This
+/// writer names nothing the caller did not ([`Encoder::NONE`] is its
+/// default), so a caller that states a delay names the encoder that made
+/// it — a muxer fed by libavcodec's encoders the string FFmpeg's own muxer
+/// would write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Encoder([u8; 9]);
+
+impl Encoder {
+  /// No encoder named: nine zero bytes.
+  pub const NONE: Self = Self([0; 9]);
+
+  /// What FFmpeg's MP3 muxer writes for a stream that names no encoder:
+  /// `Lavf`, and five zero bytes (`mp3enc.c` 259).
+  pub const LAVF: Self = Self(*b"Lavf\0\0\0\0\0");
+
+  /// What FFmpeg's MP3 muxer writes for libavcodec's libmp3lame under
+  /// `-bitexact`: `Lavf lame` (`mp3enc.c` 251–253).
+  pub const LAVF_LAME: Self = Self(*b"Lavf lame");
+
+  /// The string `name`, zero-filled to nine bytes; refused past nine
+  /// ([`LameRefusal::EncoderLen`]).
+  pub const fn new(name: &[u8]) -> Result<Self, LameRefusal> {
+    if name.len() > 9 {
+      return Err(LameRefusal::EncoderLen { len: name.len() });
+    }
+    let mut bytes = [0u8; 9];
+    let mut i = 0;
+    while i < name.len() {
+      bytes[i] = name[i];
+      i += 1;
+    }
+    Ok(Self(bytes))
+  }
+
+  /// The first nine bytes of `name`, or all of it zero-filled: what
+  /// FFmpeg's muxer makes of a stream's `encoder` tag (`mp3enc.c` 255).
+  pub const fn truncated(name: &[u8]) -> Self {
+    let mut bytes = [0u8; 9];
+    let mut i = 0;
+    while i < name.len() && i < 9 {
+      bytes[i] = name[i];
+      i += 1;
+    }
+    Self(bytes)
+  }
+
+  /// The nine bytes.
+  pub const fn as_bytes(&self) -> &[u8; 9] {
+    &self.0
+  }
+
+  /// Whether no encoder is named.
+  pub const fn is_none(&self) -> bool {
+    let mut i = 0;
+    while i < 9 {
+      if self.0[i] != 0 {
+        return false;
+      }
+      i += 1;
+    }
+    true
+  }
+}
+
+impl Default for Encoder {
+  fn default() -> Self {
+    Self::NONE
+  }
+}
+
+/// The encoder delay and padding: the samples an encoder put before the
+/// audio and after it, which a decoder drops for gapless playback.
+///
+/// They are the tag's own numbers. A layer III decoder adds a delay of its
+/// own, [`Gapless::DECODER_DELAY`] samples, so the samples to drop at the
+/// start are `delay + 529`, and at the end `padding − 529`. FFmpeg states
+/// the two as a packet's skip samples, the decoder's delay counted in, and
+/// its muxer takes it out again: `delay = skip − 529` of the first packet,
+/// `padding = discard + 529` of the last, neither below zero
+/// (`mp3enc.c` 369–375) — [`Gapless::from_skip_samples`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Gapless {
+  delay: u16,
+  padding: u16,
+}
+
+impl Gapless {
+  /// The samples a layer III decoder delays its output by: 528, and one.
+  pub const DECODER_DELAY: u32 = 529;
+
+  /// The most either field holds: twelve bits.
+  pub const MAX: u32 = 4095;
+
+  /// Nothing stated: a delay and a padding of zero, which is what the
+  /// fields hold in a frame nobody stated them for.
+  pub const NONE: Self = Self {
+    delay: 0,
+    padding: 0,
+  };
+
+  /// A delay and a padding, in samples; each refused past 4095
+  /// ([`LameRefusal::Delay`], [`LameRefusal::Padding`]).
+  pub const fn new(delay: u32, padding: u32) -> Result<Self, LameRefusal> {
+    if delay > Self::MAX {
+      return Err(LameRefusal::Delay { samples: delay });
+    }
+    if padding > Self::MAX {
+      return Err(LameRefusal::Padding { samples: padding });
+    }
+    Ok(Self {
+      delay: delay as u16,
+      padding: padding as u16,
+    })
+  }
+
+  /// The delay and padding FFmpeg's muxer makes of the samples a stream's
+  /// first packet skips and its last discards, the decoder's delay taken
+  /// out of the one and put into the other (`mp3enc.c` 369–375); each
+  /// refused past 4095, where FFmpeg clamps.
+  pub const fn from_skip_samples(skip: u32, discard: u32) -> Result<Self, LameRefusal> {
+    let delay = skip.saturating_sub(Self::DECODER_DELAY);
+    // Past `u32` it is past the field as well: the sum saturates and is
+    // refused.
+    let padding = discard.saturating_add(Self::DECODER_DELAY);
+    Self::new(delay, padding)
+  }
+
+  /// The encoder delay, in samples.
+  pub const fn delay(&self) -> u16 {
+    self.delay
+  }
+
+  /// The encoder padding, in samples.
+  pub const fn padding(&self) -> u16 {
+    self.padding
+  }
+
+  /// Whether nothing is stated: both zero.
+  pub const fn is_none(&self) -> bool {
+    self.delay == 0 && self.padding == 0
+  }
+}
+
+/// One replay gain: tenths of a decibel, to ±51.1 dB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Gain(i16);
+
+impl Gain {
+  /// A gain of `tenths` tenths of a decibel; refused past ±511
+  /// ([`LameRefusal::Gain`]).
+  pub const fn from_tenths(tenths: i32) -> Result<Self, LameRefusal> {
+    if tenths < -511 || tenths > 511 {
+      return Err(LameRefusal::Gain { tenths });
+    }
+    Ok(Self(tenths as i16))
+  }
+
+  /// The gain libavutil states as `microbels` hundred-thousandths of a
+  /// decibel (`AVReplayGain`), cut to the tenth toward zero as FFmpeg's
+  /// muxer cuts it (`mp3enc.c` 437, 444); refused past ±51.1 dB, where
+  /// FFmpeg writes its low nine bits.
+  pub const fn from_microbels(microbels: i32) -> Result<Self, LameRefusal> {
+    Self::from_tenths(microbels / 10_000)
+  }
+
+  /// The gain, in tenths of a decibel.
+  pub const fn tenths(&self) -> i16 {
+    self.0
+  }
+
+  /// The field: the gain's size in nine bits, its sign, no originator,
+  /// and the `name` code — 1 the radio gain, 2 the audiophile.
+  const fn field(self, name: u16) -> u16 {
+    (self.0.unsigned_abs() & 0x1FF) | (((self.0 < 0) as u16) << 9) | (name << 13)
+  }
+}
+
+/// The replay gain the LAME extension states: the peak, the track's gain
+/// and the album's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ReplayGain {
+  peak: u32,
+  track: Option<Gain>,
+  album: Option<Gain>,
+}
+
+impl ReplayGain {
+  /// No peak and no gain.
+  pub const fn new() -> Self {
+    Self {
+      peak: 0,
+      track: None,
+      album: None,
+    }
+  }
+
+  /// The peak signal amplitude, in 2⁻²³ of full scale — `1 << 23` is full
+  /// scale — as LAME writes it; zero where unknown.
+  pub const fn peak(&self) -> u32 {
+    self.peak
+  }
+
+  /// The track's gain: the tag's radio replay gain.
+  pub const fn track(&self) -> Option<Gain> {
+    self.track
+  }
+
+  /// The album's gain: the tag's audiophile replay gain.
+  pub const fn album(&self) -> Option<Gain> {
+    self.album
+  }
+
+  /// Sets the peak, in 2⁻²³ of full scale (consuming builder).
+  #[must_use]
+  pub const fn with_peak(mut self, peak: u32) -> Self {
+    self.peak = peak;
+    self
+  }
+
+  /// Sets the track's gain (consuming builder).
+  #[must_use]
+  pub const fn with_track(mut self, gain: Gain) -> Self {
+    self.track = Some(gain);
+    self
+  }
+
+  /// Sets the album's gain (consuming builder).
+  #[must_use]
+  pub const fn with_album(mut self, gain: Gain) -> Self {
+    self.album = Some(gain);
+    self
+  }
+
+  /// Whether it states nothing.
+  pub const fn is_empty(&self) -> bool {
+    self.peak == 0 && self.track.is_none() && self.album.is_none()
+  }
+}
+
+/// The bag the table of contents is made from: at most [`BAGS`] byte
+/// counts, one every `want` frames (see [the module](self)).
+#[derive(Debug, Clone)]
+pub(crate) struct Bag {
+  counts: [u64; BAGS],
+  /// The frames between two counts: a power of two.
+  want: u64,
+  /// The frames since the last count.
+  seen: u64,
+  /// The counts held.
+  pos: usize,
+}
+
+impl Bag {
+  pub(crate) const fn new() -> Self {
+    Self {
+      counts: [0; BAGS],
+      want: 1,
+      seen: 0,
+      pos: 0,
+    }
+  }
+
+  /// One more frame, after which the stream is `size` bytes from the Xing
+  /// frame's first (`mp3_xing_add_frame`, `mp3enc.c` 292–316).
+  pub(crate) fn push(&mut self, size: u64) {
+    self.seen += 1;
+    if self.seen != self.want {
+      return;
+    }
+    self.seen = 0;
+    self.counts[self.pos] = size;
+    self.pos += 1;
+    if self.pos == BAGS {
+      // Full: keep every second count, and take one every twice as many
+      // frames from here.
+      for i in (1..BAGS).step_by(2) {
+        self.counts[i / 2] = self.counts[i];
+      }
+      self.want *= 2;
+      self.pos = BAGS / 2;
+    }
+  }
+
+  /// The table of contents of a stream of `total` bytes from the Xing
+  /// frame's first (`mp3_update_xing`, `mp3enc.c` 417–423): entry `i` the
+  /// count at `i` percent of the bag, in 256ths of `total`, at most 255;
+  /// the first entry zero.
+  pub(crate) fn toc(&self, total: u64) -> [u8; TOC_ENTRIES] {
+    let mut toc = [0u8; TOC_ENTRIES];
+    if total == 0 {
+      return toc;
+    }
+    for (i, entry) in toc.iter_mut().enumerate().skip(1) {
+      let count = self.counts[i * self.pos / TOC_ENTRIES];
+      // A count is of at most `total` bytes, so the quotient is at most
+      // 256, and the product is taken in 128 bits.
+      let point = (count as u128 * 256 / total as u128) as u64;
+      *entry = if point > 255 { 255 } else { point as u8 };
+    }
+    toc
+  }
+}
+
+/// What the Xing frame states of a finished stream.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fields {
+  /// Whether two frames differ in bit rate: `Xing`, else `Info`.
+  pub(crate) vbr: bool,
+  /// The audio frames.
+  pub(crate) frames: u32,
+  /// The stream's bytes, the Xing frame's among them.
+  pub(crate) bytes: u32,
+  /// The table of contents.
+  pub(crate) toc: [u8; TOC_ENTRIES],
+  /// The encoder's short version string.
+  pub(crate) encoder: Encoder,
+  /// The replay gain.
+  pub(crate) replay_gain: ReplayGain,
+  /// The encoder delay and padding.
+  pub(crate) gapless: Gapless,
+  /// The CRC-16 of the audio frames.
+  pub(crate) audio_crc: u16,
+}
+
+/// The Xing frame: reserved as a silent frame before the first audio
+/// frame, filled in once the stream is whole.
+#[derive(Debug, Clone)]
+pub(crate) struct XingFrame {
+  bytes: [u8; FRAME_LEN_MAX],
+  /// The frame's length.
+  len: usize,
+  /// Where the tag's four letters lie: after the header and the side
+  /// information.
+  tag_at: usize,
+}
+
+impl XingFrame {
+  /// The bits the frame's header takes from the first audio frame's: the
+  /// sync word, the version and the sample rate. Its layer is III, and
+  /// its channel mode stereo or mono by the frame's channel count; every
+  /// other bit is zero, as FFmpeg writes it (`mp3enc.c` 188–192).
+  const KEPT: u32 = 0xFFF8_0C00;
+
+  /// Layer III, and the protection bit set: no CRC follows the header,
+  /// so the tag lies where every reader looks for it.
+  const LAYER3_UNPROTECTED: u32 = (1 << 17) | (1 << 16);
+
+  /// The channel mode of one channel.
+  const MONO: u32 = 3 << 6;
+
+  /// The header of the Xing frame of the stream `first` opens: of its
+  /// version, sample rate and channel count, at the lowest bit rate that
+  /// holds the tag — counted up from the rate nearest `nominal`, the
+  /// stream's stated bit rate, or where none is stated from `first`'s
+  /// own (`mp3enc.c` 194–220). `None` where no rate's frame holds the
+  /// tag — which is no stream's (law X1).
+  pub(crate) fn header_for(first: FrameHeader, nominal: Option<u32>) -> Option<FrameHeader> {
+    let mode = if first.channels() == 1 { Self::MONO } else { 0 };
+    let base = (first.bits() & Self::KEPT) | Self::LAYER3_UNPROTECTED | mode;
+    let at = |index: u32| FrameHeader::from_bits(base | (index << 12)).ok();
+    let start = match nominal {
+      // The first of the nearest, as FFmpeg's search keeps it.
+      Some(nominal) => (1..15).min_by_key(|&index| {
+        let rate = at(index).and_then(FrameHeader::bit_rate).unwrap_or(0);
+        (rate as i64 - nominal as i64).unsigned_abs()
+      })?,
+      None => (first.bit_rate_index() as u32).clamp(1, 14),
+    };
+    (start..15).find_map(|index| {
+      let header = at(index)?;
+      let needed = 4 + header.side_info_len() + TAG_LEN;
+      (header.frame_len()? as usize >= needed).then_some(header)
+    })
+  }
+
+  /// The frame reserved: `header` and zeros — a silent frame.
+  pub(crate) fn reserve(header: FrameHeader) -> Option<Self> {
+    let len = header.frame_len()? as usize;
+    let tag_at = 4 + header.side_info_len();
+    if len > FRAME_LEN_MAX || tag_at + TAG_LEN > len {
+      return None;
+    }
+    let mut bytes = [0u8; FRAME_LEN_MAX];
+    bytes[..4].copy_from_slice(&header.to_bytes());
+    Some(Self { bytes, len, tag_at })
+  }
+
+  /// The frame's bytes: as reserved, or as filled.
+  pub(crate) fn as_bytes(&self) -> &[u8] {
+    &self.bytes[..self.len]
+  }
+
+  /// The frame's length.
+  pub(crate) const fn len(&self) -> usize {
+    self.len
+  }
+
+  /// Fills the frame in (see [the module](self) for each field's place).
+  pub(crate) fn fill(&mut self, fields: &Fields) {
+    let tag_at = self.tag_at;
+    let tag = &mut self.bytes[tag_at..tag_at + TAG_LEN];
+    tag[..4].copy_from_slice(if fields.vbr { b"Xing" } else { b"Info" });
+    // Frames, bytes, table of contents, quality.
+    tag[4..8].copy_from_slice(&0x0000_000Fu32.to_be_bytes());
+    tag[8..12].copy_from_slice(&fields.frames.to_be_bytes());
+    tag[12..16].copy_from_slice(&fields.bytes.to_be_bytes());
+    tag[16..116].copy_from_slice(&fields.toc);
+    // 116..120, the quality, stays zero.
+    tag[120..129].copy_from_slice(fields.encoder.as_bytes());
+    // 129, the revision and method, and 130, the lowpass, stay zero.
+    tag[131..135].copy_from_slice(&fields.replay_gain.peak.to_be_bytes());
+    if let Some(gain) = fields.replay_gain.track {
+      tag[135..137].copy_from_slice(&gain.field(1).to_be_bytes());
+    }
+    if let Some(gain) = fields.replay_gain.album {
+      tag[137..139].copy_from_slice(&gain.field(2).to_be_bytes());
+    }
+    // 139 and 140 stay zero.
+    let delays = ((fields.gapless.delay as u32) << 12) | fields.gapless.padding as u32;
+    tag[141..144].copy_from_slice(&delays.to_be_bytes()[1..]);
+    // 144 to 147 stay zero.
+    tag[148..152].copy_from_slice(&fields.bytes.to_be_bytes());
+    tag[152..154].copy_from_slice(&fields.audio_crc.to_be_bytes());
+    // The tag's own CRC: of every byte of the frame before it.
+    let before = tag_at + TAG_LEN - 2;
+    let tag_crc = crc::crc16(0, &self.bytes[..before]);
+    self.bytes[before..before + 2].copy_from_slice(&tag_crc.to_be_bytes());
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::vec::Vec;
+
+  use proptest::prelude::*;
+
+  use super::*;
+  use crate::header::{Layer, Version};
+
+  /// Every layer III header a stream can open with: each version, sample
+  /// rate, bit rate, channel mode and protection.
+  fn layer3_headers() -> impl Iterator<Item = FrameHeader> {
+    (0..4u32).flat_map(|version| {
+      (0..3u32).flat_map(move |rate| {
+        (1..15u32).flat_map(move |bit_rate| {
+          (0..4u32).flat_map(move |mode| {
+            (0..2u32).filter_map(move |protection| {
+              FrameHeader::from_bits(
+                0xFFE0_0000
+                  | (version << 19)
+                  | (1 << 17)
+                  | (protection << 16)
+                  | (bit_rate << 12)
+                  | (rate << 10)
+                  | (mode << 6),
+              )
+              .ok()
+            })
+          })
+        })
+      })
+    })
+  }
+
+  /// **X1 — every layer III stream has a frame that holds the tag, and
+  /// its header is the one FFmpeg writes.** For each header a stream can
+  /// open with, and each bit rate a caller may state for it or none, the
+  /// Xing frame's header is of the stream's version, sample rate and
+  /// channel count — stereo or mono, unprotected, unpadded, every other
+  /// bit zero — at the lowest bit rate that holds the tag, counted up
+  /// from the rate nearest the one stated, or from the stream's own; and
+  /// no longer than the frame the writer keeps.
+  #[test]
+  fn x1_every_layer3_stream_has_a_frame_that_holds_the_tag() {
+    let mut seen = 0;
+    for first in layer3_headers() {
+      seen += 1;
+      let rates = [8_000, 32_000, 128_000, 320_000];
+      let stated = [0, 1, 20_000, 96_000, 136_000, 1_000_000, u32::MAX];
+      let nominals =
+        core::iter::once(None).chain(rates.iter().chain(&stated).map(|&rate| Some(rate)));
+      for nominal in nominals {
+        let header = XingFrame::header_for(first, nominal).expect("a rate that fits");
+        assert_eq!(header.layer(), Layer::III);
+        assert_eq!(header.version(), first.version());
+        assert_eq!(header.sample_rate(), first.sample_rate());
+        assert_eq!(header.channels(), first.channels());
+        assert!(!header.is_protected() && !header.has_padding());
+        // The sync word, the version, the layer, no CRC, the bit rate,
+        // the sample rate and the mode's two bits — both or neither.
+        assert_eq!(header.bits() & !0xFFFF_FCC0, 0, "{header:?}");
+        assert!(matches!(header.bits() >> 6 & 3, 0 | 3), "{header:?}");
+
+        let with = |index: u8| {
+          FrameHeader::from_bits((header.bits() & !(0xF << 12)) | ((index as u32) << 12)).unwrap()
+        };
+        // Where the count starts: the first of the rates nearest the one
+        // stated, by a search written out; or the stream's own.
+        let start = match nominal {
+          Some(nominal) => {
+            let error = |index: u8| (with(index).bit_rate().unwrap() as i64 - nominal as i64).abs();
+            let least = (1..15).map(error).min().unwrap();
+            (1..15).find(|&index| error(index) == least).unwrap()
+          }
+          None => first.bit_rate_index(),
+        };
+        assert!(header.bit_rate_index() >= start, "{header:?} from {start}");
+        let needed = 4 + header.side_info_len() + TAG_LEN;
+        let len = header.frame_len().unwrap() as usize;
+        assert!(len >= needed && len <= FRAME_LEN_MAX, "{header:?}: {len}");
+        // No lower rate from the start up would have held it.
+        for index in start..header.bit_rate_index() {
+          assert!((with(index).frame_len().unwrap() as usize) < needed);
+        }
+        let frame = XingFrame::reserve(header).expect("reserved");
+        assert_eq!(frame.len(), len);
+        assert_eq!(&frame.as_bytes()[..4], &header.to_bytes());
+        assert!(
+          frame.as_bytes()[4..].iter().all(|&byte| byte == 0),
+          "a silent frame"
+        );
+      }
+    }
+    // 3 versions × 3 sample rates × 14 bit rates × 4 modes × 2.
+    assert_eq!(seen, 3 * 3 * 14 * 4 * 2);
+    // The tag's place, by version and channels (`xing_offtbl`).
+    let at = |bytes| {
+      let first = FrameHeader::parse(bytes).unwrap();
+      XingFrame::reserve(XingFrame::header_for(first, None).unwrap())
+        .unwrap()
+        .tag_at
+    };
+    assert_eq!(at([0xFF, 0xFB, 0x90, 0x00]), 4 + 32);
+    assert_eq!(at([0xFF, 0xFB, 0x90, 0xC0]), 4 + 17);
+    assert_eq!(at([0xFF, 0xF3, 0x90, 0x00]), 4 + 17);
+    assert_eq!(at([0xFF, 0xF3, 0x90, 0xC0]), 4 + 9);
+    // A joint stereo frame with its extension, its copyright and original
+    // bits and an emphasis, protected: the Xing frame keeps none of them.
+    let first = FrameHeader::parse([0xFF, 0xE2, 0x92, 0x7F]).unwrap();
+    let header = XingFrame::header_for(first, None).unwrap();
+    assert_eq!(header.version(), Version::Mpeg25);
+    assert_eq!(header.to_bytes(), [0xFF, 0xE3, 0x90, 0x00]);
+    // FFmpeg's own, for libmp3lame's variable bit rate at 48 kHz: no rate
+    // stated, so from the lowest, and 64 kbit/s is the first whose 192
+    // bytes hold the tag (`mp3enc.c` 194–220).
+    let first = FrameHeader::parse([0xFF, 0xFB, 0xB4, 0x64]).unwrap();
+    let header = XingFrame::header_for(first, Some(0)).unwrap();
+    assert_eq!(header.to_bytes(), [0xFF, 0xFB, 0x54, 0x00]);
+    assert_eq!(header.frame_len(), Some(192));
+  }
+
+  /// The table the bag should make, from the whole list a writer does not
+  /// keep: with `want` the lowest power of two that leaves fewer than
+  /// [`BAGS`] counts, count `k` is the stream's size after `(k + 1) × want`
+  /// frames.
+  fn model(sizes: &[u64]) -> [u8; TOC_ENTRIES] {
+    let mut want = 1;
+    while sizes.len() / want >= BAGS {
+      want *= 2;
+    }
+    let pos = sizes.len() / want;
+    let total = *sizes.last().unwrap_or(&0);
+    let mut toc = [0u8; TOC_ENTRIES];
+    if pos == 0 {
+      return toc;
+    }
+    for (i, entry) in toc.iter_mut().enumerate().skip(1) {
+      let count = sizes[(i * pos / TOC_ENTRIES + 1) * want - 1];
+      *entry = (count as u128 * 256 / total as u128).min(255) as u8;
+    }
+    toc
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 4 } else { 64 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    /// **X2 — the bag is every `want`-th frame's count, whatever the
+    /// stream's length.** For any run of frame lengths, the table the
+    /// 400-entry bag makes is the table made from the whole list of the
+    /// stream's sizes; it starts at zero and never falls.
+    #[test]
+    fn x2_the_bag_is_every_wantth_frames_count(
+      lens in proptest::collection::vec(24u64..1441, 0..if cfg!(miri) { 900 } else { 4000 }),
+      xing in 169u64..1441,
+    ) {
+      let mut bag = Bag::new();
+      let mut size = xing;
+      let mut sizes = Vec::with_capacity(lens.len());
+      for len in &lens {
+        size += len;
+        bag.push(size);
+        sizes.push(size);
+      }
+      let toc = bag.toc(size);
+      prop_assert_eq!(toc, model(&sizes));
+      prop_assert_eq!(toc[0], 0);
+      prop_assert!(toc.windows(2).all(|pair| pair[0] <= pair[1]), "it never falls");
+      prop_assert!(bag.pos < BAGS);
+      prop_assert!(bag.want.is_power_of_two());
+    }
+  }
+
+  /// **X3 — the bag holds 400 counts, however long the stream.** Past
+  /// 400 frames it keeps between 200 and 399, and every count it holds is
+  /// one the stream passed.
+  #[test]
+  fn x3_the_bag_holds_400_counts_however_long_the_stream() {
+    let frames = if cfg!(miri) { 3_000 } else { 1_000_000 };
+    let mut bag = Bag::new();
+    for frame in 1..=frames {
+      bag.push(frame * 417);
+      if frame >= BAGS as u64 {
+        assert!(
+          (BAGS / 2..BAGS).contains(&bag.pos),
+          "frame {frame}: {}",
+          bag.pos
+        );
+      }
+    }
+    for (k, &count) in bag.counts[..bag.pos].iter().enumerate() {
+      assert_eq!(count, (k as u64 + 1) * bag.want * 417);
+    }
+    // A stream of one length a frame is a straight line.
+    let toc = bag.toc(frames * 417);
+    for (i, &entry) in toc.iter().enumerate().skip(1) {
+      let exact = i as f64 * 2.56;
+      assert!(
+        (entry as f64 - exact).abs() <= 2.56 + 1.0,
+        "entry {i}: {entry}"
+      );
+    }
+  }
+
+  /// **X4 — each value of the extension is taken whole or refused by
+  /// name.**
+  #[test]
+  fn x4_each_value_is_taken_whole_or_refused_by_name() {
+    assert_eq!(Encoder::new(b"LAME3.100").unwrap().as_bytes(), b"LAME3.100");
+    assert_eq!(Encoder::new(b"Lavf").unwrap(), Encoder::LAVF);
+    assert_eq!(Encoder::new(b"").unwrap(), Encoder::NONE);
+    assert!(Encoder::NONE.is_none() && !Encoder::LAVF.is_none());
+    assert_eq!(
+      Encoder::new(b"LAME3.100.1"),
+      Err(LameRefusal::EncoderLen { len: 11 })
+    );
+    assert_eq!(
+      Encoder::truncated(b"Lavc62.11.100 libmp3lame").as_bytes(),
+      b"Lavc62.11"
+    );
+
+    let gapless = Gapless::new(576, 1_200).unwrap();
+    assert_eq!((gapless.delay(), gapless.padding()), (576, 1_200));
+    assert!(Gapless::new(4095, 4095).is_ok());
+    assert_eq!(
+      Gapless::new(4096, 0),
+      Err(LameRefusal::Delay { samples: 4096 })
+    );
+    assert_eq!(
+      Gapless::new(0, 4096),
+      Err(LameRefusal::Padding { samples: 4096 })
+    );
+    // FFmpeg's skip samples: the decoder's 529 out of the one, into the
+    // other, neither below zero.
+    assert_eq!(
+      Gapless::from_skip_samples(1105, 671),
+      Gapless::new(576, 1_200)
+    );
+    assert_eq!(Gapless::from_skip_samples(100, 0), Gapless::new(0, 529));
+    assert_eq!(
+      Gapless::from_skip_samples(0, u32::MAX),
+      Err(LameRefusal::Padding { samples: u32::MAX })
+    );
+
+    assert_eq!(
+      Gain::from_tenths(-65).unwrap().field(1),
+      0x2000 | 0x200 | 65
+    );
+    assert_eq!(Gain::from_tenths(12).unwrap().field(2), 0x4000 | 12);
+    assert_eq!(Gain::from_microbels(-649_999).unwrap().tenths(), -64);
+    assert_eq!(
+      Gain::from_tenths(512),
+      Err(LameRefusal::Gain { tenths: 512 })
+    );
+    assert_eq!(
+      Gain::from_tenths(-512),
+      Err(LameRefusal::Gain { tenths: -512 })
+    );
+    assert!(ReplayGain::new().is_empty());
+    assert!(!ReplayGain::new().with_peak(1).is_empty());
+  }
+
+  /// **X5 — a filled frame holds each field at its place, and a tag CRC
+  /// of every byte before it.**
+  #[test]
+  fn x5_a_filled_frame_holds_each_field_at_its_place() {
+    for (first, tag_at) in [
+      ([0xFF, 0xFB, 0x90, 0x64], 36usize),
+      ([0xFF, 0xFB, 0x90, 0xC4], 21),
+      ([0xFF, 0xF3, 0x80, 0x44], 21),
+      ([0xFF, 0xE3, 0x80, 0xC4], 13),
+    ] {
+      let first = FrameHeader::parse(first).unwrap();
+      let mut frame = XingFrame::reserve(XingFrame::header_for(first, None).unwrap()).unwrap();
+      let mut toc = [0u8; TOC_ENTRIES];
+      for (i, entry) in toc.iter_mut().enumerate() {
+        *entry = (i * 2) as u8;
+      }
+      frame.fill(&Fields {
+        vbr: true,
+        frames: 0x0102_0304,
+        bytes: 0x0506_0708,
+        toc,
+        encoder: Encoder::new(b"LAME3.100").unwrap(),
+        replay_gain: ReplayGain::new()
+          .with_peak(0x0A0B_0C0D)
+          .with_track(Gain::from_tenths(-65).unwrap())
+          .with_album(Gain::from_tenths(31).unwrap()),
+        gapless: Gapless::new(576, 1_200).unwrap(),
+        audio_crc: 0xBEEF,
+      });
+      let bytes = frame.as_bytes();
+      let tag = &bytes[tag_at..tag_at + TAG_LEN];
+      assert!(
+        bytes[4..tag_at].iter().all(|&byte| byte == 0),
+        "the side information"
+      );
+      assert_eq!(&tag[..4], b"Xing");
+      assert_eq!(tag[4..8], [0, 0, 0, 0x0F]);
+      assert_eq!(tag[8..12], [1, 2, 3, 4]);
+      assert_eq!(tag[12..16], [5, 6, 7, 8]);
+      assert_eq!(tag[16..116], toc);
+      assert_eq!(tag[116..120], [0; 4]);
+      assert_eq!(&tag[120..129], b"LAME3.100");
+      assert_eq!(tag[129..131], [0; 2]);
+      assert_eq!(tag[131..135], [0x0A, 0x0B, 0x0C, 0x0D]);
+      assert_eq!(tag[135..137], (0x2000u16 | 0x200 | 65).to_be_bytes());
+      assert_eq!(tag[137..139], (0x4000u16 | 31).to_be_bytes());
+      assert_eq!(tag[139..141], [0; 2]);
+      // 576 = 0x240, 1200 = 0x4B0.
+      assert_eq!(tag[141..144], [0x24, 0x04, 0xB0]);
+      assert_eq!(tag[144..148], [0; 4]);
+      assert_eq!(tag[148..152], [5, 6, 7, 8]);
+      assert_eq!(tag[152..154], [0xBE, 0xEF]);
+      let before = tag_at + TAG_LEN - 2;
+      assert_eq!(
+        tag[154..156],
+        crc::bytewise(0, &bytes[..before]).to_be_bytes()
+      );
+      assert!(
+        bytes[tag_at + TAG_LEN..].iter().all(|&byte| byte == 0),
+        "the rest"
+      );
+
+      // A constant bit rate stream's is `Info`.
+      let mut info = XingFrame::reserve(XingFrame::header_for(first, None).unwrap()).unwrap();
+      info.fill(&Fields {
+        vbr: false,
+        frames: 1,
+        bytes: 1,
+        toc,
+        encoder: Encoder::NONE,
+        replay_gain: ReplayGain::new(),
+        gapless: Gapless::default(),
+        audio_crc: 0,
+      });
+      assert_eq!(&info.as_bytes()[tag_at..tag_at + 4], b"Info");
+    }
+  }
+}
