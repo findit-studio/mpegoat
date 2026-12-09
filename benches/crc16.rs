@@ -12,10 +12,8 @@
 //! 417 (128 kbit/s at 44.1 kHz), 1440 (the largest layer III frame), and
 //! 64 KiB, where the folding's steady state shows.
 //!
-//! `cold` sums a 417-byte frame after 64 KiB of other memory was walked,
-//! as a muxer sums one frame between an encoder's passes: the scalar road
-//! reads its four kibibytes of tables from wherever they were pushed to,
-//! and the folding reads none.
+//! `benches/writer.rs` measures the same gain where it is spent: a
+//! stream's frames through the writer, by each road.
 
 use std::hint::black_box;
 
@@ -59,32 +57,6 @@ fn bench(c: &mut Criterion) {
       });
     }
   }
-  group.finish();
-
-  let mut group = c.benchmark_group(format!("crc16-cold/{:?}", crc::backend()));
-  let frame = noise(417, 0x1234_5678);
-  // Larger than a first-level data cache, walked between two frames.
-  let mut other = noise(if cfg!(miri) { 256 } else { 256 * 1024 }, 0x0BAD_CAFE);
-  group.throughput(Throughput::Bytes(frame.len() as u64));
-  for (name, road) in roads() {
-    group.bench_function(BenchmarkId::new(name, frame.len()), |b| {
-      b.iter(|| {
-        for byte in other.iter_mut().step_by(64) {
-          *byte = byte.wrapping_add(1);
-        }
-        road(black_box(0), black_box(&frame))
-      })
-    });
-  }
-  // The walk alone, to subtract.
-  group.bench_function("walk-alone", |b| {
-    b.iter(|| {
-      for byte in other.iter_mut().step_by(64) {
-        *byte = byte.wrapping_add(1);
-      }
-      black_box(&other);
-    })
-  });
   group.finish();
 }
 
