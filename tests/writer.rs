@@ -898,3 +898,70 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
     ]
   );
 }
+
+/// **W10 — the fullest report a stream can have holds every line of it.**
+/// No stream has all the report's lines: a Xing frame's absence, which
+/// leaves out five things, is what the two lines of what a Xing frame
+/// holds and readers drop cannot be beside; and a layer I or II stream,
+/// which leaves out both tags, judges neither. The most is 17 — a sink
+/// that cannot seek under a named encoder, a delay and a replay gain, an
+/// unsynchronised version 2.3 tag, and every ID3v1 field both cut and
+/// respelled — and the report holds every one of them, in the order they
+/// were found, none dropped.
+#[test]
+fn w10_the_fullest_report_holds_every_line() {
+  use mpegoat::{Id3v1Field, Id3v2Version};
+
+  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let frames: Vec<Vec<u8>> = (0..3).map(|index| filled(first, index)).collect();
+  // UTF-16 with its byte order mark, `FF FE`: unsynchronisation puts a
+  // zero in.
+  let text = [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte")];
+  // 31 characters, none of them ISO-8859-1's; and five for the year.
+  let long = "—".repeat(31);
+  let options = Options::new(Layer::III)
+    .with_sink(Sink::Unseekable)
+    .with_encoder(Encoder::new(b"LAME3.100").unwrap())
+    .with_id3v2(
+      Id3v2::new()
+        .with_version(Id3v2Version::V3)
+        .with_unsynchronisation(true)
+        .with_text(&text),
+    )
+    .with_id3v1(
+      Id3v1::new()
+        .with_title(&long)
+        .with_artist(&long)
+        .with_album(&long)
+        .with_year("二〇二六年")
+        .with_comment(&long),
+    );
+  let (_, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+    writer.set_gapless(Gapless::new(576, 1000).unwrap());
+    writer.set_replay_gain(ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap()));
+  });
+  let mut every = vec![Uncarried::Id3v2Unsynchronised];
+  for field in [
+    Id3v1Field::Title,
+    Id3v1Field::Artist,
+    Id3v1Field::Album,
+    Id3v1Field::Year,
+    Id3v1Field::Comment,
+  ] {
+    every.push(Uncarried::Id3v1Cut { field });
+    every.push(Uncarried::Id3v1Respelled { field });
+  }
+  every.extend([
+    Uncarried::FrameCount,
+    Uncarried::SeekTable,
+    Uncarried::AudioChecksum,
+    Uncarried::Encoder,
+    Uncarried::Gapless {
+      delay: 576,
+      padding: 1000,
+    },
+    Uncarried::ReplayGain,
+  ]);
+  assert_eq!(every.len(), 17);
+  assert_eq!(finished.report().uncarried(), every);
+}
