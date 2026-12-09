@@ -2,13 +2,17 @@
 //! pictures in constant memory.
 //!
 //! [`Id3v2`] describes a tag of version 2.3 or 2.4: its text frames
-//! ([`TextFrame`] — any `T***` frame, and `TXXX` with its description), its
-//! pictures ([`Picture`], `APIC`) and its chapters ([`Chapter`], `CHAP`,
-//! with the one `CTOC` that lists them). Every string and every picture is
-//! **borrowed**: [`Id3v2::encode`] judges the whole tag, counts its bytes,
-//! and answers a [`Head`], which yields the tag in runs — a picture's bytes
-//! as the caller's own slice, never copied, and everything made here
-//! through a buffer of [`Head::BUFFER`] bytes inside the head. Nothing is
+//! ([`TextFrame`] — any `T***` frame, and `TXXX` with its description; in
+//! version 2.4 a list of values), its pictures ([`Picture`], `APIC`) and
+//! its chapters ([`Chapter`], `CHAP`, with the one `CTOC` that lists
+//! them). Every string and every picture is **borrowed**:
+//! [`Id3v2::encode`] judges the whole tag, counts its bytes, and answers a
+//! [`Head`], which yields the tag in runs, each either the caller's own
+//! bytes or the head's buffer of [`Head::BUFFER`] bytes. A picture's
+//! bytes, or a string's, longer than the room the buffer has left are
+//! yielded as the caller's own slice, not copied; shorter ones are copied
+//! into the buffer beside what was made there, and so are all where
+//! unsynchronisation puts zeros in, which only a copy can. Nothing is
 //! allocated, and no size is patched afterwards: each frame's size and the
 //! tag's are counted before the first byte is yielded.
 //!
@@ -25,7 +29,8 @@
 //!   3); version 2.3 writes a frame whose strings are all ASCII as
 //!   ISO-8859-1 (encoding 0) and any other as UTF-16 with a byte order
 //!   mark, little-endian (encoding 1) — `id3v2_put_ttag`, 75–79, and
-//!   `ff_id3v2_write_apic`, 392–394;
+//!   `ff_id3v2_write_apic`, 392–394 — which in version 2.3 is UCS-2, every
+//!   character within U+FFFF (ID3v2.3 §3.3);
 //! - **a chapter:** its element identifier `ch` and its place, its start
 //!   and end in milliseconds, both byte offsets `0xFFFFFFFF`, then its own
 //!   text frames (`write_chapter`, 292–329); the `CTOC` is `toc`, top-level
@@ -42,7 +47,9 @@
 //! | an allocation's failure | a frame written empty, its size counted (the census's A18, findit-studio/mediaio#96) | no allocation | — |
 //! | the frames | every key of a dictionary, a key that is no frame's as `TXXX`, FFmpeg's own `TSSE` added | the frames the caller names | the writer holds no dictionary and no key table; a muxer maps its keys |
 //! | unsynchronisation | never | on request ([`Id3v2::with_unsynchronisation`]) | — |
-//! | a text frame's last string | terminated (`avio_put_str`, 62–72) | ends with the frame: a terminator only between a `TXXX`'s description and its value | the format's layout (ID3v2.3 §4.2, ID3v2.4 §4.2), where a terminator in version 2.4 parts two strings of a list, so FFmpeg's ends the list on an empty one; the `id3` crate hands FFmpeg's back as the last character of a `TXXX`'s value |
+//! | a text frame's last string | terminated (`avio_put_str`, 62–72) | ends with the frame: a terminator only between a `TXXX`'s description and its value, and between a list's values | the format's layout (ID3v2.3 §4.2, ID3v2.4 §4.2), where a terminator in version 2.4 parts two strings of a list, so FFmpeg's ends the list on an empty one; the `id3` crate hands FFmpeg's back as the last character of a `TXXX`'s value |
+//! | a character past U+FFFF in version 2.3 | UTF-16's surrogate pair (75–79) | refused ([`Id3v2Refusal::Supplementary`]) | version 2.3's UCS-2 has no such character, and a UCS-2 reader makes two of the pair |
+//! | a list of values | one string a frame, from FFmpeg's dictionary | version 2.4's list ([`TextFrame::list`]) | the format holds it; FFmpeg's reader takes the first value, reported ([`Uncarried::Id3v2ValuesUnread`](crate::Uncarried::Id3v2ValuesUnread)) |
 //!
 //! # Unsynchronisation
 //!
@@ -51,13 +58,18 @@
 //! by a byte of `0xE0` or more, or by a zero — and after one that ends the
 //! unit — which a reader takes out again. Version 2.3 treats everything
 //! after the tag's header as one unit, and its tag size counts the bytes
-//! as written; version 2.4 treats each frame's content apart, marks every
-//! frame (format flags `0x0003`) and gives each a data length indicator,
-//! the content's length before the zeros. Version 2.4 sets the header's
-//! flag `0x80`; version 2.3 sets it where a zero went in, for the flag
-//! says the tag holds a false synchronisation, now corrected (ID3v2.3
-//! §5), and a version 2.3 tag the scheme leaves as it was is written
-//! without it — the same bytes as a tag that never asked for it.
+//! as written; it sets the header's flag `0x80` where a zero went in, for
+//! the flag says the tag holds a false synchronisation, now corrected
+//! (ID3v2.3 §5), and a version 2.3 tag the scheme leaves as it was is
+//! written without it — the same bytes as a tag that never asked for it.
+//! Version 2.4 treats each frame's content apart: a frame the scheme puts
+//! a zero into is marked (format flags `0x0003`) and given a data length
+//! indicator, the content's length before the zeros; one it leaves as it
+//! was is written as it is, unmarked, as the flag "SHOULD NOT be set"
+//! there (ID3v2.4 structure §6.1) — every text frame, whose UTF-8 holds
+//! no `0xFF`. The header's flag `0x80` says the scheme is applied to all
+//! frames (§3.1), and FFmpeg and mutagen undo it on every frame where it
+//! is set, so it is set where every frame is marked, and not otherwise.
 //!
 //! **FFmpeg misreads version 2.3's.** A version 2.3 frame's size is its
 //! content's before the zeros went in — the tag is one unit, and a reader
@@ -82,26 +94,51 @@
 //! [`Id3v2::encode`] refuses a tag before a byte of it exists
 //! ([`Id3v2Refusal`]): a tag of no frame, an identifier that is not four
 //! of `A`–`Z` and `0`–`9`, a text frame whose identifier is not a text
-//! frame's, a string holding a NUL — which would end it early — a picture
-//! whose MIME type is not printable ASCII, a second text frame of one
-//! identifier or a second `TXXX` of one description, more chapters than
-//! the `CTOC` counts, a chapter that ends before it starts, and a tag past
-//! the 2²⁸ − 1 bytes its size field holds.
-//!
-//! What is not judged: whether a frame's identifier belongs to the tag's
-//! version (`TDRC` is 2.4's, `TYER` 2.3's — a muxer's key table decides),
-//! and whether two pictures share a description, which files in the wild
-//! do.
+//! frame's, a string holding a NUL — which would end it early — or a
+//! newline, which neither version allows where a frame does not say so
+//! (ID3v2.3 §3.3, ID3v2.4 structure §4), a character past U+FFFF in
+//! version 2.3, a list of no value, a list in version 2.3, a `TMCL` or
+//! `TIPL` of an odd count, a list that ends on an empty value, a picture
+//! whose MIME type is not printable ASCII, a version 2.3 picture
+//! description past 64 characters (ID3v2.3 §4.15), a second text frame of
+//! one identifier or a second `TXXX` of one description, a second picture
+//! of one description or a second of either file icon type (ID3v2.3
+//! §4.15, ID3v2.4 §4.14), more chapters than the `CTOC` counts, a chapter
+//! that ends before it starts, and a tag past the 2²⁸ − 1 bytes its size
+//! field holds. Two pictures of one other type — two front covers — with
+//! descriptions of their own are the format's, and written.
 //!
 //! A repeated frame is found by holding each text frame against those
-//! before it: the judging allocates nothing, so it keeps no set of what
-//! it has seen. Its time grows by the square of a list's text frames —
-//! 0.13 ms for 400 `TXXX` frames, 18 ms for 5,000 and 80 ms for 10,000
-//! at open (a release build, the best of five, on an Apple M4 Pro) —
-//! which no tag made by hand comes near, and which a caller that writes
-//! tags from input it does not trust bounds by their count.
+//! before it, and each picture against those before it: the judging
+//! allocates nothing, so it keeps no set of what it has seen. Its time
+//! grows by the square of a list's frames — 0.13 ms for 400 `TXXX`
+//! frames, 18 ms for 5,000 and 80 ms for 10,000 at open (a release build,
+//! the best of five, on an Apple M4 Pro) — which no tag made by hand
+//! comes near, and which a caller that writes tags from input it does not
+//! trust bounds by their count. Writing is linear: each frame is counted
+//! in one walk, and a string yielded in many runs is found, and its
+//! frame's encoding chosen, once.
+//!
+//! What is not judged: whether a frame's identifier belongs to the tag's
+//! version (`TDRC` is 2.4's, `TYER` 2.3's — a muxer's key table decides).
+//!
+//! # What FFmpeg reads otherwise
+//!
+//! A tag within the rules is written as the format has it. Where FFmpeg's
+//! reader makes another text of it, a stream opened with the tag says so
+//! by name: a text frame whose first value is empty, which FFmpeg and
+//! mutagen read as no frame
+//! ([`Uncarried::Id3v2EmptyText`](crate::Uncarried::Id3v2EmptyText)); a
+//! list, of which FFmpeg reads the first value
+//! ([`Uncarried::Id3v2ValuesUnread`](crate::Uncarried::Id3v2ValuesUnread));
+//! a genre that opens with a number it is more than, which FFmpeg reads
+//! as ID3v1's genre of that number
+//! ([`Uncarried::Id3v2GenreRenamed`](crate::Uncarried::Id3v2GenreRenamed));
+//! and a version 2.3 tag unsynchronisation put a zero into (above).
 
 use core::fmt;
+
+use crate::report::{Report, Uncarried};
 
 /// The version of an ID3v2 tag.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -206,13 +243,32 @@ impl fmt::Display for FrameId {
   }
 }
 
-/// A text frame: a `T***` frame's one string, or `TXXX`'s description and
-/// value.
+/// A text frame: a `T***` frame's string, or its list of strings, or
+/// `TXXX`'s description and value.
+///
+/// **A list is version 2.4's.** Version 2.4 holds a sequence of strings in
+/// any text frame, a terminator between each two (ID3v2.4 §4.2): several
+/// artists in one `TPE1`, and the pairs `TMCL` and `TIPL` are made of —
+/// an instrument or a role, and who played it ([`TextFrame::list`]).
+/// Version 2.3 holds one string a frame, and a list of more than one is
+/// refused there by name ([`Id3v2Refusal::ValueCount`]); so is a `TMCL`
+/// or `TIPL` of an odd count, in either version. **FFmpeg reads a list's
+/// first value alone** (`read_ttag`, `libavformat/id3v2.c` 351–374 in
+/// FFmpeg 9.0.1), and a stream opened with one reports it
+/// ([`Uncarried::Id3v2ValuesUnread`](crate::Uncarried::Id3v2ValuesUnread));
+/// mutagen and the `id3` crate read every value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextFrame<'a> {
   id: FrameId,
   description: Option<&'a str>,
-  text: &'a str,
+  values: Values<'a>,
+}
+
+/// A text frame's value, or values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Values<'a> {
+  One(&'a str),
+  List(&'a [&'a str]),
 }
 
 impl<'a> TextFrame<'a> {
@@ -221,13 +277,26 @@ impl<'a> TextFrame<'a> {
   /// An empty `text` makes a frame of its encoding byte alone: the least
   /// the format lets a frame be (ID3v2.3 §3.3 and ID3v2.4 §4, "a frame
   /// must be at least 1 byte big, excluding the header"), and one that
-  /// says nothing. ExifTool reads an empty string back from it; FFmpeg
-  /// and mutagen read no frame at all.
+  /// says nothing. ExifTool and the `id3` crate read an empty string back
+  /// from it; FFmpeg and mutagen read no frame at all, and a stream
+  /// opened with one reports it
+  /// ([`Uncarried::Id3v2EmptyText`](crate::Uncarried::Id3v2EmptyText)).
   pub const fn new(id: FrameId, text: &'a str) -> Self {
     Self {
       id,
       description: None,
-      text,
+      values: Values::One(text),
+    }
+  }
+
+  /// The text frame `id` holding the list `values`, in version 2.4: for
+  /// `TMCL` and `TIPL` the pairs, each role before whom it names (see
+  /// [the type](Self)).
+  pub const fn list(id: FrameId, values: &'a [&'a str]) -> Self {
+    Self {
+      id,
+      description: None,
+      values: Values::List(values),
     }
   }
 
@@ -236,7 +305,17 @@ impl<'a> TextFrame<'a> {
     Self {
       id: FrameId::TXXX,
       description: Some(description),
-      text,
+      values: Values::One(text),
+    }
+  }
+
+  /// A user-defined text frame, `TXXX`, holding the list `values` under
+  /// `description`, in version 2.4.
+  pub const fn user_list(description: &'a str, values: &'a [&'a str]) -> Self {
+    Self {
+      id: FrameId::TXXX,
+      description: Some(description),
+      values: Values::List(values),
     }
   }
 
@@ -250,23 +329,43 @@ impl<'a> TextFrame<'a> {
     self.description
   }
 
-  /// The text.
-  pub const fn text(&self) -> &'a str {
-    self.text
+  /// The value, or the values of a list, in order.
+  pub const fn values(&self) -> &[&'a str] {
+    match &self.values {
+      Values::One(text) => core::slice::from_ref(text),
+      Values::List(values) => values,
+    }
   }
 
-  /// The frame's strings, in the order they are written.
-  fn strings(&self) -> ([&'a str; 2], usize) {
-    match self.description {
-      Some(description) => ([description, self.text], 2),
-      None => ([self.text, ""], 1),
-    }
+  /// The frame's strings in the order they are written: a `TXXX`'s
+  /// description, then each value.
+  fn strings(&self) -> impl Iterator<Item = &'a str> + '_ {
+    self
+      .description
+      .into_iter()
+      .chain(self.values().iter().copied())
+  }
+
+  /// The frame's string `index`, as [`Self::strings`] orders them.
+  fn string(&self, index: usize) -> Option<&'a str> {
+    let index = match self.description {
+      Some(description) if index == 0 => return Some(description),
+      Some(_) => index - 1,
+      None => index,
+    };
+    self.values().get(index).copied()
   }
 
   /// Whether `other` is a frame the format allows one of beside this: of
   /// its identifier, and for `TXXX` of its description.
   fn repeats(&self, other: &Self) -> bool {
     self.id == other.id && self.description == other.description
+  }
+
+  /// Whether the frame's values are pairs: `TMCL`'s and `TIPL`'s
+  /// (ID3v2.4 §4.2.2).
+  fn pairs(&self) -> bool {
+    matches!(&self.id.0, b"TMCL" | b"TIPL")
   }
 }
 
@@ -494,9 +593,55 @@ pub enum Id3v2Refusal {
     at: Place,
   },
   /// A string holding a NUL, which would end it early: a text, a
-  /// description or a MIME type.
+  /// description or a MIME type. A list's values are handed in apart
+  /// ([`TextFrame::list`]).
   #[error("{at} holds a string with a NUL in it")]
   Nul {
+    /// The frame.
+    at: Place,
+  },
+  /// A string holding a line feed, which both versions forbid in a frame
+  /// that does not allow one (ID3v2.3 §3.3, ID3v2.4 §4: "if nothing else
+  /// is said, newline character is forbidden") — and no text frame or
+  /// picture description says else.
+  #[error("{at} holds a string with a newline in it")]
+  Newline {
+    /// The frame.
+    at: Place,
+  },
+  /// A character past U+FFFF in a version 2.3 tag, whose Unicode strings
+  /// are UCS-2 (ID3v2.3 §3.3), which has none: written as UTF-16, its
+  /// surrogate pair is two characters no UCS-2 reader recovers it from.
+  /// Version 2.4's UTF-8 holds it.
+  #[error("{at} holds a character past U+FFFF, which version 2.3's UCS-2 does not")]
+  Supplementary {
+    /// The frame.
+    at: Place,
+  },
+  /// A picture's description of more than the 64 characters version 2.3
+  /// allows it (ID3v2.3 §4.15).
+  #[error("picture {picture}'s description is {chars} characters, past version 2.3's 64")]
+  DescriptionLen {
+    /// The picture.
+    picture: usize,
+    /// The description's characters.
+    chars: usize,
+  },
+  /// A text frame of a count of values it cannot hold: none; more than
+  /// one in a version 2.3 tag, whose text frames hold one string
+  /// (ID3v2.3 §4.2); or an odd count in a `TMCL` or `TIPL`, whose values
+  /// are pairs (ID3v2.4 §4.2.2).
+  #[error("{at} holds {values} values, a count it cannot hold")]
+  ValueCount {
+    /// The frame.
+    at: Place,
+    /// The values offered.
+    values: usize,
+  },
+  /// A list of values whose last is empty: written, it ends in a
+  /// terminator, which readers take for the list's end.
+  #[error("{at} is a list whose last value is empty")]
+  EmptyValue {
     /// The frame.
     at: Place,
   },
@@ -508,7 +653,10 @@ pub enum Id3v2Refusal {
     picture: usize,
   },
   /// A second text frame of one identifier, or a second `TXXX` of one
-  /// description: the format allows one.
+  /// description; a second picture of one description, or a second of
+  /// the file icons' two types ([`PictureType::FileIcon`],
+  /// [`PictureType::OtherFileIcon`]): the format allows one (ID3v2.3
+  /// §4.2 and §4.15, ID3v2.4 §4.2 and §4.14).
   #[error("{at} repeats {first}")]
   Repeated {
     /// The second frame.
@@ -677,7 +825,10 @@ impl<'a> Id3v2<'a> {
     Ok(Head {
       tag: Some(tag),
       body,
+      flags: tag.header_flags(),
       at: Cursor::START,
+      pending: None,
+      altered: None,
       offset: 0,
       header_yielded: false,
       unit_open: false,
@@ -697,14 +848,18 @@ impl<'a> Id3v2<'a> {
         chapters: self.chapters.len(),
       });
     }
-    judge_text(self.text, Place::Text)?;
+    judge_text(self.text, self.version, Place::Text)?;
     for (chapter, entry) in self.chapters.iter().enumerate() {
       if entry.end_ms < entry.start_ms {
         return Err(Id3v2Refusal::ChapterSpan { chapter });
       }
-      judge_text(entry.text, |frame| Place::ChapterText { chapter, frame })?;
+      judge_text(entry.text, self.version, |frame| Place::ChapterText {
+        chapter,
+        frame,
+      })?;
     }
     for (picture, entry) in self.pictures.iter().enumerate() {
+      let at = Place::Picture(picture);
       if !entry
         .mime_type
         .bytes()
@@ -712,9 +867,23 @@ impl<'a> Id3v2<'a> {
       {
         return Err(Id3v2Refusal::MimeType { picture });
       }
-      if entry.description.contains('\0') {
-        return Err(Id3v2Refusal::Nul {
-          at: Place::Picture(picture),
+      judge_string(entry.description, self.version, at)?;
+      if self.version == Id3v2Version::V3 {
+        let chars = entry.description.chars().count();
+        if chars > 64 {
+          return Err(Id3v2Refusal::DescriptionLen { picture, chars });
+        }
+      }
+      let icon = matches!(
+        entry.kind,
+        PictureType::FileIcon | PictureType::OtherFileIcon
+      );
+      if let Some(first) = self.pictures[..picture].iter().position(|other| {
+        other.description == entry.description || (icon && other.kind == entry.kind)
+      }) {
+        return Err(Id3v2Refusal::Repeated {
+          at,
+          first: Place::Picture(first),
         });
       }
     }
@@ -757,6 +926,66 @@ impl<'a> Id3v2<'a> {
       at = next;
     }
     false
+  }
+
+  /// What FFmpeg reads otherwise than it is written, added to `report`:
+  /// a text frame of an empty first value, a list, a genre that opens
+  /// with a number — each kind at its first frame, of the tag's and then
+  /// its chapters', as FFmpeg reads a chapter's frames as it reads the
+  /// tag's (`read_ttag`, `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1).
+  pub(crate) fn misread(&self, report: &mut Report) {
+    let (mut empty, mut unread, mut genre) = (None, None, None);
+    let chapters = self
+      .chapters
+      .iter()
+      .enumerate()
+      .flat_map(|(chapter, entry)| {
+        entry
+          .text
+          .iter()
+          .enumerate()
+          .map(move |(frame, text)| (Place::ChapterText { chapter, frame }, text))
+      });
+    let frames = self
+      .text
+      .iter()
+      .enumerate()
+      .map(|(index, text)| (Place::Text(index), text))
+      .chain(chapters);
+    for (at, frame) in frames {
+      let first = frame.values().first().copied().unwrap_or("");
+      if empty.is_none() && frame.description.is_none() && first.is_empty() {
+        empty = Some(at);
+      }
+      if unread.is_none() && frame.values().len() > 1 {
+        unread = Some(at);
+      }
+      if genre.is_none() && frame.id == FrameId::TCON && genre_renamed(first) {
+        genre = Some(at);
+      }
+    }
+    if let Some(at) = empty {
+      report.push(Uncarried::Id3v2EmptyText { at });
+    }
+    if let Some(at) = unread {
+      report.push(Uncarried::Id3v2ValuesUnread { at });
+    }
+    if let Some(at) = genre {
+      report.push(Uncarried::Id3v2GenreRenamed { at });
+    }
+  }
+
+  /// Whether FFmpeg takes any text from the tag: a `TXXX`, or a frame of
+  /// a first value — so that it does not read the ID3v1 tag
+  /// (`mp3_read_header`, `libavformat/mp3dec.c` 401–402 in FFmpeg 9.0.1).
+  pub(crate) fn gives_text(&self) -> bool {
+    self.text.iter().any(|frame| {
+      frame.description.is_some()
+        || frame
+          .values()
+          .first()
+          .is_some_and(|value| !value.is_empty())
+    })
   }
 
   /// The top-level frames: the text frames, the table of contents where
@@ -841,7 +1070,7 @@ impl<'a> Id3v2<'a> {
         }),
       },
       Item::Picture(picture) => {
-        let encoding = Encoding::of(self.version, &[picture.description]);
+        let encoding = Encoding::of(self.version, core::iter::once(picture.description));
         match at.part {
           0 => Some((
             Run::Made(self.frame_header(entry, FrameId(*b"APIC"))),
@@ -952,12 +1181,12 @@ impl<'a> Id3v2<'a> {
   }
 
   /// The header of the top-level frame `entry`: its identifier, its size
-  /// and its flags — and in version 2.4, unsynchronised, the data length
-  /// indicator after them.
+  /// and its flags — and in version 2.4, where unsynchronisation altered
+  /// the frame, the data length indicator after them.
   fn frame_header(&self, entry: Item<'a>, id: FrameId) -> Made {
     let (plain, written) = self.content_len(entry);
     let header = Made::new().put(&id.0);
-    if self.unsync_by_frame() {
+    if written != plain {
       header
         .put(&self.size(written.saturating_add(4)))
         // Unsynchronised, with a data length indicator.
@@ -966,6 +1195,39 @@ impl<'a> Id3v2<'a> {
     } else {
       header.put(&self.size(plain)).put(&[0, 0])
     }
+  }
+
+  /// Whether version 2.4's unsynchronisation alters the top-level frame
+  /// `entry`: puts a zero into its content, or after it. Only such a
+  /// frame is marked, and its content written so: the format says the
+  /// flag "SHOULD NOT be set" on a frame the scheme leaves as it was
+  /// (ID3v2.4 structure §6.1).
+  fn altered(&self, entry: Item<'a>) -> bool {
+    if !self.unsync_by_frame() || matches!(entry, Item::Padding) {
+      return false;
+    }
+    let (plain, written) = self.content_len(entry);
+    written != plain
+  }
+
+  /// The tag header's flags: `0x80` where unsynchronisation is applied to
+  /// every frame — in version 2.3 the tag as one unit, which the scheme
+  /// has altered, or `encode` would have written it without; in 2.4
+  /// where it altered every top-level frame (ID3v2.4 structure §3.1).
+  fn header_flags(&self) -> u8 {
+    let every = match self.version {
+      Id3v2Version::V3 => self.unsynchronisation,
+      Id3v2Version::V4 => {
+        let mut item = 0;
+        let mut every = self.unsynchronisation;
+        while let Some(entry) = self.item(item) {
+          every &= matches!(entry, Item::Padding) || self.altered(entry);
+          item += 1;
+        }
+        every
+      }
+    };
+    if every { 0x80 } else { 0 }
   }
 
   /// The bytes after the tag's header, as they are written.
@@ -986,8 +1248,8 @@ impl<'a> Id3v2<'a> {
       total = total.saturating_add(match entry {
         Item::Padding => self.padding as u64,
         _ => {
-          let (_, written) = self.content_len(entry);
-          let indicator = if self.unsync_by_frame() { 4 } else { 0 };
+          let (plain, written) = self.content_len(entry);
+          let indicator = if written != plain { 4 } else { 0 };
           written.saturating_add(10 + indicator)
         }
       });
@@ -998,35 +1260,117 @@ impl<'a> Id3v2<'a> {
 }
 
 /// The rules of a list of text frames: each identifier well formed and a
-/// text frame's, no string with a NUL, no frame the format allows one of
-/// twice.
+/// text frame's, a count of values the frame holds, no string the version
+/// cannot hold, no frame the format allows one of twice.
 fn judge_text(
   frames: &[TextFrame<'_>],
+  version: Id3v2Version,
   place: impl Fn(usize) -> Place,
 ) -> Result<(), Id3v2Refusal> {
   for (index, frame) in frames.iter().enumerate() {
+    let at = place(index);
     if !frame.id.is_well_formed() {
-      return Err(Id3v2Refusal::FrameId { at: place(index) });
+      return Err(Id3v2Refusal::FrameId { at });
     }
     let user = frame.id == FrameId::TXXX;
     if frame.id.0[0] != b'T' || user != frame.description.is_some() {
-      return Err(Id3v2Refusal::NotText { at: place(index) });
+      return Err(Id3v2Refusal::NotText { at });
     }
-    let (strings, count) = frame.strings();
-    if strings[..count].iter().any(|string| string.contains('\0')) {
-      return Err(Id3v2Refusal::Nul { at: place(index) });
+    let values = frame.values();
+    if values.is_empty()
+      || (version == Id3v2Version::V3 && values.len() > 1)
+      || (frame.pairs() && values.len() % 2 == 1)
+    {
+      return Err(Id3v2Refusal::ValueCount {
+        at,
+        values: values.len(),
+      });
+    }
+    if values.len() > 1 && values.last().is_some_and(|value| value.is_empty()) {
+      return Err(Id3v2Refusal::EmptyValue { at });
+    }
+    for string in frame.strings() {
+      judge_string(string, version, at)?;
     }
     if let Some(first) = frames[..index]
       .iter()
       .position(|other| frame.repeats(other))
     {
       return Err(Id3v2Refusal::Repeated {
-        at: place(index),
+        at,
         first: place(first),
       });
     }
   }
   Ok(())
+}
+
+/// The rules of one string: no NUL, which would end it early; no line
+/// feed, which neither version allows where a frame does not say so; and
+/// in version 2.3 no character past UCS-2's.
+fn judge_string(string: &str, version: Id3v2Version, at: Place) -> Result<(), Id3v2Refusal> {
+  if string.contains('\0') {
+    return Err(Id3v2Refusal::Nul { at });
+  }
+  if string.contains('\n') {
+    return Err(Id3v2Refusal::Newline { at });
+  }
+  if version == Id3v2Version::V3 && string.chars().any(|char| char > '\u{FFFF}') {
+    return Err(Id3v2Refusal::Supplementary { at });
+  }
+  Ok(())
+}
+
+/// ID3v1's last genre in FFmpeg's list (`ID3v1_GENRE_MAX`,
+/// `libavformat/id3v1.h` in FFmpeg 9.0.1).
+const GENRE_MAX: u64 = 191;
+
+/// Whether FFmpeg reads the genre `value` as ID3v1's genre of a number it
+/// opens with — `sscanf(dst, "(%d)")`, else `sscanf(dst, "%d")`, of at
+/// most [`GENRE_MAX`] (`read_ttag`, `libavformat/id3v2.c` 356–360 in
+/// FFmpeg 9.0.1) — where the value is more than that number: not the
+/// number alone, nor within parentheses.
+fn genre_renamed(value: &str) -> bool {
+  // `%d`: white space, a sign, and one digit or more.
+  let number = |bytes: &[u8]| -> Option<(u64, usize)> {
+    let mut at = bytes
+      .iter()
+      .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))?;
+    let negative = bytes[at] == b'-';
+    if matches!(bytes[at], b'+' | b'-') {
+      at += 1;
+    }
+    let digits = bytes[at..]
+      .iter()
+      .take_while(|byte| byte.is_ascii_digit())
+      .count();
+    if digits == 0 {
+      return None;
+    }
+    let magnitude = bytes[at..at + digits].iter().fold(0u64, |sum, digit| {
+      sum.saturating_mul(10).saturating_add((digit - b'0') as u64)
+    });
+    // Below zero, the number is past every genre as FFmpeg's unsigned.
+    let number = if negative && magnitude > 0 {
+      u64::MAX
+    } else {
+      magnitude
+    };
+    Some((number, at + digits))
+  };
+  let bytes = value.as_bytes();
+  let read = match bytes.split_first() {
+    Some((b'(', rest)) => number(rest).map(|(number, _)| number),
+    _ => None,
+  }
+  .or_else(|| number(bytes).map(|(number, _)| number));
+  let alone = |digits: &[u8]| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+  let bare = alone(bytes)
+    || bytes
+      .strip_prefix(b"(")
+      .and_then(|rest| rest.strip_suffix(b")"))
+      .is_some_and(alone);
+  read.is_some_and(|number| number <= GENRE_MAX) && !bare
 }
 
 /// Twenty-eight bits as four bytes of seven.
@@ -1057,23 +1401,22 @@ fn element_id(made: Made, index: usize) -> Made {
 }
 
 /// The part `part` of a text frame's content: the encoding byte, then
-/// its strings with a terminator between them — after a `TXXX`'s
-/// description, and none after the frame's last string, which ends where
-/// the frame does.
+/// its strings with a terminator between each two — after a `TXXX`'s
+/// description, and between a list's values — and none after the frame's
+/// last string, which ends where the frame does.
 fn text_part<'a>(frame: &TextFrame<'a>, version: Id3v2Version, part: usize) -> Option<Run<'a>> {
-  let (strings, count) = frame.strings();
-  let encoding = Encoding::of(version, &strings[..count]);
-  match part {
-    0 => Some(Run::Made(
+  let encoding = Encoding::of(version, frame.strings());
+  let Some(at) = part.checked_sub(1) else {
+    return Some(Run::Made(
       Made::new().put(&[encoding as u8]).put(encoding.mark()),
-    )),
-    1 => Some(encoding.run(strings[0])),
+    ));
+  };
+  match at % 2 {
+    0 => frame.string(at / 2).map(|string| encoding.run(string)),
     // The next string opens with a byte order mark of its own.
-    2 if count == 2 => Some(Run::Made(
-      Made::new().put(encoding.terminator()).put(encoding.mark()),
-    )),
-    3 if count == 2 => Some(encoding.run(strings[1])),
-    _ => None,
+    _ => frame
+      .string(at / 2 + 1)
+      .map(|_| Run::Made(Made::new().put(encoding.terminator()).put(encoding.mark()))),
   }
 }
 
@@ -1102,13 +1445,16 @@ enum Encoding {
 }
 
 impl Encoding {
-  /// The encoding of a frame holding `strings`: UTF-8 in version 2.4; in
-  /// 2.3 ISO-8859-1 where all are ASCII, else UTF-16
-  /// (`id3v2_put_ttag`, `id3v2enc.c` 75–79).
-  fn of(version: Id3v2Version, strings: &[&str]) -> Self {
+  /// The encoding of a frame holding `strings`: UTF-8 in version 2.4,
+  /// which reads none of them; in 2.3 ISO-8859-1 where all are ASCII,
+  /// else UTF-16 (`id3v2_put_ttag`, `id3v2enc.c` 75–79).
+  // The lifetime is named once, which `impl Trait` in argument position
+  // does not yet allow to elide.
+  #[allow(single_use_lifetimes)]
+  fn of<'s>(version: Id3v2Version, mut strings: impl Iterator<Item = &'s str>) -> Self {
     match version {
       Id3v2Version::V4 => Self::Utf8,
-      Id3v2Version::V3 if strings.iter().all(|string| string.is_ascii()) => Self::Latin1,
+      Id3v2Version::V3 if strings.all(str::is_ascii) => Self::Latin1,
       Id3v2Version::V3 => Self::Utf16,
     }
   }
@@ -1309,7 +1655,16 @@ pub struct Head<'a> {
   tag: Option<Id3v2<'a>>,
   /// The bytes after the tag's header.
   body: u64,
+  /// The tag header's flags.
+  flags: u8,
   at: Cursor,
+  /// The run at `at`, the zone it lies in and the place after it, where a
+  /// run was begun and not finished: kept, so that a run yielded in many
+  /// pieces is found once, and its frame's encoding chosen once.
+  pending: Option<(Run<'a>, Zone, Cursor)>,
+  /// Whether version 2.4's unsynchronisation alters a top-level frame,
+  /// by the frame: kept for the frame being yielded.
+  altered: Option<(usize, bool)>,
   /// What of the run at `at` is already yielded: bytes of a made or a raw
   /// run, bytes of a string's UTF-8, zeros of the padding.
   offset: u64,
@@ -1343,7 +1698,10 @@ impl<'a> Head<'a> {
     Self {
       tag: None,
       body: 0,
+      flags: 0,
       at: Cursor::START,
+      pending: None,
+      altered: None,
       offset: 0,
       header_yielded: true,
       unit_open: false,
@@ -1371,9 +1729,24 @@ impl<'a> Head<'a> {
     self.len() - self.yielded
   }
 
-  /// Whether `zone`'s runs are unsynchronised.
-  fn stuffed(tag: &Id3v2<'a>, zone: Zone) -> bool {
-    tag.unsync_whole() || (tag.unsync_by_frame() && zone == Zone::Content)
+  /// Whether the runs of `zone` in the top-level frame `item` are
+  /// unsynchronised: every run of a version 2.3 tag that asks for it, and
+  /// in version 2.4 the content of a frame the scheme alters.
+  fn stuffed(&mut self, tag: &Id3v2<'a>, zone: Zone, item: usize) -> bool {
+    if tag.unsync_whole() {
+      return true;
+    }
+    if !tag.unsync_by_frame() || zone != Zone::Content {
+      return false;
+    }
+    match self.altered {
+      Some((known, altered)) if known == item => altered,
+      _ => {
+        let altered = tag.item(item).is_some_and(|entry| tag.altered(entry));
+        self.altered = Some((item, altered));
+        altered
+      }
+    }
   }
 
   /// The next run of the head's bytes, or `None` once all are yielded.
@@ -1385,19 +1758,30 @@ impl<'a> Head<'a> {
     let mut filled = 0;
     if !self.header_yielded {
       self.header_yielded = true;
-      let flags = if tag.unsynchronisation { 0x80 } else { 0 };
       self.buffer[..3].copy_from_slice(b"ID3");
-      self.buffer[3..6].copy_from_slice(&[tag.version.byte(), 0, flags]);
+      self.buffer[3..6].copy_from_slice(&[tag.version.byte(), 0, self.flags]);
       self.buffer[6..10].copy_from_slice(&synchsafe(self.body));
       filled = 10;
     }
     loop {
-      let step = tag.step(self.at);
-      let stuffed = matches!(step, Some((_, zone, _)) if Self::stuffed(&tag, zone));
+      // The run begun and not finished, or the next one.
+      let step = match self.pending.take() {
+        Some(step) => Some(step),
+        None => {
+          #[cfg(test)]
+          tests::STEPS.with(|steps| steps.set(steps.get() + 1));
+          tag.step(self.at)
+        }
+      };
+      let stuffed = match step {
+        Some((_, zone, next)) => self.stuffed(&tag, zone, next.item),
+        None => false,
+      };
       if self.unit_open && !stuffed {
         // The unit's end: its last zero, where it ended on `0xFF`.
         if self.unsync.after_ff {
           if filled == Self::BUFFER {
+            self.pending = step;
             break;
           }
           self.buffer[filled] = 0;
@@ -1420,6 +1804,7 @@ impl<'a> Head<'a> {
             // Too long for the buffer: the caller's own slice, yielded as
             // it is, once what the buffer holds is.
             if filled > 0 {
+              self.pending = step;
               break;
             }
             self.at = next;
@@ -1499,6 +1884,7 @@ impl<'a> Head<'a> {
       } else {
         // The buffer is full, or too full for the run's next piece.
         self.offset += taken;
+        self.pending = step;
         break;
       }
     }
@@ -1548,11 +1934,16 @@ fn stuff(unsync: &mut Unsync, bytes: &[u8], room: &mut [u8]) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-  use std::{string::String, vec, vec::Vec};
+  use std::{cell::Cell, string::String, vec, vec::Vec};
 
   use proptest::prelude::*;
 
   use super::*;
+
+  std::thread_local! {
+    /// The runs a head has looked up on this thread ([`Id3v2::step`]).
+    pub(super) static STEPS: Cell<u64> = const { Cell::new(0) };
+  }
 
   /// Every run of a head, as one buffer.
   fn collect(mut head: Head<'_>) -> Vec<u8> {
@@ -1633,10 +2024,9 @@ mod tests {
     };
     let text_content = |frame: &TextFrame<'_>| -> Vec<u8> {
       let mut content = vec![0];
-      content[0] = match frame.description {
-        Some(description) => strings(&mut content, &[description, frame.text]),
-        None => strings(&mut content, &[frame.text]),
-      };
+      let mut all: Vec<&str> = frame.description.into_iter().collect();
+      all.extend_from_slice(frame.values());
+      content[0] = strings(&mut content, &all);
       // A text frame's last string ends with the frame: its terminator,
       // of two bytes in UTF-16, comes off again.
       content.truncate(content.len() - if content[0] == 1 { 2 } else { 1 });
@@ -1650,10 +2040,15 @@ mod tests {
       }
     };
     let by_frame = tag.unsynchronisation && v4;
-    let frame = |out: &mut Vec<u8>, id: &[u8; 4], content: &[u8]| {
+    // Version 2.4 marks a frame only where the scheme altered it, and the
+    // tag only where it altered every frame.
+    let (mut frames, mut altered) = (0, 0);
+    let mut frame = |out: &mut Vec<u8>, id: &[u8; 4], content: &[u8]| {
       out.extend_from_slice(id);
-      if by_frame {
-        let written = unsynchronise(content);
+      let written = unsynchronise(content);
+      frames += 1;
+      if by_frame && written != content {
+        altered += 1;
         out.extend_from_slice(&size(written.len() + 4));
         out.extend_from_slice(&[0x00, 0x03]);
         out.extend_from_slice(&safe(content.len()));
@@ -1701,7 +2096,7 @@ mod tests {
     }
     body.resize(body.len() + tag.padding as usize, 0);
     // Version 2.3 flags the tag only where a zero went in.
-    let mut flagged = by_frame;
+    let mut flagged = by_frame && altered == frames;
     if tag.unsynchronisation && !v4 {
       let written = unsynchronise(&body);
       flagged = written != body;
@@ -1776,8 +2171,9 @@ mod tests {
     version: Id3v2Version,
     unsynchronisation: bool,
     padding: u32,
-    /// A frame's description, where it is a `TXXX`, and its text.
-    text: Vec<(Option<String>, String)>,
+    /// A frame's description, where it is a `TXXX`, and its values: one
+    /// in version 2.3, a list of up to three in 2.4.
+    text: Vec<(Option<String>, Vec<String>)>,
     /// A picture's MIME type, description and bytes.
     pictures: Vec<(String, String, Vec<u8>)>,
     /// A chapter's start, length, and the texts of its frames.
@@ -1808,22 +2204,39 @@ mod tests {
           None => String::new(),
         })
         .collect();
+      let values: Vec<Vec<&str>> = self
+        .text
+        .iter()
+        .map(|(_, values)| values.iter().map(String::as_str).collect())
+        .collect();
       let text: Vec<TextFrame<'_>> = self
         .text
         .iter()
         .enumerate()
-        .map(|(index, (description, text))| match description {
-          Some(_) => TextFrame::user(&descriptions[index], text),
-          None => TextFrame::new(id(index), text),
-        })
+        .map(
+          |(index, (description, _))| match (description, &values[index][..]) {
+            (Some(_), [text]) => TextFrame::user(&descriptions[index], text),
+            (Some(_), list) => TextFrame::user_list(&descriptions[index], list),
+            (None, [text]) => TextFrame::new(id(index), text),
+            (None, list) => TextFrame::list(id(index), list),
+          },
+        )
+        .collect();
+      // Each picture's description its own: the format allows no two
+      // the same.
+      let picture_descriptions: Vec<String> = self
+        .pictures
+        .iter()
+        .enumerate()
+        .map(|(index, (_, description, _))| std::format!("{index}{description}"))
         .collect();
       let pictures: Vec<Picture<'_>> = self
         .pictures
         .iter()
         .enumerate()
-        .map(|(index, (mime_type, description, data))| {
+        .map(|(index, (mime_type, _, data))| {
           Picture::new(mime_type, data)
-            .with_description(description)
+            .with_description(&picture_descriptions[index])
             .with_kind(if index == 0 {
               PictureType::FrontCover
             } else {
@@ -1890,7 +2303,7 @@ mod tests {
     let text = proptest::collection::vec(
       (
         proptest::option::of(string(40 / scale)),
-        string(700 / scale),
+        proptest::collection::vec(string(700 / scale), 1..4),
       ),
       0..6,
     );
@@ -1921,17 +2334,45 @@ mod tests {
         },
       )
       .prop_map(
-        |(v3, unsynchronisation, padding, text, pictures, chapters)| Owned {
-          version: if v3 {
-            Id3v2Version::V3
-          } else {
-            Id3v2Version::V4
-          },
-          unsynchronisation,
-          padding,
-          text,
-          pictures,
-          chapters,
+        |(v3, unsynchronisation, padding, mut text, mut pictures, mut chapters)| {
+          // Version 2.3 holds one value a frame, and no character past
+          // UCS-2's; a list's last value is not empty.
+          let ucs2 = |string: &mut String| {
+            if v3 {
+              *string = string
+                .chars()
+                .map(|char| if char > '\u{FFFF}' { '\u{FFFD}' } else { char })
+                .collect();
+            }
+          };
+          for (description, values) in &mut text {
+            if v3 {
+              values.truncate(1);
+            }
+            if values.len() > 1 && values.last().is_some_and(String::is_empty) {
+              values.last_mut().unwrap().push('x');
+            }
+            description.iter_mut().for_each(ucs2);
+            values.iter_mut().for_each(ucs2);
+          }
+          for (_, description, _) in &mut pictures {
+            ucs2(description);
+          }
+          for (_, _, texts) in &mut chapters {
+            texts.iter_mut().for_each(ucs2);
+          }
+          Owned {
+            version: if v3 {
+              Id3v2Version::V3
+            } else {
+              Id3v2Version::V4
+            },
+            unsynchronisation,
+            padding,
+            text,
+            pictures,
+            chapters,
+          }
         },
       )
   }
@@ -1969,9 +2410,11 @@ mod tests {
     /// a frame; and with the zeros a reader takes out, it is the tag as it
     /// would be written plain — the whole body in version 2.3, each
     /// frame's content in 2.4, whose data length indicator is that
-    /// content's length. Version 2.4 flags it; version 2.3 flags it where
-    /// a zero went in, and where none did, it is the plain tag, byte for
-    /// byte.
+    /// content's length. Version 2.3 flags the tag where a zero went in,
+    /// and where none did, it is the plain tag, byte for byte. Version 2.4
+    /// marks a frame where a zero went into it, and writes any other as
+    /// it is, unmarked (ID3v2.4 structure §6.1); and flags the tag where
+    /// every frame is marked.
     #[test]
     fn i3_an_unsynchronised_tag_holds_no_sync_word_and_reads_back(parts in owned()) {
       parts.with(|tag| {
@@ -1989,24 +2432,35 @@ mod tests {
             }
           }
           Id3v2Version::V4 => {
-            prop_assert_eq!(written[5], 0x80);
             // Frame by frame, both tags in step.
             let (mut at, mut plain_at) = (10, 10);
+            let (mut frames, mut marked) = (0, 0);
             while at < written.len() && written[at] != 0 {
               let read = |bytes: &[u8]| {
                 bytes.iter().fold(0usize, |len, &byte| (len << 7) | byte as usize)
               };
               let size = read(&written[at + 4..at + 8]);
-              let stated = read(&written[at + 10..at + 14]);
               let plain_size = read(&plain[plain_at + 4..plain_at + 8]);
+              let plain_content = &plain[plain_at + 10..plain_at + 10 + plain_size];
               prop_assert_eq!(&written[at..at + 4], &plain[plain_at..plain_at + 4]);
-              prop_assert_eq!(&written[at + 8..at + 10], &[0x00, 0x03]);
-              prop_assert_eq!(stated, plain_size);
-              let content = resynchronise(&written[at + 14..at + 10 + size]);
-              prop_assert!(content == plain[plain_at + 10..plain_at + 10 + plain_size]);
+              frames += 1;
+              if written[at + 8..at + 10] == [0x00, 0x03] {
+                marked += 1;
+                let stated = read(&written[at + 10..at + 14]);
+                prop_assert_eq!(stated, plain_size);
+                let content = &written[at + 14..at + 10 + size];
+                prop_assert!(content != plain_content, "a frame left as it was is marked");
+                prop_assert!(resynchronise(content) == plain_content);
+              } else {
+                prop_assert!(
+                  written[at..at + 10 + size] == plain[plain_at..plain_at + 10 + plain_size],
+                  "a frame unmarked is not the plain one"
+                );
+              }
               at += 10 + size;
               plain_at += 10 + plain_size;
             }
+            prop_assert_eq!(written[5] == 0x80, marked == frames);
             // What is left of both is the padding.
             prop_assert!(written[at..] == plain[plain_at..]);
             prop_assert!(written[at..].iter().all(|&byte| byte == 0));
@@ -2020,9 +2474,9 @@ mod tests {
     /// run is longer than the buffer but one that lies in a picture's or a
     /// string's own bytes — which the head never copies when they do not
     /// fit and need no zeros put in. So every picture too long for the
-    /// buffer is lent, and an unsynchronised tag, which is written through
-    /// the buffer, lends nothing — but a version 2.3 tag the scheme leaves
-    /// as it was, which is written plain, its flag unset.
+    /// buffer is lent where its frame is written as it is; a version 2.3
+    /// tag the scheme alters, written through the buffer, lends nothing,
+    /// and nor does a version 2.4 frame it alters — the frames marked so.
     #[test]
     fn i4_a_run_is_the_heads_buffer_or_the_callers_own_bytes(parts in owned()) {
       parts.with(|tag| {
@@ -2031,30 +2485,51 @@ mod tests {
           lender.start <= run.start && run.end <= lender.end
         };
         let strings = |frame: &TextFrame<'_>, run: &[u8]| {
-          within(run, frame.text.as_bytes())
+          frame.values().iter().any(|value| within(run, value.as_bytes()))
             || frame.description.is_some_and(|description| within(run, description.as_bytes()))
         };
         let mut head = tag.encode().unwrap();
-        let (mut pictures, mut long) = (0, 0);
+        // The runs lent of each picture's bytes.
+        let mut lent = vec![0usize; tag.pictures.len()];
+        let mut long = 0;
         while let Some(run) = head.next() {
-          let picture = tag.pictures.iter().any(|picture| within(run, picture.data));
+          let picture = tag.pictures.iter().position(|picture| within(run, picture.data));
           let string = tag.text.iter().any(|frame| strings(frame, run))
             || tag.chapters.iter().flat_map(|chapter| chapter.text).any(|frame| strings(frame, run))
             || tag.pictures.iter().any(|picture| within(run, picture.description.as_bytes()));
-          prop_assert!(run.len() <= Head::BUFFER || picture || string);
-          pictures += picture as usize;
+          prop_assert!(run.len() <= Head::BUFFER || picture.is_some() || string);
+          if let Some(picture) = picture {
+            lent[picture] += 1;
+          }
           long += (run.len() > Head::BUFFER) as usize;
         }
-        let lendable = tag
-          .pictures
-          .iter()
-          .filter(|picture| picture.data.len() > Head::BUFFER)
-          .count();
-        let flagged = collect(tag.encode().unwrap())[5] == 0x80;
-        if flagged {
+        // Whether each picture's frame is written altered: in version 2.3
+        // the whole tag, flagged; in 2.4 the frames marked.
+        let bytes = collect(tag.encode().unwrap());
+        let flagged = bytes[5] == 0x80;
+        if tag.version == Id3v2Version::V3 && flagged {
           prop_assert_eq!(long, 0);
-        } else {
-          prop_assert!(pictures >= lendable);
+          return Ok(());
+        }
+        let mut altered = Vec::new();
+        let mut at = 10;
+        while at < bytes.len() && bytes[at] != 0 {
+          let size = match tag.version {
+            Id3v2Version::V3 => u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize,
+            Id3v2Version::V4 => bytes[at + 4..at + 8].iter().fold(0, |len, &byte| (len << 7) | byte as usize),
+          };
+          if &bytes[at..at + 4] == b"APIC" {
+            altered.push(bytes[at + 8..at + 10] == [0x00, 0x03]);
+          }
+          at += 10 + size;
+        }
+        prop_assert_eq!(altered.len(), tag.pictures.len());
+        for ((picture, altered), lent) in tag.pictures.iter().zip(altered).zip(lent) {
+          if altered {
+            prop_assert_eq!(lent, 0, "an altered frame's picture is lent");
+          } else if picture.data.len() > Head::BUFFER {
+            prop_assert_eq!(lent, 1, "a long picture written as it is is not lent whole");
+          }
         }
         Ok(())
       })?;
@@ -2248,5 +2723,360 @@ mod tests {
         .with_text(&text);
       assert!(collect(tag.encode().unwrap()) == reference(&tag));
     }
+  }
+
+  /// **I9 — the format's rules on strings, lists and pictures are refused
+  /// by name, and what they allow is taken.** A newline in any string of
+  /// either version; a character past U+FFFF in version 2.3, at the edge
+  /// U+FFFF taken and U+10000 refused, and taken in 2.4; a list of no
+  /// value, of more than one in version 2.3, of an odd count in a `TMCL`
+  /// or `TIPL`, or ending in an empty value — at top level and in a
+  /// chapter. Two pictures of one description, and two of one file icon
+  /// type; but two front covers of their own descriptions, and the two
+  /// icon types once each, taken. A version 2.3 picture description of
+  /// 64 characters, taken, and of 65 refused, which 2.4 takes.
+  #[test]
+  fn i9_the_formats_rules_on_strings_lists_and_pictures() {
+    fn v3(tag: Id3v2<'_>) -> Id3v2<'_> {
+      tag.with_version(Id3v2Version::V3)
+    }
+    let refused = |tag: Id3v2<'_>| tag.encode().map(|head| head.len()).unwrap_err();
+    let taken = |tag: Id3v2<'_>| {
+      let head = tag.encode().expect("a tag within the rules");
+      assert!(collect(head) == reference(&tag));
+    };
+    let at = Place::Text(0);
+    let one = |frame| [frame];
+
+    // Newlines, in each string a frame holds.
+    for version in [Id3v2Version::V3, Id3v2Version::V4] {
+      let tag = Id3v2::new().with_version(version);
+      for frame in [
+        TextFrame::new(FrameId::TIT2, "a\nb"),
+        TextFrame::user("a\n", "b"),
+        TextFrame::user("a", "\n"),
+      ] {
+        assert_eq!(
+          refused(tag.with_text(&one(frame))),
+          Id3v2Refusal::Newline { at }
+        );
+      }
+      let pictures = [Picture::new("image/png", &[]).with_description("a\nb")];
+      assert_eq!(
+        refused(tag.with_pictures(&pictures)),
+        Id3v2Refusal::Newline {
+          at: Place::Picture(0)
+        }
+      );
+      // A carriage return is no newline the format names.
+      taken(tag.with_text(&one(TextFrame::new(FrameId::TIT2, "a\rb"))));
+    }
+
+    // UCS-2's edge.
+    taken(v3(Id3v2::new()).with_text(&one(TextFrame::new(FrameId::TIT2, "a\u{FFFF}"))));
+    for frame in [
+      TextFrame::new(FrameId::TIT2, "a\u{10000}"),
+      TextFrame::user("\u{1F980}", "b"),
+    ] {
+      assert_eq!(
+        refused(v3(Id3v2::new()).with_text(&one(frame))),
+        Id3v2Refusal::Supplementary { at }
+      );
+      taken(Id3v2::new().with_text(&one(frame)));
+    }
+    let crab = [Picture::new("image/png", &[]).with_description("\u{1F980}")];
+    assert_eq!(
+      refused(v3(Id3v2::new()).with_pictures(&crab)),
+      Id3v2Refusal::Supplementary {
+        at: Place::Picture(0)
+      }
+    );
+
+    // Lists.
+    let none: [&str; 0] = [];
+    let two = ["Alice", "Bob"];
+    let three = ["piano", "Alice", "drums"];
+    let pair = ["piano", "Alice"];
+    let empty_last = ["Alice", ""];
+    let empty_first = ["", "Alice"];
+    for (frame, version, refusal) in [
+      (
+        TextFrame::list(FrameId::TPE1, &none),
+        Id3v2Version::V4,
+        Some(Id3v2Refusal::ValueCount { at, values: 0 }),
+      ),
+      (
+        TextFrame::list(FrameId::TPE1, &two),
+        Id3v2Version::V3,
+        Some(Id3v2Refusal::ValueCount { at, values: 2 }),
+      ),
+      (
+        TextFrame::user_list("k", &two),
+        Id3v2Version::V3,
+        Some(Id3v2Refusal::ValueCount { at, values: 2 }),
+      ),
+      (
+        TextFrame::list(FrameId::new(*b"TMCL"), &three),
+        Id3v2Version::V4,
+        Some(Id3v2Refusal::ValueCount { at, values: 3 }),
+      ),
+      (
+        TextFrame::new(FrameId::new(*b"TIPL"), "producer"),
+        Id3v2Version::V4,
+        Some(Id3v2Refusal::ValueCount { at, values: 1 }),
+      ),
+      (
+        TextFrame::list(FrameId::TPE1, &empty_last),
+        Id3v2Version::V4,
+        Some(Id3v2Refusal::EmptyValue { at }),
+      ),
+      (TextFrame::list(FrameId::TPE1, &two), Id3v2Version::V4, None),
+      (TextFrame::user_list("k", &two), Id3v2Version::V4, None),
+      (
+        TextFrame::list(FrameId::new(*b"TMCL"), &pair),
+        Id3v2Version::V4,
+        None,
+      ),
+      (
+        TextFrame::list(FrameId::new(*b"TIPL"), &pair),
+        Id3v2Version::V4,
+        None,
+      ),
+      (
+        TextFrame::list(FrameId::TPE1, &empty_first),
+        Id3v2Version::V4,
+        None,
+      ),
+      // A list of one is a string.
+      (
+        TextFrame::list(FrameId::TPE1, &two[..1]),
+        Id3v2Version::V3,
+        None,
+      ),
+    ] {
+      let tag = Id3v2::new()
+        .with_version(version)
+        .with_text(core::slice::from_ref(&frame));
+      match refusal {
+        Some(refusal) => assert_eq!(refused(tag), refusal, "{frame:?}"),
+        None => taken(tag),
+      }
+    }
+    // The list's bytes: a terminator between each two values, none after
+    // the last; and a list of one is the string's frame, byte for byte.
+    let tag = Id3v2::new().with_padding(0);
+    let musicians = [TextFrame::list(FrameId::new(*b"TMCL"), &pair)];
+    let bytes = collect(tag.with_text(&musicians).encode().unwrap());
+    assert_eq!(
+      &bytes[10..],
+      b"TMCL\x00\x00\x00\x0C\x00\x00\x03piano\x00Alice"
+    );
+    assert!(
+      collect(
+        tag
+          .with_text(&[TextFrame::list(FrameId::TPE1, &two[..1])])
+          .encode()
+          .unwrap()
+      ) == collect(
+        tag
+          .with_text(&[TextFrame::new(FrameId::TPE1, "Alice")])
+          .encode()
+          .unwrap()
+      )
+    );
+    // In a chapter, the same rules.
+    let odd = [TextFrame::list(FrameId::new(*b"TMCL"), &three)];
+    let chapters = [Chapter::new(0, 1, &odd)];
+    assert_eq!(
+      refused(Id3v2::new().with_chapters(&chapters)),
+      Id3v2Refusal::ValueCount {
+        at: Place::ChapterText {
+          chapter: 0,
+          frame: 0
+        },
+        values: 3
+      }
+    );
+    let chapters = [Chapter::new(0, 1, &musicians)];
+    taken(Id3v2::new().with_chapters(&chapters));
+
+    // Pictures.
+    let picture = |kind, description| {
+      Picture::new("image/png", &[1, 2, 3])
+        .with_kind(kind)
+        .with_description(description)
+    };
+    let repeated = Id3v2Refusal::Repeated {
+      at: Place::Picture(1),
+      first: Place::Picture(0),
+    };
+    for pictures in [
+      [
+        picture(PictureType::FrontCover, ""),
+        picture(PictureType::BackCover, ""),
+      ],
+      [
+        picture(PictureType::FrontCover, "a"),
+        picture(PictureType::FrontCover, "a"),
+      ],
+      [
+        picture(PictureType::FileIcon, "a"),
+        picture(PictureType::FileIcon, "b"),
+      ],
+      [
+        picture(PictureType::OtherFileIcon, "a"),
+        picture(PictureType::OtherFileIcon, "b"),
+      ],
+    ] {
+      for version in [Id3v2Version::V3, Id3v2Version::V4] {
+        assert_eq!(
+          refused(Id3v2::new().with_version(version).with_pictures(&pictures)),
+          repeated
+        );
+      }
+    }
+    for pictures in [
+      [
+        picture(PictureType::FrontCover, "a"),
+        picture(PictureType::FrontCover, "b"),
+      ],
+      [
+        picture(PictureType::FileIcon, "a"),
+        picture(PictureType::OtherFileIcon, "b"),
+      ],
+    ] {
+      taken(v3(Id3v2::new()).with_pictures(&pictures));
+      taken(Id3v2::new().with_pictures(&pictures));
+    }
+    let long = "é".repeat(65);
+    let pictures = [picture(PictureType::FrontCover, &long[..128])];
+    taken(v3(Id3v2::new()).with_pictures(&pictures));
+    let pictures = [picture(PictureType::FrontCover, &long)];
+    assert_eq!(
+      refused(v3(Id3v2::new()).with_pictures(&pictures)),
+      Id3v2Refusal::DescriptionLen {
+        picture: 0,
+        chars: 65
+      }
+    );
+    taken(Id3v2::new().with_pictures(&pictures));
+  }
+
+  /// **I10 — a long string is found and its encoding chosen once, however
+  /// many runs it is yielded in.** A version 2.3 frame of an ASCII prefix
+  /// and one `é` — UTF-16, through the buffer, in pieces — and the same
+  /// unsynchronised: the head looks up as many runs for a prefix twice as
+  /// long, while it yields twice as many; and what it yields is the plain
+  /// encoder's. Version 2.4's UTF-8, which holds no `0xFF` for the scheme
+  /// to alter, is lent whole, unsynchronised or not.
+  #[test]
+  fn i10_a_long_string_is_found_once() {
+    let steps = |prefix: usize, version, unsynchronisation| {
+      let text = std::format!("{}é", "a".repeat(prefix));
+      let frames = [TextFrame::new(FrameId::TIT2, &text)];
+      let tag = Id3v2::new()
+        .with_version(version)
+        .with_unsynchronisation(unsynchronisation)
+        .with_text(&frames);
+      let mut head = tag.encode().unwrap();
+      STEPS.with(|steps| steps.set(0));
+      let (mut runs, mut bytes) = (0u64, Vec::new());
+      while let Some(run) = head.next() {
+        runs += 1;
+        bytes.extend_from_slice(run);
+      }
+      assert!(bytes == reference(&tag));
+      (STEPS.with(Cell::get), runs)
+    };
+    let prefix = if cfg!(miri) {
+      4 * Head::BUFFER
+    } else {
+      64 * Head::BUFFER
+    };
+    for (version, unsynchronisation) in [
+      (Id3v2Version::V3, false),
+      (Id3v2Version::V3, true),
+      (Id3v2Version::V4, true),
+    ] {
+      let (once, runs) = steps(prefix, version, unsynchronisation);
+      let (twice, more) = steps(2 * prefix, version, unsynchronisation);
+      assert_eq!(once, twice, "{version:?}, {unsynchronisation}");
+      match version {
+        Id3v2Version::V3 => {
+          assert!(
+            more > runs + runs / 2,
+            "{version:?}: {runs} runs, then {more}"
+          );
+        }
+        Id3v2Version::V4 => assert_eq!((runs, more), (3, 3)),
+      }
+    }
+  }
+
+  /// **I11 — what FFmpeg reads otherwise is reported, each kind at its
+  /// first frame.** A text frame whose first value is empty, and is no
+  /// `TXXX`; a list; a genre that opens with a number it is more than —
+  /// as FFmpeg's two `sscanf` read it, a sign and white space included —
+  /// at top level, then in chapters. A number alone, and a `TXXX` of an
+  /// empty value, are read as written, and not reported.
+  #[test]
+  fn i11_what_ffmpeg_reads_otherwise_is_reported() {
+    for (value, renamed) in [
+      ("80s Pop", true),
+      ("(4)Eurodisco", true),
+      ("(17", true),
+      (" 17", true),
+      ("+5 x", true),
+      ("-0", true),
+      ("191x", true),
+      ("17", false),
+      ("(17)", false),
+      ("017", false),
+      ("192x", false),
+      ("-1x", false),
+      ("Rock", false),
+      ("", false),
+      ("( 4)", true),
+      ("99999999999999999999x", false),
+    ] {
+      assert_eq!(genre_renamed(value), renamed, "{value:?}");
+    }
+
+    let report = |tag: Id3v2<'_>| {
+      let mut report = Report::new();
+      tag.misread(&mut report);
+      report
+    };
+    let list = ["a", "b"];
+    let text = [
+      TextFrame::user("k", ""),
+      TextFrame::new(FrameId::TCON, "17"),
+      TextFrame::new(FrameId::TALB, "x"),
+      TextFrame::new(FrameId::TIT2, ""),
+      TextFrame::list(FrameId::TPE1, &list),
+      TextFrame::new(FrameId::TPE2, ""),
+    ];
+    let genre = [TextFrame::new(FrameId::TCON, "80s Pop")];
+    let chapters = [Chapter::new(0, 1, &genre)];
+    let tag = Id3v2::new().with_text(&text).with_chapters(&chapters);
+    assert_eq!(
+      report(tag).uncarried(),
+      [
+        Uncarried::Id3v2EmptyText { at: Place::Text(3) },
+        Uncarried::Id3v2ValuesUnread { at: Place::Text(4) },
+        Uncarried::Id3v2GenreRenamed {
+          at: Place::ChapterText {
+            chapter: 0,
+            frame: 0
+          }
+        },
+      ]
+    );
+    assert!(tag.gives_text());
+    assert!(report(Id3v2::new().with_text(&text[..3])).is_empty());
+    // Text FFmpeg drops is none to it.
+    assert!(!Id3v2::new().with_text(&text[3..4]).gives_text());
+    assert!(Id3v2::new().with_text(&text[..1]).gives_text());
+    assert!(!Id3v2::new().with_chapters(&chapters).gives_text());
   }
 }

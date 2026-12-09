@@ -492,15 +492,19 @@ proptest! {
 }
 
 /// **W4 — a stream of a hundred thousand frames is written in the memory
-/// of one.** The writer and the head are of a fixed size, under 8 KiB
+/// of one.** The writer and the head are of a fixed size, under 8.5 KiB
 /// together, whatever the stream's length; and a long stream's table of
 /// contents is still FFmpeg's, the bag halved eight times over.
 #[test]
 fn w4_a_long_stream_is_written_in_constant_memory() {
-  assert!(size_of::<Writer>() <= 7 * 1024, "{}", size_of::<Writer>());
+  assert!(
+    size_of::<Writer>() <= 7 * 1024 + 512,
+    "{}",
+    size_of::<Writer>()
+  );
   assert!(size_of::<Head<'_>>() <= 1024, "{}", size_of::<Head<'_>>());
   assert!(
-    size_of::<mpegoat::Finished>() <= 3 * 1024 + 512,
+    size_of::<mpegoat::Finished>() <= 4 * 1024 + 512,
     "{}",
     size_of::<mpegoat::Finished>()
   );
@@ -838,9 +842,12 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
     (&plain, &[], V3, true, 0, false, false),
     (&plain, &ending, V3, true, 0, false, true),
     (&plain, &ending, V3, true, 10, false, true),
-    (&marked, &[], V4, true, 0, false, true),
-    // Version 2.4 marks every frame, a zero in it or none.
-    (&plain, &[], V4, true, 0, false, true),
+    // Version 2.4 marks a frame where a zero goes into it alone (ID3v2.4
+    // structure §6.1): its UTF-8 holds no `0xFF`, so no text frame is,
+    // and a picture that ends on one is.
+    (&marked, &[], V4, true, 0, false, false),
+    (&plain, &[], V4, true, 0, false, false),
+    (&plain, &ending, V4, true, 0, false, true),
   ] {
     let what = format!(
       "{:?} and {} pictures in {version:?}, unsynchronised: {on}, padding: {padding}",
@@ -870,6 +877,12 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
       // Flagged where a zero went in; and where none did, the tag that
       // never asked for the scheme, byte for byte.
       assert_eq!(with[5] == 0x80, changed, "{what}");
+      if !changed {
+        assert!(with == without, "{what}");
+      }
+    } else {
+      // Flagged where every frame is marked: here the title never is.
+      assert_eq!(with[5], 0, "{what}");
       if !changed {
         assert!(with == without, "{what}");
       }
@@ -967,24 +980,31 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 
 /// **W10 — the fullest report a stream can have holds every line of it.**
 /// No stream has all the report's lines: a Xing frame's absence, which
-/// leaves out five things, is what the two lines of what a Xing frame
-/// holds and readers drop cannot be beside; and a layer I or II stream,
-/// which leaves out both tags, judges neither. The most is 17 — a sink
-/// that cannot seek under a named encoder, a delay and a replay gain, an
-/// unsynchronised version 2.3 tag, and every ID3v1 field both cut and
-/// respelled — and the report holds every one of them, in the order they
-/// were found, none dropped.
+/// leaves out five things, is what the lines of what a Xing frame holds
+/// and readers drop cannot be beside; a version 2.3 tag, which the scheme
+/// misreads, holds no list; and a layer I or II stream, which leaves out
+/// both tags, judges neither. The most is 26 — a sink that cannot seek
+/// under a named encoder, a delay and a replay gain, one free format
+/// frame, an unsynchronised version 2.3 tag with an empty text and a
+/// genre that opens with a number, and every ID3v1 field cut, respelled
+/// and misread — and the report holds every one of them, in the order
+/// they were found, none dropped.
 #[test]
 fn w10_the_fullest_report_holds_every_line() {
-  use mpegoat::{Id3v1Field, Id3v2Version};
+  use mpegoat::{Id3v1Field, Id3v2Version, Place};
 
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
-  let frames: Vec<Vec<u8>> = (0..3).map(|index| filled(first, index)).collect();
+  let frame = free_frame(first, 500, false, 1);
   // UTF-16 with its byte order mark, `FF FE`: unsynchronisation puts a
-  // zero in.
-  let text = [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte")];
-  // 31 characters, none of them ISO-8859-1's; and five for the year.
-  let long = "—".repeat(31);
+  // zero in, and FFmpeg misreads the tag, so it reads the ID3v1 tag.
+  let text = [
+    TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte"),
+    TextFrame::new(FrameId::TALB, ""),
+    TextFrame::new(FrameId::TCON, "80s Pop"),
+  ];
+  // 31 characters: the first ISO-8859-1's and past ASCII, the rest none
+  // of ISO-8859-1's; and five for the year.
+  let long = format!("é{}", "—".repeat(30));
   let options = Options::new(Layer::III)
     .with_sink(Sink::Unseekable)
     .with_encoder(Encoder::new(b"LAME3.100").unwrap())
@@ -999,14 +1019,18 @@ fn w10_the_fullest_report_holds_every_line() {
         .with_title(&long)
         .with_artist(&long)
         .with_album(&long)
-        .with_year("二〇二六年")
+        .with_year("é二〇二六")
         .with_comment(&long),
     );
-  let (_, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+  let (_, finished) = write(&options, [&frame[..]], |writer| {
     writer.set_gapless(Gapless::new(576, 1000).unwrap());
     writer.set_replay_gain(ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap()));
   });
-  let mut every = vec![Uncarried::Id3v2Unsynchronised];
+  let mut every = vec![
+    Uncarried::Id3v2Unsynchronised,
+    Uncarried::Id3v2EmptyText { at: Place::Text(1) },
+    Uncarried::Id3v2GenreRenamed { at: Place::Text(2) },
+  ];
   for field in [
     Id3v1Field::Title,
     Id3v1Field::Artist,
@@ -1016,19 +1040,22 @@ fn w10_the_fullest_report_holds_every_line() {
   ] {
     every.push(Uncarried::Id3v1Cut { field });
     every.push(Uncarried::Id3v1Respelled { field });
+    every.push(Uncarried::Id3v1Misread { field });
   }
   every.extend([
     Uncarried::FrameCount,
     Uncarried::SeekTable,
     Uncarried::AudioChecksum,
     Uncarried::Encoder,
+    Uncarried::FreeFormat,
     Uncarried::Gapless {
       delay: 576,
       padding: 1000,
     },
     Uncarried::ReplayGain,
+    Uncarried::ShortStream { frames: 1 },
   ]);
-  assert_eq!(every.len(), 17);
+  assert_eq!(every.len(), 26);
   assert_eq!(finished.report().uncarried(), every);
 }
 

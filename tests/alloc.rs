@@ -139,7 +139,7 @@ fn m1_the_writer_allocates_nothing() {
   );
   let titles = [
     [TextFrame::new(FrameId::TIT2, "Opening")],
-    [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte 𝄞")],
+    [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte ♫")],
   ];
   let chapters = [
     Chapter::new(0, 1000, &titles[0]),
@@ -147,7 +147,7 @@ fn m1_the_writer_allocates_nothing() {
   ];
   let text = [
     TextFrame::new(FrameId::TIT2, "No memory"),
-    TextFrame::new(FrameId::TPE1, "Motörhead ☃ 𝄞"),
+    TextFrame::new(FrameId::TPE1, "Motörhead ☃ \u{FFFD}"),
     TextFrame::user("mood", "café \u{FFE0}"),
   ];
   let pictures = [Picture::new("image/jpeg", &picture)

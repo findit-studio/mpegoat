@@ -22,7 +22,19 @@
 //! wherever that falls in a character (`id3v1_create_tag`,
 //! `libavformat/mp3enc.c` 42–93 in FFmpeg 9.0.1; "ID3v1 tags are written
 //! in UTF-8 which may not be supported by most software", 513). For text
-//! within ASCII the two write the same bytes.
+//! within ASCII the two write the same bytes. FFmpeg's muxer also writes
+//! no tag where it has no field to put in it (`id3v1_create_tag(...) >
+//! 0`, `mp3enc.c` 485); here [`Id3v1::new`] asked for is written, its
+//! fields empty and its genre none — the caller asked for the tag.
+//!
+//! **FFmpeg's reader reads a field past ASCII otherwise.** It copies a
+//! field's bytes into its UTF-8 metadata as they are, so `Déjà vu`
+//! written as ISO-8859-1 reads as `D�j� vu`, and it drops the spaces a
+//! field ends with (`get_string`, `libavformat/id3v1.c` 221–248). It
+//! reads the ID3v1 tag only where the ID3v2 tag gives it no text
+//! (`mp3dec.c` 401–402), and there a field it reads otherwise is
+//! reported by name ([`Uncarried::Id3v1Misread`]). The bytes stay the
+//! format's: ExifTool reads them as written.
 
 use core::num::NonZeroU8;
 
@@ -142,8 +154,10 @@ impl<'a> Id3v1<'a> {
     self
   }
 
-  /// The tag's 128 bytes, each field's loss added to `report`.
-  pub(crate) fn encode(&self, report: &mut Report) -> [u8; ID3V1_LEN] {
+  /// The tag's 128 bytes, each field's loss added to `report` — and,
+  /// where `ffmpeg_reads` it, as FFmpeg does where the ID3v2 tag gives it
+  /// no text, what FFmpeg reads otherwise.
+  pub(crate) fn encode(&self, report: &mut Report, ffmpeg_reads: bool) -> [u8; ID3V1_LEN] {
     let mut tag = [0u8; ID3V1_LEN];
     tag[..3].copy_from_slice(b"TAG");
     let comment_len = if self.track.is_some() { 28 } else { 30 };
@@ -155,12 +169,16 @@ impl<'a> Id3v1<'a> {
       (Id3v1Field::Comment, self.comment, 97, comment_len),
     ];
     for (field, text, at, len) in fields {
-      let (cut, respelled) = latin1(&mut tag[at..at + len], text);
+      let place = &mut tag[at..at + len];
+      let (cut, respelled) = latin1(place, text);
       if cut {
         report.push(Uncarried::Id3v1Cut { field });
       }
       if respelled {
         report.push(Uncarried::Id3v1Respelled { field });
+      }
+      if ffmpeg_reads && misread(place) {
+        report.push(Uncarried::Id3v1Misread { field });
       }
     }
     if let Some(track) = self.track {
@@ -191,6 +209,20 @@ fn latin1(field: &mut [u8], text: &str) -> (bool, bool) {
     };
   }
   (chars.next().is_some(), respelled)
+}
+
+/// Whether FFmpeg reads the field `place` otherwise than it is written:
+/// it copies the bytes to the first zero into its UTF-8 metadata as they
+/// are, and drops the spaces they end with (`get_string`,
+/// `libavformat/id3v1.c` 221–248 in FFmpeg 9.0.1) — so a byte past ASCII,
+/// or a last byte that is a space, is read otherwise.
+fn misread(place: &[u8]) -> bool {
+  let end = place
+    .iter()
+    .position(|&byte| byte == 0)
+    .unwrap_or(place.len());
+  let written = &place[..end];
+  !written.is_ascii() || written.last() == Some(&b' ')
 }
 
 #[cfg(test)]
@@ -230,12 +262,14 @@ mod tests {
     /// for none; and the report lists a field as cut exactly where its
     /// text had more characters than its place, and as respelled exactly
     /// where one of those written was not ISO-8859-1's — in the fields'
-    /// order.
+    /// order; and, where FFmpeg reads the tag, as misread exactly where
+    /// a byte written is past ASCII or the last is a space.
     #[test]
     fn t3_every_tag_is_its_fields_and_its_losses(
       texts in proptest::array::uniform5(text()),
       track in proptest::option::of(1u8..=255),
       genre in proptest::option::of(any::<u8>()),
+      ffmpeg_reads in any::<bool>(),
     ) {
       let mut tag = Id3v1::new()
         .with_title(&texts[0])
@@ -250,7 +284,7 @@ mod tests {
         tag = tag.with_genre(genre);
       }
       let mut report = Report::new();
-      let bytes = tag.encode(&mut report);
+      let bytes = tag.encode(&mut report, ffmpeg_reads);
 
       prop_assert_eq!(&bytes[..3], b"TAG");
       let places = [
@@ -280,6 +314,9 @@ mod tests {
         if written.iter().any(|&char| !(1..=0xFF).contains(&(char as u32))) {
           losses.push(Uncarried::Id3v1Respelled { field });
         }
+        if ffmpeg_reads && (expected.iter().any(|&byte| byte >= 0x80) || expected.last() == Some(&b' ')) {
+          losses.push(Uncarried::Id3v1Misread { field });
+        }
       }
       prop_assert_eq!(report.uncarried(), &losses[..]);
       match track {
@@ -304,7 +341,7 @@ mod tests {
       .with_year("2026")
       .with_comment("Comment")
       .with_genre(17)
-      .encode(&mut report);
+      .encode(&mut report, false);
     assert!(report.is_empty(), "{report:?}");
     assert_eq!(&tag[..3], b"TAG");
     assert_eq!(&tag[3..8], b"Title");
@@ -322,7 +359,7 @@ mod tests {
     // A field of exactly its width is whole.
     let thirty = "123456789012345678901234567890";
     let mut report = Report::new();
-    let tag = Id3v1::new().with_title(thirty).encode(&mut report);
+    let tag = Id3v1::new().with_title(thirty).encode(&mut report, true);
     assert!(report.is_empty());
     assert_eq!(&tag[3..33], thirty.as_bytes());
     assert_eq!(tag[127], 0xFF, "no genre");
@@ -339,7 +376,7 @@ mod tests {
       .with_year("2026-12-09")
       .with_comment("12345678901234567890123456789")
       .with_track(NonZeroU8::new(7).unwrap())
-      .encode(&mut report);
+      .encode(&mut report, true);
     assert_eq!(
       report.uncarried(),
       [
@@ -367,5 +404,45 @@ mod tests {
     // ID3v1.1: 28 bytes of comment, a zero, the track.
     assert_eq!(&tag[97..125], b"1234567890123456789012345678");
     assert_eq!(tag[125..127], [0, 7]);
+  }
+
+  /// **T4 — a field FFmpeg reads otherwise is reported by its name, where
+  /// FFmpeg reads the tag.** A character past ASCII — written as its one
+  /// ISO-8859-1 byte, which FFmpeg's UTF-8 metadata holds as no character
+  /// — and spaces at a field's end, which FFmpeg drops, a field of spaces
+  /// alone with them; not a space within, nor a field FFmpeg does not
+  /// read as the ID3v2 tag gives it text.
+  #[test]
+  fn t4_a_field_ffmpeg_reads_otherwise_is_reported_by_its_name() {
+    let tag = Id3v1::new()
+      .with_title("Déjà vu")
+      .with_artist("hello  ")
+      .with_album("ÿ")
+      .with_year("    ")
+      .with_comment("two words");
+    let mut report = Report::new();
+    let bytes = tag.encode(&mut report, true);
+    assert_eq!(&bytes[3..10], b"D\xE9j\xE0 vu");
+    assert_eq!(&bytes[33..40], b"hello  ");
+    assert_eq!(
+      report.uncarried(),
+      [
+        Uncarried::Id3v1Misread {
+          field: Id3v1Field::Title
+        },
+        Uncarried::Id3v1Misread {
+          field: Id3v1Field::Artist
+        },
+        Uncarried::Id3v1Misread {
+          field: Id3v1Field::Album
+        },
+        Uncarried::Id3v1Misread {
+          field: Id3v1Field::Year
+        },
+      ]
+    );
+    let mut report = Report::new();
+    assert_eq!(tag.encode(&mut report, false), bytes);
+    assert!(report.is_empty(), "{report:?}");
   }
 }

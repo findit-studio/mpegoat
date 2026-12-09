@@ -17,12 +17,13 @@ mod support;
 use std::num::NonZeroU8;
 
 use mpegoat::{
-  ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, Sink, TextFrame, Uncarried, Version,
+  ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Refusal,
+  Id3v2Version, Layer, Options, Picture, PictureType, Place, Sink, TextFrame, Uncarried, Version,
 };
 use serde_json::Value;
 use support::{
-  ChapterSizes, Corpus, OwnedTag, Parsed, SOURCES, Source, Xing, crc16, header, silent, write,
+  ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, SOURCES, Source, Xing, crc16, header, silent,
+  write,
 };
 
 /// A number FFprobe prints, as a number or as a string of one.
@@ -152,8 +153,11 @@ const METADATA: &[&str] = &[
   "-metadata",
   "comment=by hand",
   "-metadata",
-  "mood=café ☃ 𝄞",
+  MOOD,
 ];
+
+/// The user-defined frame of [`METADATA`]: past ASCII, and past U+FFFF.
+const MOOD: &str = "mood=café ☃ 𝄞";
 
 /// The ID3v1 tag of [`METADATA`], as this crate states it. `Electronic`
 /// is genre 52.
@@ -232,7 +236,14 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 ///    encodings and the same padding; FFmpeg's is longer by the
 ///    terminator it writes after each text frame's last string
 ///    (`id3v2enc.c` 62–72), which the format ends with the frame
-///    ([`mpegoat::id3v2`]).
+///    ([`mpegoat::id3v2`]). Every other byte of the two tags is the same —
+///    the encoding bytes, the byte order marks, the flags — compared as
+///    bytes, the terminators taken off FFmpeg's and nothing else;
+/// 3. **a character past U+FFFF in a version 2.3 tag.** FFmpeg writes it
+///    as UTF-16's surrogate pair (`id3v2enc.c` 75–79), two code units a
+///    reader of version 2.3's UCS-2 (ID3v2.3 §3.3) does not make it of;
+///    this crate refuses the tag by name ([`Id3v2Refusal::Supplementary`]),
+///    and the comparison is of the same metadata without it.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
@@ -241,6 +252,34 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
     for version in ["3", "4"] {
       let mut more = METADATA.to_vec();
       more.extend_from_slice(&["-id3v2_version", version, "-write_id3v1", "1"]);
+      if version == "3" {
+        // Difference 3: FFmpeg's surrogate pair, refused here by name.
+        let theirs = corpus.reference(source, "reference.mp3", &more);
+        let id3v2 = Parsed::read(&theirs).id3v2;
+        assert!(
+          id3v2
+            .windows(4)
+            .any(|units| units == [0x34, 0xD8, 0x1E, 0xDD]),
+          "FFmpeg writes U+1D11E as its surrogate pair"
+        );
+        let tag = OwnedTag::read(id3v2, ChapterSizes::Plain);
+        let mood = tag
+          .frames
+          .iter()
+          .position(|frame| matches!(frame, OwnedFrame::Text { description: Some(key), .. } if key == "mood"))
+          .expect("the mood");
+        assert_eq!(
+          tag.with(|tag| tag.encode().map(|head| head.len()).unwrap_err()),
+          Id3v2Refusal::Supplementary {
+            at: Place::Text(mood)
+          }
+        );
+        for arg in &mut more {
+          if *arg == MOOD {
+            *arg = "mood=café ☃";
+          }
+        }
+      }
       let theirs = corpus.reference(source, "reference.mp3", &more);
       let reference = Parsed::read(&theirs);
       let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
@@ -589,6 +628,11 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       Id3v2Version::V3 => FrameId::TYER,
       Id3v2Version::V4 => FrameId::TDRC,
     };
+    // Version 2.3's UCS-2 holds nothing past U+FFFF.
+    let mood = match version {
+      Id3v2Version::V3 => "café ☃ \u{FFFD}",
+      Id3v2Version::V4 => "café ☃ 𝄞",
+    };
     let text = [
       TextFrame::new(FrameId::TIT2, "Chirp ÿ\u{FFE0}"),
       TextFrame::new(FrameId::TPE1, "The Sweeps"),
@@ -596,7 +640,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       TextFrame::new(year, "2026"),
       TextFrame::new(FrameId::TRCK, "3/12"),
       TextFrame::new(FrameId::TCON, "Electronic"),
-      TextFrame::user("mood", "café ☃ 𝄞"),
+      TextFrame::user("mood", mood),
     ];
     let tag = Id3v2::new()
       .with_version(version)
@@ -640,7 +684,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       ("date", "2026"),
       ("track", "3/12"),
       ("genre", "Electronic"),
-      ("mood", "café ☃ 𝄞"),
+      ("mood", mood),
     ] {
       assert_eq!(tags[name], value, "{what}: {name}");
     }

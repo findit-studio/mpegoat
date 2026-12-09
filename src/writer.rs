@@ -98,12 +98,13 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 7 KiB, a [`Head`] about 600 bytes, and neither
+//! A [`Writer`] is about 7.5 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 7 KiB,
-//! 2880 bytes are the Xing frame: the longest a free format stream's may
-//! be, twice a stated bit rate's. Nothing here allocates, so no
+//! are the caller's own, borrowed until the head is written. Of the 7.5
+//! KiB, 2880 bytes are the Xing frame — the longest a free format
+//! stream's may be, twice a stated bit rate's — and about 1 KiB the
+//! report, which holds every line it can have. Nothing here allocates, so no
 //! allocation can fail.
 
 use core::fmt;
@@ -600,13 +601,19 @@ impl Writer {
     let mut report = Report::new();
     // Layer I and II streams are frames alone.
     let tagged = matches!(options.layer, Layer::III);
+    // Whether FFmpeg takes text from the ID3v2 tag, and so does not read
+    // the ID3v1 tag.
+    let mut v2_text = false;
     let head = match options.id3v2 {
       Some(tag) if tagged => {
         let head = tag.encode()?;
         // Written as the format has it, and misread by FFmpeg: named.
-        if tag.unsync_misread() {
+        let misread = tag.unsync_misread();
+        if misread {
           report.push(Uncarried::Id3v2Unsynchronised);
         }
+        tag.misread(&mut report);
+        v2_text = !misread && tag.gives_text();
         head
       }
       Some(_) => {
@@ -616,7 +623,7 @@ impl Writer {
       None => Head::none(),
     };
     let id3v1 = match options.id3v1 {
-      Some(tag) if tagged => Some(tag.encode(&mut report)),
+      Some(tag) if tagged => Some(tag.encode(&mut report, !v2_text)),
       Some(_) => {
         report.push(Uncarried::Id3v1);
         None

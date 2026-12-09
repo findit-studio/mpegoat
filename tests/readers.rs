@@ -14,7 +14,7 @@ use std::{io::Cursor, num::NonZeroU8};
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v1Field, Id3v2,
-  Id3v2Version, Layer, Options, Picture, PictureType, TextFrame, Uncarried, Version,
+  Id3v2Version, Layer, Options, Picture, PictureType, Place, TextFrame, Uncarried, Version,
 };
 use support::{Corpus, Parsed, SOURCES, filled, header, silent, write};
 use symphonia::core::{
@@ -360,34 +360,59 @@ fn name(id: FrameId) -> String {
 }
 
 /// What the `id3` crate read of a text frame: its identifier and text,
-/// or `TXXX`, its description and its value.
+/// or `TXXX`, its description and its value — a list's values with a NUL
+/// between each two, and `TMCL`'s and `TIPL`'s pairs so too.
 fn texts(frames: &[id3::Frame]) -> Vec<(String, Option<String>, String)> {
   frames
     .iter()
     .filter(|frame| frame.id().starts_with('T'))
-    .map(|frame| match frame.content().extended_text() {
-      Some(user) => (
-        frame.id().to_owned(),
-        Some(user.description.clone()),
-        user.value.clone(),
-      ),
-      None => (
-        frame.id().to_owned(),
-        None,
-        frame.content().text().expect("a text frame").to_owned(),
-      ),
+    .map(|frame| {
+      let content = frame.content();
+      match (content.extended_text(), content.involved_people_list()) {
+        (Some(user), _) => (
+          frame.id().to_owned(),
+          Some(user.description.clone()),
+          user.value.clone(),
+        ),
+        (None, Some(people)) => (
+          frame.id().to_owned(),
+          None,
+          people
+            .items
+            .iter()
+            .flat_map(|item| [item.involvement.as_str(), item.involvee.as_str()])
+            .collect::<Vec<&str>>()
+            .join("\0"),
+        ),
+        (None, None) => (
+          frame.id().to_owned(),
+          None,
+          content
+            .text_values()
+            .expect("a text frame")
+            .collect::<Vec<&str>>()
+            .join("\0"),
+        ),
+      }
     })
     .collect()
+}
+
+/// A text frame's values as [`texts`] has them.
+fn values(frame: &TextFrame<'_>) -> String {
+  frame.values().join("\0")
 }
 
 /// **R4 — an independent reader reads back every frame of the tag, in
 /// either version, unsynchronised or not.** The `id3` crate reads the
 /// text frames with their strings — ASCII, ISO-8859-1's range, the rest
-/// of the basic plane and past it, and the characters whose UTF-16 holds
-/// an `0xFF` — the user-defined frames, the pictures with their MIME
-/// type, type, description and bytes, the table of contents — top-level,
-/// ordered, listing every chapter — and each chapter with its span and
-/// its own frames. A version 2.3 tag unsynchronised whole, which
+/// of the basic plane, past it in version 2.4, whose UTF-8 holds it, and
+/// the characters whose UTF-16 holds an `0xFF` — version 2.4's lists,
+/// each value, and `TMCL`'s pairs, the user-defined frames, the pictures
+/// with their MIME type, type, description and bytes, the table of
+/// contents — top-level, ordered, listing every chapter — and each
+/// chapter with its span and its own frames. The report names what
+/// FFmpeg reads otherwise: the empty text and the lists. A version 2.3 tag unsynchronised whole, which
 /// FFmpeg's reader does not read as the format says (law F4), is read
 /// here. And the frames behind the tag are all found: the tag's size is
 /// the size it states.
@@ -403,13 +428,8 @@ fn r4_an_independent_reader_reads_back_the_tag() {
     })
     .collect();
   let png = [0x89, b'P', b'N', b'G', 0xFF, 0xFF, 0x00, 0xFF];
-  let strings = [
-    "plain",
-    "café au lait ÿ",
-    "\u{FFE0}\u{E0FF}\u{FF00} — snowman ☃",
-    "past the basic plane: 𝄞 🎵",
-    "",
-  ];
+  let artists = ["Alice", "Bob ÿ"];
+  let musicians = ["piano", "Alice", "drums", "Bob"];
   let made = frames(
     Version::Mpeg1,
     Layer::III,
@@ -419,12 +439,23 @@ fn r4_an_independent_reader_reads_back_the_tag() {
     40,
   );
   for version in [Id3v2Version::V3, Id3v2Version::V4] {
+    // Version 2.3's UCS-2 has no character past U+FFFF.
+    let strings = [
+      "plain",
+      "café au lait ÿ",
+      "\u{FFE0}\u{E0FF}\u{FF00} — snowman ☃",
+      match version {
+        Id3v2Version::V3 => "the basic plane's last: \u{FFFD} \u{FFFF}",
+        Id3v2Version::V4 => "past the basic plane: 𝄞 🎵",
+      },
+      "",
+    ];
     for unsynchronisation in [false, true] {
       let year = match version {
         Id3v2Version::V3 => FrameId::TYER,
         Id3v2Version::V4 => FrameId::TDRC,
       };
-      let text = [
+      let mut text = vec![
         TextFrame::new(FrameId::TIT2, strings[0]),
         TextFrame::new(FrameId::TPE1, strings[1]),
         TextFrame::new(FrameId::TALB, strings[2]),
@@ -435,6 +466,14 @@ fn r4_an_independent_reader_reads_back_the_tag() {
         TextFrame::user(strings[2], strings[3]),
         TextFrame::user("", "no description"),
       ];
+      // Version 2.4's lists.
+      if version == Id3v2Version::V4 {
+        text.extend([
+          TextFrame::list(FrameId::TPE2, &artists),
+          TextFrame::list(FrameId::new(*b"TMCL"), &musicians),
+          TextFrame::user_list("artists", &artists),
+        ]);
+      }
       let pictures = [
         Picture::new("image/jpeg", &jpeg)
           .with_kind(PictureType::FrontCover)
@@ -470,15 +509,17 @@ fn r4_an_independent_reader_reads_back_the_tag() {
       // A version 2.3 tag the scheme changed is one FFmpeg misreads, and the
       // report names it (W8). This reader is not FFmpeg: it reads the tag
       // as it is written, which is what holds the bytes to the format.
+      // FFmpeg and mutagen read the empty `TPUB` as no frame, and FFmpeg
+      // a list's first value alone: named.
+      let mut expected = Vec::new();
       if matches!(version, Id3v2Version::V3) && unsynchronisation {
-        assert_eq!(
-          finished.report().uncarried(),
-          [Uncarried::Id3v2Unsynchronised],
-          "{what}"
-        );
-      } else {
-        assert!(finished.report().is_empty(), "{what}");
+        expected.push(Uncarried::Id3v2Unsynchronised);
       }
+      expected.push(Uncarried::Id3v2EmptyText { at: Place::Text(4) });
+      if matches!(version, Id3v2Version::V4) {
+        expected.push(Uncarried::Id3v2ValuesUnread { at: Place::Text(9) });
+      }
+      assert_eq!(finished.report().uncarried(), expected, "{what}");
 
       let read = id3::Tag::read_from2(Cursor::new(&stream))
         .unwrap_or_else(|error| panic!("{what}: the id3 crate does not read the tag: {error}"));
@@ -503,7 +544,7 @@ fn r4_an_independent_reader_reads_back_the_tag() {
           (
             name(frame.id()),
             frame.description().map(str::to_owned),
-            frame.text().to_owned(),
+            values(frame),
           )
         })
         .collect();
@@ -546,7 +587,7 @@ fn r4_an_independent_reader_reads_back_the_tag() {
         let expected: Vec<(String, Option<String>, String)> = ours
           .text()
           .iter()
-          .map(|frame| (name(frame.id()), None, frame.text().to_owned()))
+          .map(|frame| (name(frame.id()), None, values(frame)))
           .collect();
         assert_eq!(texts(&theirs.frames), expected, "{what}: chapter {index}");
       }
@@ -567,7 +608,8 @@ fn r4_an_independent_reader_reads_back_the_tag() {
 /// it was stated, ISO-8859-1's characters among them, with the track and
 /// the genre; a field longer than its place is read cut where it was cut,
 /// a character outside ISO-8859-1 as the `?` it was written as, and the
-/// report names both by the field.
+/// report names both by the field — and, as no ID3v2 tag gives FFmpeg
+/// text, each field FFmpeg reads otherwise: one past ASCII (law F8).
 #[test]
 fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
   let made = frames(Version::Mpeg1, Layer::III, 0, ChannelMode::Stereo, &[9], 30);
@@ -591,7 +633,17 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
       .with_track(NonZeroU8::new(7).unwrap())
       .with_genre(17),
   );
-  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::Id3v1Misread {
+        field: Id3v1Field::Title
+      },
+      Uncarried::Id3v1Misread {
+        field: Id3v1Field::Artist
+      },
+    ]
+  );
   assert_eq!(tag.title, "Déjà vu");
   assert_eq!(tag.artist, "Motörhead ÿ");
   assert_eq!(tag.album, "exactly thirty bytes long, yes");
@@ -625,6 +677,9 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
         field: Id3v1Field::Title
       },
       Uncarried::Id3v1Respelled {
+        field: Id3v1Field::Artist
+      },
+      Uncarried::Id3v1Misread {
         field: Id3v1Field::Artist
       },
       Uncarried::Id3v1Cut {

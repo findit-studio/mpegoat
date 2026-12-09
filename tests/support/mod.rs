@@ -214,7 +214,7 @@ impl<'a> Parsed<'a> {
 }
 
 /// Twenty-eight bits of four bytes of seven.
-fn unsafe_size(bytes: &[u8]) -> usize {
+pub fn unsafe_size(bytes: &[u8]) -> usize {
   bytes.iter().fold(0, |size, &byte| {
     assert!(byte < 0x80, "a synchsafe size has no high bit");
     (size << 7) | byte as usize

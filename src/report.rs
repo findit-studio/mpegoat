@@ -15,12 +15,21 @@
 //! | [`Uncarried::Encoder`] | at open; at `finish` | at open the same, where an encoder was named, or a layer I or II stream, which has no place for it; at `finish` a stream of no frame, whose Xing frame was never reserved |
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
+//! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that opens with a number |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
+//! | [`Uncarried::Id3v1Misread`] | at open | an ID3v1 field past ASCII, or ending in a space, which FFmpeg reads otherwise where the ID3v2 tag gives it no text |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
 //! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
 //! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a stream of fewer than 1984 bytes before an ID3v1 tag, which FFmpeg takes for a concatenated file |
+//! | [`Uncarried::GaplessPastStream`] | at `finish` | a delay and padding together past the samples the frames decode to |
+//! | [`Uncarried::PaddingBelowDecoderDelay`] | at `finish` | a padding below the 529 samples a layer III decoder holds back, which no reader trims to |
+//! | [`Uncarried::ReplayGainUnheeded`] | at `finish` | a gain written where mpg123 does not apply it: beside no encoder string, or of no originator |
+//! | [`Uncarried::ShortStream`] | at `finish` | a file of fewer than two frames, of which FFmpeg opens no stream |
+//! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
 
 use core::fmt;
+
+use crate::id3v2::Place;
 
 /// A field of an ID3v1 tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,6 +181,36 @@ pub enum Uncarried {
   /// A zero after the last frame it takes for padding, and reads right;
   /// version 2.4's tag it reads right.
   Id3v2Unsynchronised,
+  /// A text frame, to FFmpeg and mutagen: one whose first value is empty
+  /// and which is no `TXXX` — written, of its encoding byte alone where
+  /// it holds no other value, as the format has it, and read as no frame
+  /// at all (`read_ttag`, `libavformat/id3v2.c` 368–369 in FFmpeg 9.0.1).
+  /// ExifTool and the `id3` crate read the empty string back. The first
+  /// such frame, of the tag's and then its chapters'.
+  Id3v2EmptyText {
+    /// The frame.
+    at: Place,
+  },
+  /// A text frame's values after its first, to FFmpeg: a version 2.4
+  /// list, written as the format has it, of which FFmpeg reads the first
+  /// value alone (`read_ttag`, `libavformat/id3v2.c` 351–374 in FFmpeg
+  /// 9.0.1). mutagen and the `id3` crate read every value. The first such
+  /// frame.
+  Id3v2ValuesUnread {
+    /// The frame.
+    at: Place,
+  },
+  /// A genre, to FFmpeg: a `TCON` whose first value opens with a number
+  /// — `80s Pop`, `(4)Eurodisco` — and is not that number alone, of
+  /// which FFmpeg reads the number and presents ID3v1's genre of that
+  /// index in its place, the rest dropped: `Folk`, `Disco` (`read_ttag`,
+  /// `libavformat/id3v2.c` 356–360 in FFmpeg 9.0.1). A value that is a
+  /// number alone, as `17` or `(17)`, is the format's way to name ID3v1's
+  /// genre (ID3v2.4 §4.2.3), and FFmpeg reads it so. The first such frame.
+  Id3v2GenreRenamed {
+    /// The frame.
+    at: Place,
+  },
   /// The ID3v1 tag the options held: a layer I or II stream is frames
   /// alone.
   Id3v1,
@@ -183,6 +222,19 @@ pub enum Uncarried {
   /// An ID3v1 field holding a character ISO-8859-1 has none for, written
   /// as `?`.
   Id3v1Respelled {
+    /// The field.
+    field: Id3v1Field,
+  },
+  /// An ID3v1 field, to FFmpeg: written in ISO-8859-1 as the format has
+  /// it, and read otherwise. FFmpeg copies a field's bytes into its UTF-8
+  /// metadata as they are, so a character past ASCII reads as a byte that
+  /// is no UTF-8 — `D�j� vu` for `Déjà vu` — and it drops the spaces a
+  /// field ends with, and a field of spaces alone (`get_string`,
+  /// `libavformat/id3v1.c` 221–248 in FFmpeg 9.0.1). It reads the ID3v1
+  /// tag only where the ID3v2 tag gives it no text (`mp3_read_header`,
+  /// `libavformat/mp3dec.c` 401–402), and only then is this reported.
+  /// ExifTool reads the field as written.
+  Id3v1Misread {
     /// The field.
     field: Id3v1Field,
   },
@@ -245,11 +297,29 @@ impl fmt::Display for Uncarried {
         "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \
          unsynchronisation in it, which FFmpeg's reader misreads",
       ),
+      Self::Id3v2EmptyText { at } => write!(
+        f,
+        "{at} of the ID3v2 tag, to FFmpeg and mutagen: its first value is empty, and read as \
+         no frame"
+      ),
+      Self::Id3v2ValuesUnread { at } => write!(
+        f,
+        "the values after the first of {at} of the ID3v2 tag, to FFmpeg, which reads the first"
+      ),
+      Self::Id3v2GenreRenamed { at } => write!(
+        f,
+        "the genre of {at} of the ID3v2 tag, to FFmpeg: it opens with a number, which FFmpeg \
+         reads as ID3v1's genre of that index"
+      ),
       Self::Id3v1 => f.write_str("the ID3v1 tag"),
       Self::Id3v1Cut { field } => write!(f, "the end of the ID3v1 {field}"),
       Self::Id3v1Respelled { field } => {
         write!(f, "the ID3v1 {field}'s characters outside ISO-8859-1")
       }
+      Self::Id3v1Misread { field } => write!(
+        f,
+        "the ID3v1 {field}, to FFmpeg: its characters past ASCII, or the spaces it ends with"
+      ),
     }
   }
 }
@@ -269,12 +339,16 @@ pub struct Report {
 
 impl Report {
   /// The most lines a report holds, which is every line there is, each
-  /// once: the Xing frame's three, the encoder, the gapless fields not
-  /// carried and not heeded, the count not heeded, the replay gain, the
-  /// ID3v2 tag not carried and misread, the ID3v1 tag, and each of
-  /// ID3v1's five fields cut and respelled. No stream has them all at
-  /// once: some exclude others, and the most one stream has is 17.
-  const LINES: usize = 21;
+  /// once: the Xing frame's three, the encoder; the gapless fields not
+  /// carried, not heeded and past the stream, the padding below the
+  /// decoder's delay, the count not heeded, the replay gain not carried
+  /// and not heeded, the short stream, free format — thirteen; the ID3v2
+  /// tag not carried, misread, its empty text, its list and its genre;
+  /// the ID3v1 tag, and each of ID3v1's five fields cut, respelled and
+  /// misread. A line of the ID3v2 tag's frames names the first frame of
+  /// its kind alone, so each is held once. No stream has them all at
+  /// once: some exclude others.
+  const LINES: usize = 34;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {
