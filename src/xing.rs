@@ -47,6 +47,7 @@
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
 //! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]) | the same |
+//! | a replay gain's originator | none: the three bits are left zero (436–448) | determined automatically, `011`, as LAME writes it (`VbrTag.c` 713), unless the caller says otherwise ([`Originator`]) | zero is the format's word for a gain not set, and mpg123 so takes it: a gain written FFmpeg's way is one it does not apply |
 //! | a last packet that states no discard | a padding of zero (374) | [`Gapless::from_skip_samples`] is told a discard, and makes a padding of 529 of a discard of zero | a function of two numbers is not told that one of them was missing. FFmpeg, mpg123 and LAME's decoder trim the same either way (`mp3dec.c` 264); Apple's decoder takes the padding as it is written, and decodes 529 samples more of a file that states zero |
 //! | the byte counts past 2³¹ − 1 | signed overflow, undefined (`int32_t size`, 121, 298) | counted in 64 bits, and a frame that would pass the field's 2³² − 1 refused by name | [`FrameRefusal::StreamTooLong`](crate::FrameRefusal::StreamTooLong) |
 //!
@@ -316,37 +317,106 @@ impl Gapless {
   }
 }
 
-/// One replay gain: tenths of a decibel, to ±51.1 dB.
+/// Who set a replay gain: the three bits a gain's field calls its
+/// originator (the Mp3 Info Tag's bytes `$AB`–`$AE`, after the Replay
+/// Gain data format).
+///
+/// **A gain with none is a gain not set.** `000` is the format's word for
+/// it, and mpg123 takes it at its word: a gain written so is one it does
+/// not apply, whatever its decibels. FFmpeg's muxer writes no originator
+/// (`mp3enc.c` 436–448), and its own reader does not look at one
+/// (`mp3dec.c` 228–243); LAME writes `011` for the gain it computes
+/// (`VbrTag.c` 713). A [`Gain`] is [`Originator::Automatic`] unless told
+/// otherwise, so that every reader takes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Originator {
+  /// Not set: `000`. The field as FFmpeg's muxer writes it — and a gain
+  /// that mpg123, reading the field as the format states it, leaves
+  /// unapplied.
+  Unset,
+  /// Set by the artist: `001`.
+  Artist,
+  /// Set by the user: `010`.
+  User,
+  /// Determined automatically, by the Replay Gain model: `011`. What LAME
+  /// writes, and a [`Gain`]'s default.
+  #[default]
+  Automatic,
+  /// Set by a simple RMS average: `100`.
+  RmsAverage,
+}
+
+impl Originator {
+  /// The three bits.
+  pub const fn code(self) -> u8 {
+    match self {
+      Self::Unset => 0,
+      Self::Artist => 1,
+      Self::User => 2,
+      Self::Automatic => 3,
+      Self::RmsAverage => 4,
+    }
+  }
+}
+
+/// One replay gain: tenths of a decibel, to ±51.1 dB, and who set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Gain(i16);
+pub struct Gain {
+  tenths: i16,
+  originator: Originator,
+}
 
 impl Gain {
-  /// A gain of `tenths` tenths of a decibel; refused past ±511
+  /// A gain of `tenths` tenths of a decibel, determined automatically
+  /// ([`Originator::Automatic`]); refused past ±511
   /// ([`LameRefusal::Gain`]).
   pub const fn from_tenths(tenths: i32) -> Result<Self, LameRefusal> {
     if tenths < -511 || tenths > 511 {
       return Err(LameRefusal::Gain { tenths });
     }
-    Ok(Self(tenths as i16))
+    Ok(Self {
+      tenths: tenths as i16,
+      originator: Originator::Automatic,
+    })
   }
 
   /// The gain libavutil states as `microbels` hundred-thousandths of a
   /// decibel (`AVReplayGain`), cut to the tenth toward zero as FFmpeg's
   /// muxer cuts it (`mp3enc.c` 437, 444); refused past ±51.1 dB, where
-  /// FFmpeg writes its low nine bits.
+  /// FFmpeg writes its low nine bits. Determined automatically, as
+  /// [`Gain::from_tenths`]: FFmpeg's muxer writes the field with no
+  /// originator, which [`Originator::Unset`] is for.
   pub const fn from_microbels(microbels: i32) -> Result<Self, LameRefusal> {
     Self::from_tenths(microbels / 10_000)
   }
 
   /// The gain, in tenths of a decibel.
   pub const fn tenths(&self) -> i16 {
-    self.0
+    self.tenths
   }
 
-  /// The field: the gain's size in nine bits, its sign, no originator,
+  /// Who set the gain.
+  pub const fn originator(&self) -> Originator {
+    self.originator
+  }
+
+  /// Sets who set the gain (consuming builder). [`Originator::Unset`]
+  /// makes the field FFmpeg's muxer writes, and a gain mpg123 does not
+  /// apply.
+  #[must_use]
+  pub const fn with_originator(mut self, originator: Originator) -> Self {
+    self.originator = originator;
+    self
+  }
+
+  /// The field: the gain's size in nine bits, its sign, its originator,
   /// and the `name` code — 1 the radio gain, 2 the audiophile.
   const fn field(self, name: u16) -> u16 {
-    (self.0.unsigned_abs() & 0x1FF) | (((self.0 < 0) as u16) << 9) | (name << 13)
+    (self.tenths.unsigned_abs() & 0x1FF)
+      | (((self.tenths < 0) as u16) << 9)
+      | ((self.originator.code() as u16) << 10)
+      | (name << 13)
   }
 }
 
@@ -852,11 +922,32 @@ mod tests {
       Err(LameRefusal::Padding { samples: u32::MAX })
     );
 
+    // The name, the originator — determined automatically, unless told —
+    // the sign and the tenths.
     assert_eq!(
       Gain::from_tenths(-65).unwrap().field(1),
-      0x2000 | 0x200 | 65
+      0x2000 | 0x0C00 | 0x200 | 65
     );
-    assert_eq!(Gain::from_tenths(12).unwrap().field(2), 0x4000 | 12);
+    assert_eq!(
+      Gain::from_tenths(12).unwrap().field(2),
+      0x4000 | 0x0C00 | 12
+    );
+    for (originator, code) in [
+      (Originator::Unset, 0),
+      (Originator::Artist, 1),
+      (Originator::User, 2),
+      (Originator::Automatic, 3),
+      (Originator::RmsAverage, 4),
+    ] {
+      let gain = Gain::from_tenths(-65).unwrap().with_originator(originator);
+      assert_eq!(gain.originator(), originator);
+      assert_eq!(gain.field(1), 0x2000 | (code << 10) | 0x200 | 65);
+      assert_eq!(gain.tenths(), -65);
+    }
+    assert_eq!(
+      Gain::from_microbels(-650_000).unwrap().originator(),
+      Originator::Automatic
+    );
     assert_eq!(Gain::from_microbels(-649_999).unwrap().tenths(), -64);
     assert_eq!(
       Gain::from_tenths(512),
@@ -895,7 +986,11 @@ mod tests {
         replay_gain: ReplayGain::new()
           .with_peak(0x0A0B_0C0D)
           .with_track(Gain::from_tenths(-65).unwrap())
-          .with_album(Gain::from_tenths(31).unwrap()),
+          .with_album(
+            Gain::from_tenths(31)
+              .unwrap()
+              .with_originator(Originator::Unset),
+          ),
         gapless: Gapless::new(576, 1_200).unwrap(),
         audio_crc: 0xBEEF,
       });
@@ -914,7 +1009,12 @@ mod tests {
       assert_eq!(&tag[120..129], b"LAME3.100");
       assert_eq!(tag[129..131], [0; 2]);
       assert_eq!(tag[131..135], [0x0A, 0x0B, 0x0C, 0x0D]);
-      assert_eq!(tag[135..137], (0x2000u16 | 0x200 | 65).to_be_bytes());
+      // The radio gain, determined automatically; the audiophile, with
+      // the originator FFmpeg's muxer writes: none.
+      assert_eq!(
+        tag[135..137],
+        (0x2000u16 | 0x0C00 | 0x200 | 65).to_be_bytes()
+      );
       assert_eq!(tag[137..139], (0x4000u16 | 31).to_be_bytes());
       assert_eq!(tag[139..141], [0; 2]);
       // 576 = 0x240, 1200 = 0x4B0.

@@ -206,9 +206,9 @@ const CODINGS: &[Coding] = &[
 ///
 /// Then the two frames agree in: the tag's place and identifier (`Info`
 /// at a constant bit rate, `Xing` otherwise), the flags, the frames, the
-/// bytes, the encoder, the peak, the delay and the padding, the music
-/// length and the music CRC; and every byte after the tag frame is the
-/// same.
+/// bytes, the encoder, the peak, the gain with its originator, the delay
+/// and the padding, the music length and the music CRC; and every byte
+/// after the tag frame is the same.
 ///
 /// And they differ in what is named here, and nothing else:
 ///
@@ -219,7 +219,6 @@ const CODINGS: &[Coding] = &[
 /// | the table of contents | from sums of bit rates, the tag frame left out, the first entry zero | from byte counts, the tag frame taken in |
 /// | the quality | its `-V` and `-q` | zero |
 /// | the revision and method, the lowpass, the encoding flags, the bit rate byte, the misc byte, the preset | the encoder's own settings | zero: a muxer does not know them |
-/// | a gain's originator | "set automatically" | not set |
 /// | the tag CRC | — | differs with the bytes it covers; the rule is the same |
 /// | a stream whose frames are too short for the tag | no tag frame | a frame of the next bit rate that holds it |
 #[test]
@@ -385,8 +384,8 @@ fn e1_lames_own_xing_frame_field_by_field() {
       tag.quality != 0 && tag.lowpass != 0 && tag.misc != 0,
       "{what}: {tag:?}"
     );
-    // The gain: LAME's with no originator.
-    assert_eq!(own.track_gain, tag.track_gain & !0x1C00, "{what}");
+    // The gain: LAME's, its originator with it.
+    assert_eq!(own.track_gain, tag.track_gain, "{what}");
     // The tag CRC: the same rule, over bytes that differ.
     assert_eq!(own.tag_crc, crc16(&own_frame[..own.at + 154]), "{what}");
   }

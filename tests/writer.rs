@@ -523,8 +523,9 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   assert!(finished.report().is_empty());
   let xing = Parsed::read(&stream).xing().unwrap();
   assert_eq!(&xing.encoder, b"LAME3.100");
-  // The gain's name, its sign and its tenths of a decibel.
-  assert_eq!(xing.track_gain, (1 << 13) | (1 << 9) | 65);
+  // The gain's name, its originator — determined automatically — its
+  // sign and its tenths of a decibel.
+  assert_eq!(xing.track_gain, (1 << 13) | (3 << 10) | (1 << 9) | 65);
   assert_eq!(xing.album_gain, 0);
 
   // A sink that cannot seek: known at open, but for what the caller
