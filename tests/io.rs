@@ -1,0 +1,506 @@
+//! The laws of the adapter over a sink: its stream is the writer's, a
+//! sink's fault is named and never written over, a refusal writes
+//! nothing, and the one seek back goes where the stream began.
+
+#![cfg(feature = "std")]
+
+mod support;
+
+use std::{
+  cell::RefCell,
+  io::{self, Cursor, Read, Seek, SeekFrom, Write},
+  rc::Rc,
+};
+
+use mpegoat::{
+  ChannelMode, Encoder, Finished, FrameId, FrameRefusal, Gapless, Id3v1, Id3v2, Id3v2Refusal,
+  Layer, OpenError, Options, Picture, Sink, TextFrame, Uncarried, Version,
+  io::{SinkOpenError, SinkWriter, Stage, WriteError},
+};
+use support::{Parsed, filled, header, write};
+
+/// The frames of a stream of layer `layer`: a variable bit rate, and
+/// padding on some.
+fn frames(layer: Layer, count: u64) -> Vec<Vec<u8>> {
+  (0..count)
+    .map(|index| {
+      let rate = 3 + (index % 9) as u32;
+      filled(
+        header(Version::Mpeg1, layer, rate, 0, index % 4 == 1, ChannelMode::Stereo),
+        index,
+      )
+    })
+    .collect()
+}
+
+/// What a finished stream was, as far as two can be compared.
+fn stated(finished: &Finished) -> impl PartialEq + core::fmt::Debug + use<> {
+  (
+    finished.len(),
+    finished.frames(),
+    finished.samples(),
+    finished.header(),
+    *finished.report(),
+    finished.tail().to_vec(),
+    finished.patch().map(|patch| (patch.offset(), patch.bytes().to_vec())),
+  )
+}
+
+/// One thing asked of a sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+  Write(usize),
+  Seek(SeekFrom),
+  Flush,
+}
+
+/// A sink in memory that keeps what was asked of it, takes at most
+/// `most` bytes a write, and fails the request numbered `fails`. What it
+/// kept outlives it: a sink is dropped with its fault.
+#[derive(Debug)]
+struct Watched {
+  inner: Cursor<Vec<u8>>,
+  asked: Rc<RefCell<Vec<Asked>>>,
+  held: Rc<RefCell<Vec<u8>>>,
+  most: usize,
+  fails: Option<usize>,
+}
+
+impl Watched {
+  fn new(most: usize, fails: Option<usize>) -> Self {
+    Self {
+      inner: Cursor::new(Vec::new()),
+      asked: Rc::default(),
+      held: Rc::default(),
+      most,
+      fails,
+    }
+  }
+
+  /// Keeps one request, and fails it if it is the one to fail.
+  fn ask(&mut self, asked: Asked) -> io::Result<()> {
+    let mut all = self.asked.borrow_mut();
+    all.push(asked);
+    if self.fails == Some(all.len() - 1) {
+      return Err(io::Error::other(format!("request {} fails", all.len() - 1)));
+    }
+    Ok(())
+  }
+}
+
+impl Write for Watched {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    self.ask(Asked::Write(bytes.len()))?;
+    let taken = self.inner.write(&bytes[..bytes.len().min(self.most)])?;
+    self.held.borrow_mut().clone_from(self.inner.get_ref());
+    Ok(taken)
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    self.ask(Asked::Flush)
+  }
+}
+
+impl Seek for Watched {
+  fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+    self.ask(Asked::Seek(to))?;
+    self.inner.seek(to)
+  }
+}
+
+/// **A1 — over a sink that seeks, the adapter's stream is the writer's,
+/// from wherever the sink stood.** The same options and frames, through
+/// the adapter over a cursor that already holds bytes and stands past
+/// them, over a borrowed cursor, over a sink that takes seven bytes a
+/// write, and over a file: what lay before is untouched; what follows is
+/// byte for byte the stream the writer's three steps make, patch applied;
+/// the sink is handed back standing at the stream's end; and the finished
+/// stream states the same. So with tags and without, for layer III and
+/// for a layer that has no Xing frame, and with the options saying the
+/// sink does not seek.
+#[test]
+fn a1_the_adapters_stream_is_the_writers() {
+  let picture = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  let text = [TextFrame::new(FrameId::TIT2, "A1")];
+  let pictures = [Picture::new("image/jpeg", &picture)];
+  let tagged = Options::new(Layer::III)
+    .with_encoder(Encoder::LAVF)
+    .with_id3v2(Id3v2::new().with_text(&text).with_pictures(&pictures))
+    .with_id3v1(Id3v1::new().with_title("A1"));
+  for (what, options, layer) in [
+    ("layer III", Options::new(Layer::III), Layer::III),
+    ("layer III, tagged", tagged, Layer::III),
+    ("layer III, said not to seek", tagged.with_sink(Sink::Unseekable), Layer::III),
+    ("layer II", Options::new(Layer::II), Layer::II),
+    ("layer I", Options::new(Layer::I), Layer::I),
+  ] {
+    let frames = frames(layer, if cfg!(miri) { 12 } else { 300 });
+    let gapless = Gapless::new(576, 900).unwrap();
+    let (expected, model) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+      writer.set_gapless(gapless);
+    });
+    assert_eq!(
+      model.patch().is_some(),
+      layer == Layer::III && options.sink() == Sink::Seekable,
+      "{what}"
+    );
+
+    // Over a cursor that holds bytes already, and stands past them.
+    let before = b"what lay in the sink before the stream".to_vec();
+    let mut cursor = Cursor::new(before.clone());
+    cursor.seek(SeekFrom::End(0)).unwrap();
+    let mut writer = SinkWriter::open(cursor, &options).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    assert_eq!(writer.writer().frames(), frames.len() as u64);
+    assert_eq!(writer.get_ref().position(), before.len() as u64 + writer.writer().len());
+    writer.set_gapless(gapless);
+    let (cursor, finished) = writer.finish().expect("finished");
+    assert_eq!(cursor.position(), (before.len() + expected.len()) as u64, "{what}");
+    let held = cursor.into_inner();
+    assert_eq!(held[..before.len()], before[..], "{what}: what lay before");
+    assert!(held[before.len()..] == expected[..], "{what}: the stream");
+    assert_eq!(stated(&finished), stated(&model), "{what}");
+
+    // Over a borrowed sink, and one that takes seven bytes a write.
+    let mut cursor = Cursor::new(Vec::new());
+    let mut writer = SinkWriter::open(&mut cursor, &options).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    writer.set_gapless(gapless);
+    writer.finish().expect("finished");
+    assert!(cursor.get_ref() == &expected, "{what}: a borrowed sink");
+
+    let sink = Watched::new(7, None);
+    let held = Rc::clone(&sink.held);
+    let mut writer = SinkWriter::open(sink, &options).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    writer.set_gapless(gapless);
+    writer.finish().expect("finished");
+    assert!(*held.borrow() == expected, "{what}: seven bytes a write");
+
+    // Over a file.
+    if !cfg!(miri) {
+      let mut file = tempfile::tempfile().expect("a file");
+      file.write_all(&before).unwrap();
+      let mut writer = SinkWriter::open(file, &options).expect("opened");
+      for frame in &frames {
+        writer.write_frame(frame).expect("a frame");
+      }
+      writer.set_gapless(gapless);
+      let (mut file, _) = writer.finish().expect("finished");
+      assert_eq!(file.stream_position().unwrap(), (before.len() + expected.len()) as u64);
+      let mut held = Vec::new();
+      file.seek(SeekFrom::Start(0)).unwrap();
+      file.read_to_end(&mut held).unwrap();
+      assert_eq!(held[..before.len()], before[..], "{what}: what lay before, in a file");
+      assert!(held[before.len()..] == expected[..], "{what}: the stream, in a file");
+    }
+  }
+}
+
+/// **A2 — over a sink that is only written to, the stream has no Xing
+/// frame, whatever the options say, and its loss is reported from open.**
+/// The sink here is a `Vec<u8>`, which cannot seek — the adapter asks a
+/// sink only for `Write`. The bytes are those the writer makes for
+/// [`Sink::Unseekable`]: the tags and the frames, each written once and
+/// never returned to; and the report names the count, the seek table and
+/// the checksum at open, and the encoder and the gapless figures at the
+/// end.
+#[test]
+fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
+  let text = [TextFrame::new(FrameId::TIT2, "A2")];
+  let options = Options::new(Layer::III)
+    .with_encoder(Encoder::LAVF)
+    .with_id3v2(Id3v2::new().with_text(&text))
+    .with_id3v1(Id3v1::new().with_title("A2"));
+  assert_eq!(options.sink(), Sink::Seekable);
+  let frames = frames(Layer::III, 40);
+  let gapless = Gapless::new(576, 900).unwrap();
+  let (expected, model) = write(
+    &options.with_sink(Sink::Unseekable),
+    frames.iter().map(Vec::as_slice),
+    |writer| writer.set_gapless(gapless),
+  );
+
+  let mut writer = SinkWriter::open_unseekable(Vec::new(), &options).expect("opened");
+  assert_eq!(
+    writer.report().uncarried(),
+    [Uncarried::FrameCount, Uncarried::SeekTable, Uncarried::AudioChecksum, Uncarried::Encoder]
+  );
+  for frame in &frames {
+    writer.write_frame(frame).expect("a frame");
+    // Never returned to: the sink only grows, by the frame.
+    assert_eq!(writer.get_ref().len() as u64, writer.writer().len());
+  }
+  writer.set_gapless(gapless);
+  let (sink, finished) = writer.finish().expect("finished");
+  assert!(sink == expected);
+  assert!(finished.patch().is_none());
+  assert_eq!(stated(&finished), stated(&model));
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::Encoder,
+      Uncarried::Gapless {
+        delay: 576,
+        padding: 900
+      },
+    ]
+  );
+  let parsed = Parsed::read(&sink);
+  assert!(parsed.xing().is_none());
+  assert_eq!(parsed.frames.len(), frames.len());
+}
+
+/// **A3 — a sink's fault is named by its stage, carries the sink's own
+/// error, and is never written over.** A stream with both tags is written
+/// once over a sink that keeps every request made of it; then once more
+/// for each of those requests, with that one failing. Each time the fault
+/// names the stage the request belonged to — asking where the sink
+/// stands, the head, a frame, the tail, the patch, the flush — and holds
+/// the sink's error; the failing request is the last the sink ever sees,
+/// through every later frame and `finish`, which answer that an earlier
+/// write failed; and what the sink holds is a prefix of the stream with
+/// its Xing frame still as reserved, unless the failure came after the
+/// patch was written.
+#[test]
+fn a3_a_sinks_fault_is_named_and_never_written_over() {
+  let text = [TextFrame::new(FrameId::TIT2, "A3")];
+  let options = Options::new(Layer::III)
+    .with_id3v2(Id3v2::new().with_text(&text))
+    .with_id3v1(Id3v1::new().with_title("A3"));
+  let frames = frames(Layer::III, 6);
+
+  // The stream, unpatched and patched, and the requests it takes.
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let patch = model.patch().expect("a patch");
+  let head = patch.offset() as usize;
+  let mut reserved = patched.clone();
+  reserved[head + 4..head + patch.bytes().len()].fill(0);
+
+  let sink = Watched::new(usize::MAX, None);
+  let (asked, held) = (Rc::clone(&sink.asked), Rc::clone(&sink.held));
+  let mut writer = SinkWriter::open(sink, &options).expect("opened");
+  for frame in &frames {
+    writer.write_frame(frame).expect("a frame");
+  }
+  writer.finish().expect("finished");
+  assert!(*held.borrow() == patched);
+  let clean = asked.borrow().clone();
+
+  // The stage each request belongs to, by where the stream's bytes lie.
+  let mut written = 0;
+  let stages: Vec<Stage> = clean
+    .iter()
+    .enumerate()
+    .map(|(index, asked)| match *asked {
+      Asked::Seek(_) if index == 0 => Stage::Open,
+      Asked::Flush => Stage::Flush,
+      Asked::Seek(_) => Stage::Patch,
+      Asked::Write(len) => {
+        let at = written;
+        written += len;
+        match at {
+          at if at < head => Stage::Head,
+          at if at < patched.len() - model.tail().len() => Stage::Frame,
+          at if at < patched.len() => Stage::Tail,
+          _ => Stage::Patch,
+        }
+      }
+    })
+    .collect();
+  for stage in [Stage::Open, Stage::Head, Stage::Frame, Stage::Tail, Stage::Patch, Stage::Flush] {
+    assert!(stages.contains(&stage), "no request of {stage:?} in {clean:?}");
+  }
+  // The end: where the sink stands, the tail, and the one seek back —
+  // there, the bytes, and to the end again.
+  let end = patched.len() as u64;
+  assert_eq!(
+    clean[clean.len() - 6..],
+    [
+      Asked::Seek(SeekFrom::Current(0)),
+      Asked::Write(model.tail().len()),
+      Asked::Seek(SeekFrom::Start(head as u64)),
+      Asked::Write(patch.bytes().len()),
+      Asked::Seek(SeekFrom::Start(end)),
+      Asked::Flush,
+    ]
+  );
+
+  for (fails, &stage) in stages.iter().enumerate() {
+    let sink = Watched::new(usize::MAX, Some(fails));
+    let (asked, held) = (Rc::clone(&sink.asked), Rc::clone(&sink.held));
+    let what = format!("request {fails}, of {stage:?}");
+    let own = format!("request {fails} fails");
+
+    let fault = match SinkWriter::open(sink, &options) {
+      Err(SinkOpenError::Fault(fault)) => fault,
+      Err(other) => panic!("{what}: {other}"),
+      Ok(mut writer) => {
+        let mut fault = None;
+        for frame in &frames {
+          match (writer.write_frame(frame), &fault) {
+            (Ok(()), None) => {}
+            (Err(WriteError::Fault(first)), None) => fault = Some(first),
+            // Every frame after the fault: nothing is written over it.
+            (Err(WriteError::Fault(later)), Some(_)) => {
+              assert_eq!(later.stage(), Stage::Frame, "{what}");
+              assert!(later.is_after_failure() && later.io_error().is_none(), "{what}");
+            }
+            (other, _) => panic!("{what}: {other:?}"),
+          }
+        }
+        let finished = writer.finish();
+        match fault {
+          Some(fault) => {
+            let later = finished.expect_err("an earlier write failed");
+            assert_eq!(later.stage(), Stage::Tail, "{what}");
+            assert!(later.is_after_failure() && !later.is_moved(), "{what}");
+            fault
+          }
+          None => finished.expect_err("the request fails"),
+        }
+      }
+    };
+    assert_eq!(fault.stage(), stage, "{what}");
+    assert!(!fault.is_after_failure() && !fault.is_moved(), "{what}");
+    assert_eq!(fault.io_error().expect("the sink's own").to_string(), own, "{what}");
+    assert!(fault.to_string().contains(&own), "{what}: {fault}");
+
+    // The failing request was the last the sink saw.
+    assert_eq!(*asked.borrow(), clean[..=fails], "{what}");
+    // And what it holds is the stream as far as it got.
+    let held = held.borrow();
+    // The last two requests follow the patch: the seek to the end, and
+    // the flush.
+    let after_patch = fails >= clean.len() - 2;
+    let whole = if after_patch { &patched } else { &reserved };
+    assert!(held[..] == whole[..held.len()], "{what}: a prefix of the stream");
+  }
+}
+
+/// **A4 — a refusal writes nothing, and is no fault.** Options that are
+/// refused leave the sink unasked — not even where it stands. A frame
+/// that is refused reaches the sink with no request at all, and the next
+/// frame is written as if the refused one had never been offered: the
+/// stream is that of the frames taken.
+#[test]
+fn a4_a_refusal_writes_nothing() {
+  let bad = [TextFrame::new(FrameId::new(*b"tit2"), "A4")];
+  let refused = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&bad));
+  for open in [SinkWriter::open, SinkWriter::open_unseekable] {
+    let sink = Watched::new(usize::MAX, None);
+    let asked = Rc::clone(&sink.asked);
+    match open(sink, &refused) {
+      Err(SinkOpenError::Refused(OpenError::Id3v2(Id3v2Refusal::FrameId { at }))) => {
+        assert_eq!(at, mpegoat::Place::Text(0));
+      }
+      other => panic!("{:?}", other.map(|_| ())),
+    }
+    assert!(asked.borrow().is_empty(), "a refusal asked the sink: {:?}", asked.borrow());
+  }
+
+  let options = Options::new(Layer::III);
+  let frames = frames(Layer::III, 8);
+  let other = filled(header(Version::Mpeg2, Layer::III, 5, 0, false, ChannelMode::Mono), 1);
+  let layer2 = filled(header(Version::Mpeg1, Layer::II, 5, 0, false, ChannelMode::Stereo), 1);
+  let (expected, _) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+
+  let sink = Watched::new(usize::MAX, None);
+  let (asked, held) = (Rc::clone(&sink.asked), Rc::clone(&sink.held));
+  let mut writer = SinkWriter::open(sink, &options).expect("opened");
+  for (index, frame) in frames.iter().enumerate() {
+    let before = asked.borrow().len();
+    for (refused, what) in [
+      (&frame[..frame.len() - 1], "a frame short of its length"),
+      (&frame[..2], "no header"),
+      (&layer2[..], "another layer"),
+      (&[0u8; 417][..], "no sync"),
+    ] {
+      match writer.write_frame(refused) {
+        Err(WriteError::Refused(_)) => {}
+        other => panic!("{what}: {other:?}"),
+      }
+    }
+    if index > 0 {
+      match writer.write_frame(&other) {
+        Err(WriteError::Refused(FrameRefusal::Stream { .. })) => {}
+        other => panic!("another stream's frame: {other:?}"),
+      }
+    }
+    assert_eq!(asked.borrow().len(), before, "a refusal asked the sink");
+    writer.write_frame(frame).expect("the next frame is taken");
+  }
+  let (_, finished) = writer.finish().expect("finished");
+  assert_eq!(finished.frames(), frames.len() as u64);
+  assert!(*held.borrow() == expected);
+}
+
+/// **A5 — a sink that does not stand where the stream's frames end gets
+/// neither the tail nor the patch.** A file is a sink through a shared
+/// handle too, and another hand can move it or write to it. `finish`
+/// then finds the sink elsewhere than open's place plus the stream's
+/// bytes, and answers so
+/// ([`SinkFault::is_moved`](mpegoat::io::SinkFault::is_moved)) at the
+/// patch's stage, rather than write the ID3v1 tag and the Xing frame
+/// wherever they would now fall: the file is byte for byte what it was
+/// when `finish` was called — its reserved frame still of zeros.
+#[test]
+#[cfg_attr(miri, ignore = "a file")]
+fn a5_a_moved_sink_is_not_patched() {
+  let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("A5"));
+  let frames = frames(Layer::III, 10);
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let len = model.patch().expect("a patch").bytes().len();
+  // The file as `finish` finds it: the reserved frame, and the frames.
+  let mut unfinished = patched[..patched.len() - model.tail().len()].to_vec();
+  unfinished[4..len].fill(0);
+
+  type Meddle = fn(&mut std::fs::File) -> io::Result<()>;
+  let hands: [(&str, Meddle, &[u8]); 3] = [
+    ("moved back", |file| file.seek(SeekFrom::Start(100)).map(|_| ()), b""),
+    ("moved on", |file| file.seek(SeekFrom::Current(7)).map(|_| ()), b""),
+    ("written to", |file| file.write_all(b"another hand"), b"another hand"),
+  ];
+  for (what, meddle, more) in hands {
+    let file = tempfile::tempfile().expect("a file");
+    let mut other = file.try_clone().expect("a second handle");
+    let mut writer = SinkWriter::open(&file, &options).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    meddle(&mut other).expect("meddled");
+    let fault = writer.finish().expect_err("the sink was moved");
+    assert_eq!(fault.stage(), Stage::Patch, "{what}");
+    assert!(fault.is_moved() && !fault.is_after_failure(), "{what}");
+    assert!(fault.io_error().is_none(), "{what}");
+    assert!(fault.to_string().contains("stands at byte"), "{what}: {fault}");
+
+    let mut held = Vec::new();
+    other.seek(SeekFrom::Start(0)).unwrap();
+    other.read_to_end(&mut held).unwrap();
+    assert!(held[..unfinished.len()] == unfinished[..], "{what}: the stream");
+    assert_eq!(&held[unfinished.len()..], more, "{what}: what follows it");
+  }
+
+  // Unmoved, the same file is finished and patched.
+  let file = tempfile::tempfile().expect("a file");
+  let mut other = file.try_clone().expect("a second handle");
+  let mut writer = SinkWriter::open(&file, &options).expect("opened");
+  for frame in &frames {
+    writer.write_frame(frame).expect("a frame");
+  }
+  writer.finish().expect("finished");
+  let mut held = Vec::new();
+  other.seek(SeekFrom::Start(0)).unwrap();
+  other.read_to_end(&mut held).unwrap();
+  assert!(held == patched);
+}

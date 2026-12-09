@@ -25,10 +25,13 @@
 //!
 //! A stream is written from wherever the sink stands at open: the patch
 //! goes that far in, plus [`Patch::offset`](crate::Patch::offset).
-//! `finish` checks that the sink stands where the stream's bytes end
-//! before it seeks — a sink moved or written by another hand since open
-//! would take the patch in the wrong place — and leaves it at the
-//! stream's end again.
+//! Before `finish` writes a byte of a stream that owes a patch, it asks
+//! where the sink stands. A sink moved or written by another hand since
+//! open — a file is a sink through a shared handle too — does not stand
+//! where the frames end, and would take the tail and the patch in the
+//! wrong place: it gets neither ([`SinkFault::is_moved`]). Otherwise the
+//! tail is written, then the patch at its place, and the sink is left at
+//! the stream's end again.
 
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -50,7 +53,8 @@ pub enum Stage {
   Frame,
   /// Writing the tail: the ID3v1 tag.
   Tail,
-  /// Seeking back, writing the patch, and seeking to the end again.
+  /// Asking where the sink stands, seeking back, writing the patch, and
+  /// seeking to the end again.
   Patch,
   /// Flushing the sink.
   Flush,
@@ -74,8 +78,8 @@ enum FaultCause {
   /// An earlier write failed, and nothing is written over what it left.
   #[error("an earlier write failed, and the stream ends where it did")]
   Failed,
-  /// The sink does not stand where the stream's bytes end.
-  #[error("the sink stands at byte {found}, and the stream's bytes end at {expected}")]
+  /// The sink does not stand where the stream's frames end.
+  #[error("the sink stands at byte {found}, and the stream's frames end at {expected}")]
   Moved { expected: u64, found: u64 },
 }
 
@@ -107,7 +111,7 @@ impl SinkFault {
   }
 
   /// Whether `finish` found the sink elsewhere than where the stream's
-  /// bytes end, and so did not patch it.
+  /// frames end, and so wrote neither the tail nor the patch.
   pub const fn is_moved(&self) -> bool {
     matches!(self.cause, FaultCause::Moved { .. })
   }
@@ -280,25 +284,32 @@ impl<W: Write> SinkWriter<W> {
       });
     }
     let finished = writer.finish();
+    // A patch is owed only by a stream opened over a sink that seeks; and
+    // before a byte more is written, the sink must stand where the frames
+    // end.
+    let owed = match (finished.patch(), seek) {
+      (Some(patch), Some(seek)) => {
+        let found = seek(&mut sink, SeekFrom::Current(0))
+          .map_err(|error| SinkFault::io(Stage::Patch, error))?;
+        let tail = finished.tail().len() as u64;
+        let expected = start.saturating_add(finished.len() - tail);
+        if found != expected {
+          return Err(SinkFault {
+            stage: Stage::Patch,
+            cause: FaultCause::Moved { expected, found },
+          });
+        }
+        Some((patch, seek, found.saturating_add(tail)))
+      }
+      _ => None,
+    };
     if !finished.tail().is_empty() {
       sink
         .write_all(finished.tail())
         .map_err(|error| SinkFault::io(Stage::Tail, error))?;
     }
-    // A patch is owed only by a stream opened over a sink that seeks.
-    if let (Some(patch), Some(seek)) = (finished.patch(), seek) {
+    if let Some((patch, seek, end)) = owed {
       let fault = |error| SinkFault::io(Stage::Patch, error);
-      let end = seek(&mut sink, SeekFrom::Current(0)).map_err(fault)?;
-      let expected = start.saturating_add(finished.len());
-      if end != expected {
-        return Err(SinkFault {
-          stage: Stage::Patch,
-          cause: FaultCause::Moved {
-            expected,
-            found: end,
-          },
-        });
-      }
       seek(
         &mut sink,
         SeekFrom::Start(start.saturating_add(patch.offset())),

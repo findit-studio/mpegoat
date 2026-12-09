@@ -1,0 +1,529 @@
+//! LAME's own files against this crate's, written from LAME's frames: the
+//! Xing/LAME frame field by field, the ID3 tags, and every deliberate
+//! difference by name.
+//!
+//! LAME is the encoder the LAME extension is named for, and its files
+//! are what the rules this crate writes by were read from. The files
+//! here are made at run time by the `lame` CLI, from a signal made here;
+//! where the CLI is not installed the laws skip, and say so.
+
+#![cfg(not(miri))]
+
+mod support;
+
+use std::{
+  num::NonZeroU8,
+  path::PathBuf,
+  process::{Command, Stdio},
+};
+
+use mpegoat::{
+  Encoder, FrameHeader, Gain, Gapless, Id3v1, Id3v2Version, Layer, Options, ReplayGain,
+};
+use support::{ChapterSizes, OwnedFrame, OwnedTag, Parsed, crc16, write};
+
+/// The `lame` CLI, and a directory for what it makes.
+struct Lame {
+  dir: tempfile::TempDir,
+}
+
+impl Lame {
+  /// The CLI, or `None` — and the law that asked skips — where it is not
+  /// installed.
+  fn new() -> Option<Self> {
+    let runs = Command::new("lame")
+      .arg("--version")
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status()
+      .is_ok_and(|status| status.success());
+    if !runs {
+      eprintln!("skipped: no lame CLI");
+      return None;
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
+    Some(Self { dir })
+  }
+
+  /// Writes `bytes` as the file `name`, and answers its path.
+  fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = self.dir.path().join(name);
+    std::fs::write(&path, bytes).expect("written");
+    path
+  }
+
+  /// The MP3 file LAME makes of `wave` under `args`.
+  fn encode(&self, name: &str, wave: &[u8], args: &[&str]) -> Vec<u8> {
+    let source = self.put(&format!("{name}.wav"), wave);
+    let made = self.dir.path().join(format!("{name}.mp3"));
+    let output = Command::new("lame")
+      .arg("--quiet")
+      .args(args)
+      .arg(&source)
+      .arg(&made)
+      .stdin(Stdio::null())
+      .output()
+      .expect("lame runs");
+    assert!(
+      output.status.success(),
+      "lame {args:?} failed: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read(made).expect("LAME's file")
+  }
+}
+
+/// A WAV file of `seconds` of 16-bit sound: a sweep that is loud and
+/// quiet by turns, and noise in bursts — so that a variable bit rate
+/// varies.
+fn wave(sample_rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
+  let frames = sample_rate * seconds;
+  let data_len = frames * channels as u32 * 2;
+  let mut wave = Vec::with_capacity(44 + data_len as usize);
+  wave.extend_from_slice(b"RIFF");
+  wave.extend_from_slice(&(36 + data_len).to_le_bytes());
+  wave.extend_from_slice(b"WAVEfmt ");
+  wave.extend_from_slice(&16u32.to_le_bytes());
+  wave.extend_from_slice(&1u16.to_le_bytes());
+  wave.extend_from_slice(&channels.to_le_bytes());
+  wave.extend_from_slice(&sample_rate.to_le_bytes());
+  wave.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+  wave.extend_from_slice(&(channels * 2).to_le_bytes());
+  wave.extend_from_slice(&16u16.to_le_bytes());
+  wave.extend_from_slice(b"data");
+  wave.extend_from_slice(&data_len.to_le_bytes());
+
+  let mut state = 0x9E37_79B9_7F4A_7C15u64;
+  for n in 0..frames {
+    let t = n as f64 / sample_rate as f64;
+    let turn = core::f64::consts::TAU * t;
+    let sweep = (turn * (200.0 + 90.0 * t)).sin();
+    let level = 0.1 + 0.4 * (0.5 + 0.5 * (turn * 0.7).sin());
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    let noise = (state >> 40) as f64 / (1u64 << 23) as f64 - 1.0;
+    let burst = if (t * 2.0) as u64 % 3 == 0 { 0.25 } else { 0.0 };
+    for channel in 0..channels {
+      let side = if channel == 0 { 1.0 } else { 0.6 };
+      let sample = (level * sweep * side + burst * noise).clamp(-1.0, 1.0);
+      wave.extend_from_slice(&((sample * 32767.0) as i16).to_le_bytes());
+    }
+  }
+  wave
+}
+
+/// One of LAME's codings of the signal.
+struct Coding {
+  name: &'static str,
+  sample_rate: u32,
+  channels: u16,
+  args: &'static [&'static str],
+  /// Whether LAME calls it a variable bit rate: `Xing`, not `Info`.
+  vbr: bool,
+}
+
+/// Every place a Xing tag lies at — MPEG-1, MPEG-2 and MPEG-2.5, stereo
+/// and mono — at a constant, a variable and an average bit rate.
+const CODINGS: &[Coding] = &[
+  Coding {
+    name: "mpeg1-stereo-cbr",
+    sample_rate: 44_100,
+    channels: 2,
+    args: &["-b", "128", "--resample", "44.1"],
+    vbr: false,
+  },
+  Coding {
+    name: "mpeg1-stereo-vbr",
+    sample_rate: 44_100,
+    channels: 2,
+    args: &["-V", "4", "--resample", "44.1"],
+    vbr: true,
+  },
+  Coding {
+    name: "mpeg1-mono-vbr",
+    sample_rate: 48_000,
+    channels: 1,
+    args: &["-V", "6", "--resample", "48"],
+    vbr: true,
+  },
+  Coding {
+    name: "mpeg1-stereo-abr",
+    sample_rate: 32_000,
+    channels: 2,
+    args: &["--abr", "112", "--resample", "32"],
+    vbr: true,
+  },
+  Coding {
+    name: "mpeg2-stereo-cbr",
+    sample_rate: 22_050,
+    channels: 2,
+    args: &["-b", "64", "--resample", "22.05"],
+    vbr: false,
+  },
+  Coding {
+    name: "mpeg2-mono-vbr",
+    sample_rate: 24_000,
+    channels: 1,
+    args: &["-V", "7", "--resample", "24"],
+    vbr: true,
+  },
+  Coding {
+    name: "mpeg25-mono-cbr",
+    sample_rate: 8_000,
+    channels: 1,
+    args: &["-b", "24", "--resample", "8"],
+    vbr: false,
+  },
+  Coding {
+    name: "mpeg25-stereo-vbr",
+    sample_rate: 11_025,
+    channels: 2,
+    args: &["-V", "8", "--resample", "11.025"],
+    vbr: true,
+  },
+];
+
+/// **E1 — LAME's own Xing/LAME frame and the one this crate writes from
+/// LAME's frames, field by field.** For each coding, LAME's file is taken
+/// apart and its audio frames handed to the writer, told what LAME's tag
+/// tells: the encoder's string, its delay and padding, its peak and gain,
+/// and the tag frame's bit rate.
+///
+/// First, LAME's own file keeps every rule this crate writes by: its
+/// frame count leaves the tag frame out and its byte count and music
+/// length take it in; its music CRC is of the audio frames alone; and
+/// its tag CRC is of every byte of the frame before it — the rule FFmpeg's
+/// muxer departs from, and this crate does not.
+///
+/// Then the two frames agree in: the tag's place and identifier (`Info`
+/// at a constant bit rate, `Xing` otherwise), the flags, the frames, the
+/// bytes, the encoder, the peak, the delay and the padding, the music
+/// length and the music CRC; and every byte after the tag frame is the
+/// same.
+///
+/// And they differ in what is named here, and nothing else:
+///
+/// | field | LAME | this crate, as FFmpeg's muxer |
+/// |---|---|---|
+/// | the frame's header | the stream's mode extension, copyright, original and emphasis bits | zeros; stereo or mono |
+/// | the frame's bit rate | its own: 128, 64 or 32 kbit/s by version at a variable rate | the caller's ([`Options::with_bit_rate`]) — LAME's here |
+/// | the table of contents | from sums of bit rates, the tag frame left out, the first entry zero | from byte counts, the tag frame taken in |
+/// | the quality | its `-V` and `-q` | zero |
+/// | the revision and method, the lowpass, the encoding flags, the bit rate byte, the misc byte, the preset | the encoder's own settings | zero: a muxer does not know them |
+/// | a gain's originator | "set automatically" | not set |
+/// | the tag CRC | — | differs with the bytes it covers; the rule is the same |
+/// | a stream whose frames are too short for the tag | no tag frame | a frame of the next bit rate that holds it |
+#[test]
+fn e1_lames_own_xing_frame_field_by_field() {
+  let Some(lame) = Lame::new() else { return };
+  let mut halved = false;
+  for coding in CODINGS {
+    let what = coding.name;
+    let made = lame.encode(what, &wave(coding.sample_rate, coding.channels, 12), coding.args);
+    let theirs = Parsed::read(&made);
+    let tag = theirs.xing().unwrap_or_else(|| panic!("{what}: no tag frame"));
+    let tag_frame = theirs.frames[0];
+    let audio = theirs.audio();
+    let music = audio.concat();
+    let first = FrameHeader::parse(*audio[0].first_chunk().unwrap()).unwrap();
+    assert_eq!(first.sample_rate(), coding.sample_rate, "{what}");
+    assert_eq!(first.channels() as u16, coding.channels, "{what}");
+    // A bag for every entry of the table; and for some, a bag halved.
+    assert!(audio.len() > mpegoat::xing::TOC_ENTRIES, "{what}: {} frames", audio.len());
+    halved |= audio.len() > mpegoat::xing::BAGS;
+
+    // LAME's own file, by the rules this crate writes by.
+    assert_eq!(&tag.id, if coding.vbr { b"Xing" } else { b"Info" }, "{what}");
+    assert_eq!(tag.flags, 0x0F, "{what}");
+    assert_eq!(tag.frames as usize, audio.len(), "{what}: the tag frame is not counted");
+    assert_eq!(tag.bytes as usize, tag_frame.len() + music.len(), "{what}: its bytes are");
+    assert_eq!(tag.music_len, tag.bytes, "{what}");
+    assert_eq!(tag.music_crc, crc16(&music), "{what}: the CRC of the audio frames alone");
+    assert_eq!(
+      tag.tag_crc,
+      crc16(&tag_frame[..tag.at + 154]),
+      "{what}: the CRC of every byte before it"
+    );
+    assert!(tag.encoder.starts_with(b"LAME"), "{what}: {:?}", tag.encoder);
+    assert!(tag.delay > 0 && tag.padding > 0, "{what}");
+
+    // This crate's, from LAME's frames and what LAME's tag tells.
+    let tag_header = FrameHeader::parse(*tag_frame.first_chunk().unwrap()).unwrap();
+    let options = Options::new(Layer::III)
+      .with_encoder(Encoder::new(&tag.encoder).unwrap())
+      .with_bit_rate(tag_header.bit_rate().unwrap());
+    let size = (tag.track_gain & 0x1FF) as i32;
+    let gain = Gain::from_tenths(if tag.track_gain & 0x200 != 0 { -size } else { size }).unwrap();
+    let mut replay_gain = ReplayGain::new().with_peak(tag.peak);
+    if tag.track_gain != 0 {
+      // The radio gain, set automatically.
+      assert_eq!(tag.track_gain >> 10, (1 << 3) | 3, "{what}");
+      replay_gain = replay_gain.with_track(gain);
+    }
+    let (written, finished) = write(&options, audio.iter().copied(), |writer| {
+      writer.set_gapless(Gapless::new(tag.delay, tag.padding).unwrap());
+      writer.set_replay_gain(replay_gain);
+    });
+    assert!(finished.report().is_empty(), "{what}: {:?}", finished.report());
+    let ours = Parsed::read(&written);
+    let own = ours.xing().unwrap_or_else(|| panic!("{what}: no Xing frame"));
+    let own_frame = ours.frames[0];
+
+    // What agrees.
+    assert_eq!(own_frame.len(), tag_frame.len(), "{what}");
+    assert_eq!(
+      (own.at, own.id, own.flags, own.frames, own.bytes),
+      (tag.at, tag.id, tag.flags, tag.frames, tag.bytes),
+      "{what}"
+    );
+    assert_eq!(
+      (own.encoder, own.peak, own.delay, own.padding),
+      (tag.encoder, tag.peak, tag.delay, tag.padding),
+      "{what}"
+    );
+    assert_eq!(
+      (own.music_len, own.music_crc, own.album_gain),
+      (tag.music_len, tag.music_crc, tag.album_gain),
+      "{what}"
+    );
+    assert!(written[own_frame.len()..] == made[tag_frame.len()..], "{what}: the audio");
+    // Bytes of the frame that are no field of the tag: zeros in both.
+    assert!(own_frame[4..own.at].iter().all(|&byte| byte == 0), "{what}");
+    assert!(tag_frame[4..tag.at].iter().all(|&byte| byte == 0), "{what}");
+    assert!(own_frame[own.at + 156..] == tag_frame[tag.at + 156..], "{what}");
+
+    // What differs, by name.
+    // The header: LAME's keeps the stream's low bits.
+    let mono = if coding.channels == 1 { 0xC0 } else { 0 };
+    assert_eq!(
+      u32::from_be_bytes(own_frame[..4].try_into().unwrap()),
+      (tag_header.bits() & 0xFFFF_FC00) | mono,
+      "{what}"
+    );
+    // The table: within the tag frame's share of the stream, and a step.
+    let share = (256 * tag_frame.len()).div_ceil(tag.bytes as usize) as i32;
+    for (entry, (&own, &theirs)) in own.toc.iter().zip(&tag.toc).enumerate() {
+      let apart = (own as i32 - theirs as i32).abs();
+      assert!(
+        apart <= share + 1,
+        "{what}: entry {entry} is {own}, LAME's {theirs}, and the tag frame's share {share}"
+      );
+    }
+    assert_eq!(tag.toc[0], 0, "{what}");
+    assert!(own.toc.is_sorted() && tag.toc.is_sorted(), "{what}");
+    // The encoder's own settings: zero here.
+    assert_eq!(
+      (own.quality, own.revision, own.lowpass, own.encoding_flags, own.bit_rate),
+      (0, 0, 0, 0, 0),
+      "{what}"
+    );
+    assert_eq!((own.misc, own.mp3_gain, own.preset), (0, 0, 0), "{what}");
+    assert!(tag.quality != 0 && tag.lowpass != 0 && tag.misc != 0, "{what}: {tag:?}");
+    // The gain: LAME's with no originator.
+    assert_eq!(own.track_gain, tag.track_gain & !0x1C00, "{what}");
+    // The tag CRC: the same rule, over bytes that differ.
+    assert_eq!(own.tag_crc, crc16(&own_frame[..own.at + 154]), "{what}");
+  }
+  assert!(halved, "no coding fills the bag");
+
+  // A stream whose frames are too short for the tag: 144 bytes each, at
+  // 16 kbit/s and 8 kHz, and the tag wants 169. LAME writes no tag frame;
+  // this crate, as FFmpeg's muxer, one of the next bit rate that holds it.
+  let made = lame.encode("short-frames", &wave(8_000, 1, 12), &["-b", "16", "--resample", "8"]);
+  let theirs = Parsed::read(&made);
+  assert!(theirs.xing().is_none(), "LAME writes a tag frame after all");
+  assert!(theirs.frames.iter().all(|frame| frame.len() == 144));
+  let (written, finished) = write(&Options::new(Layer::III), theirs.frames.iter().copied(), |_| {});
+  let ours = Parsed::read(&written);
+  let own = ours.xing().expect("a Xing frame");
+  assert_eq!((ours.frames[0].len(), &own.id), (216, b"Info"));
+  assert_eq!(own.frames as usize, theirs.frames.len());
+  assert_eq!(own.music_crc, crc16(&made));
+  assert!(written[216..] == made[..] && finished.report().is_empty());
+}
+
+/// **E2 — LAME's ID3v1 tag and this crate's, byte for byte.** The same
+/// fields given to `lame --id3v1-only` and to [`Id3v1`]: a tag with a
+/// track, which takes the comment's last two bytes; one without, whose
+/// comment has all thirty; fields past thirty bytes, cut at thirty; and a
+/// tag of no field but a title — its genre 255, its year zeros.
+#[test]
+fn e2_lames_own_id3v1_tag_byte_for_byte() {
+  let Some(lame) = Lame::new() else { return };
+  let sound = wave(44_100, 2, 1);
+  let long = "A title that is longer than the thirty bytes a field holds";
+  let thirty = "A comment of thirty bytes, yes";
+  assert_eq!(thirty.len(), 30);
+  let cases: [(&str, &[&str], Id3v1<'_>); 4] = [
+    (
+      "every-field",
+      &[
+        "--tt", "Title", "--ta", "Artist", "--tl", "Album", "--ty", "2026", "--tc", "Comment",
+        "--tn", "7", "--tg", "17",
+      ],
+      Id3v1::new()
+        .with_title("Title")
+        .with_artist("Artist")
+        .with_album("Album")
+        .with_year("2026")
+        .with_comment("Comment")
+        .with_track(NonZeroU8::new(7).unwrap())
+        .with_genre(17),
+    ),
+    (
+      "no-track",
+      &["--tt", "Title", "--tc", thirty, "--tg", "0"],
+      Id3v1::new().with_title("Title").with_comment(thirty).with_genre(0),
+    ),
+    (
+      "cut",
+      &["--tt", long, "--ta", long, "--tl", long, "--tc", long, "--tn", "255"],
+      Id3v1::new()
+        .with_title(long)
+        .with_artist(long)
+        .with_album(long)
+        .with_comment(long)
+        .with_track(NonZeroU8::new(255).unwrap()),
+    ),
+    ("a-title", &["--tt", "T"], Id3v1::new().with_title("T")),
+  ];
+  for (what, fields, tag) in cases {
+    let mut args = vec!["-b", "128", "--id3v1-only"];
+    args.extend_from_slice(fields);
+    let made = lame.encode(what, &sound, &args);
+    let theirs = Parsed::read(&made);
+    let tail = theirs.id3v1.unwrap_or_else(|| panic!("{what}: no ID3v1 tag"));
+    assert!(theirs.id3v2.is_empty(), "{what}");
+
+    let options = Options::new(Layer::III).with_id3v1(tag);
+    let (written, finished) = write(&options, theirs.audio().iter().copied(), |_| {});
+    assert_eq!(finished.tail(), tail, "{what}");
+    assert_eq!(&written[written.len() - 128..], tail, "{what}");
+    assert_eq!(finished.report().is_empty(), what != "cut", "{what}: {:?}", finished.report());
+  }
+}
+
+/// The frames of a version 2.3 tag as they lie: each one's identifier and
+/// its content.
+fn lying(tag: &[u8]) -> Vec<(&[u8], &[u8])> {
+  let mut frames = Vec::new();
+  let mut at = 10;
+  while at + 10 <= tag.len() && tag[at] != 0 {
+    let len = u32::from_be_bytes(tag[at + 4..at + 8].try_into().unwrap()) as usize;
+    assert_eq!(tag[at + 8..at + 10], [0, 0], "no frame flags");
+    frames.push((&tag[at..at + 4], &tag[at + 10..at + 10 + len]));
+    at += 10 + len;
+  }
+  frames
+}
+
+/// **E3 — LAME's ID3v2 tag and this crate's of the same frames.** LAME
+/// writes version 2.3: its own `TSSE` and `TLEN`, the text given it, a
+/// `TXXX` frame, and the picture. Its tag is read, and the frames it
+/// holds handed to [`Id3v2`](mpegoat::Id3v2) as they are, in their order.
+/// What this crate then writes reads back as the same tag — every frame,
+/// the description and the value of `TXXX`, the picture's type, its MIME
+/// type and its bytes — and neither tag ends a text frame's last string
+/// with a terminator: FFmpeg's does, LAME's and this crate's do not.
+///
+/// Frame by frame the bytes are the same too, where the two choose the
+/// same encoding: every frame LAME writes in ISO-8859-1, the picture
+/// among them. The one difference, by name: **LAME's CLI writes the text
+/// given on its command line in UTF-16 whatever it holds; this crate
+/// writes ISO-8859-1 where the text fits it**, as FFmpeg's muxer does —
+/// so those frames hold the same text in one byte a character, not two
+/// and a byte order mark.
+#[test]
+fn e3_lames_own_id3v2_tag_frame_by_frame() {
+  let Some(lame) = Lame::new() else { return };
+  let art = [
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+    0xFF, 0x00, 0xFF, 0xE0, 0x80,
+  ];
+  let art_at = lame.put("art.jpg", &art);
+  let made = lame.encode(
+    "tagged",
+    &wave(44_100, 2, 1),
+    &[
+      "-b",
+      "128",
+      "--id3v2-only",
+      "--tt",
+      "Title",
+      "--ta",
+      "Artist",
+      "--tl",
+      "Album",
+      "--ty",
+      "2026",
+      "--tn",
+      "7",
+      "--tg",
+      "17",
+      "--tv",
+      "TXXX=mood=calm",
+      "--tv",
+      "TCOM=Composer",
+      "--ti",
+      art_at.to_str().unwrap(),
+    ],
+  );
+  let theirs = Parsed::read(&made);
+  assert!(theirs.id3v1.is_none());
+  let tag = OwnedTag::read(theirs.id3v2, ChapterSizes::Synchsafe);
+  assert_eq!(tag.version, 3);
+  assert_eq!(tag.terminators, 0, "LAME ends no text frame's last string");
+  let named = |id: &[u8; 4]| {
+    tag.frames.iter().find_map(|frame| match frame {
+      OwnedFrame::Text { id: found, description, text } if found == id => {
+        Some((description.as_deref(), text.as_str()))
+      }
+      _ => None,
+    })
+  };
+  assert_eq!(named(b"TIT2"), Some((None, "Title")));
+  assert_eq!(named(b"TRCK"), Some((None, "7")));
+  assert_eq!(named(b"TCON"), Some((None, "Rock")));
+  assert_eq!(named(b"TXXX"), Some((Some("mood"), "calm")));
+  assert!(named(b"TSSE").is_some() && named(b"TLEN").is_some());
+  assert!(tag.frames.iter().any(|frame| matches!(
+    frame,
+    OwnedFrame::Picture { mime_type, kind: 0, description, data }
+      if mime_type == "image/jpeg" && description.is_empty() && data == &art
+  )));
+
+  let written = tag.with(|id3v2| {
+    assert_eq!(id3v2.version(), Id3v2Version::V3);
+    let options = Options::new(Layer::III).with_id3v2(id3v2);
+    write(&options, theirs.audio().iter().copied(), |_| {}).0
+  });
+  let ours = Parsed::read(&written);
+  let own = OwnedTag::read(ours.id3v2, ChapterSizes::Synchsafe);
+  assert_eq!(own, tag, "the same tag, and no terminator in either");
+
+  let (theirs, ours) = (lying(theirs.id3v2), lying(ours.id3v2));
+  assert_eq!(theirs.len(), ours.len());
+  let mut respelled = 0;
+  for (&(id, theirs), &(own_id, ours)) in theirs.iter().zip(&ours) {
+    let what = String::from_utf8_lossy(id);
+    assert_eq!(id, own_id);
+    if theirs[0] == 0 {
+      assert_eq!(ours, theirs, "{what}: ISO-8859-1 in both");
+      continue;
+    }
+    // LAME's UTF-16, little-endian after its mark; this crate's
+    // ISO-8859-1: the same characters, a byte each.
+    assert_eq!((theirs[0], ours[0]), (1, 0), "{what}");
+    let wide: Vec<u16> = theirs[1..]
+      .chunks_exact(2)
+      .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+      .filter(|&unit| unit != 0xFEFF)
+      .collect();
+    let narrow: Vec<u16> = ours[1..].iter().map(|&byte| byte as u16).collect();
+    assert_eq!(wide, narrow, "{what}");
+    respelled += 1;
+  }
+  assert!(respelled >= 6, "{respelled} frames of the command line's text");
+}
