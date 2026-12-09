@@ -185,8 +185,97 @@ fn same_tag(ours: &[u8], theirs: &[u8], what: &str) {
     "{what}: {mine:?} is not {reference:?}"
   );
   assert_eq!(mine.terminators, 0, "{what}");
-  assert!(reference.terminators > 0, "{what}");
-  assert_eq!(theirs.len() - ours.len(), reference.terminators, "{what}");
+  // Byte for byte: FFmpeg's tag with the named differences undone — and
+  // no other byte touched — is this crate's: its header's version,
+  // revision and flags, each frame's identifier, flags and content, the
+  // encoding bytes, the byte order marks, the strings, the padding.
+  let (format, taken) = as_the_format(theirs);
+  assert_eq!(taken, reference.terminators, "{what}");
+  assert!(taken > 0, "{what}");
+  if let Some(at) = (0..ours.len().max(format.len())).find(|&at| ours.get(at) != format.get(at)) {
+    panic!(
+      "{what}: the tags differ at byte {at}: ours {:02X?}, FFmpeg's {:02X?}",
+      &ours[at.saturating_sub(8)..(at + 8).min(ours.len())],
+      &format[at.saturating_sub(8)..(at + 8).min(format.len())],
+    );
+  }
+}
+
+/// FFmpeg's ID3v2 tag with the differences F2 and F3 name undone, and no
+/// other byte touched: each text frame's last terminator taken off — one
+/// zero, or two after UTF-16 — every size counted again, and a version 2.4
+/// `CHAP`'s and `CTOC`'s size written synchsafe, as FFmpeg's are not; and
+/// the bytes taken off.
+fn as_the_format(theirs: &[u8]) -> (Vec<u8>, usize) {
+  let version = theirs[3];
+  let len = support::unsafe_size(&theirs[6..10]);
+  let (body, taken) = frames_as_the_format(&theirs[10..10 + len], version, true);
+  let mut tag = theirs[..6].to_vec();
+  tag.extend_from_slice(&synchsafe(body.len()));
+  tag.extend_from_slice(&body);
+  (tag, taken)
+}
+
+/// Twenty-eight bits as four of seven.
+fn synchsafe(len: usize) -> [u8; 4] {
+  assert!(len < 1 << 28);
+  [
+    (len >> 21) as u8,
+    (len >> 14 & 0x7F) as u8,
+    (len >> 7 & 0x7F) as u8,
+    (len & 0x7F) as u8,
+  ]
+}
+
+/// The frames of `body` as [`as_the_format`] has them, where `top` with
+/// the padding after them.
+fn frames_as_the_format(body: &[u8], version: u8, top: bool) -> (Vec<u8>, usize) {
+  let (mut out, mut taken, mut at) = (Vec::new(), 0, 0);
+  while at < body.len() && body[at] != 0 {
+    let id: [u8; 4] = body[at..at + 4].try_into().unwrap();
+    let plain = version == 3 || (top && matches!(&id, b"CHAP" | b"CTOC"));
+    let size = if plain {
+      u32::from_be_bytes(body[at + 4..at + 8].try_into().unwrap()) as usize
+    } else {
+      support::unsafe_size(&body[at + 4..at + 8])
+    };
+    let flags = &body[at + 8..at + 10];
+    let content = &body[at + 10..at + 10 + size];
+    at += 10 + size;
+    let content = match &id {
+      b"CHAP" => {
+        // Its element identifier and its four times, then its frames.
+        let head = content.iter().position(|&byte| byte == 0).unwrap() + 1 + 16;
+        let (inner, inner_taken) = frames_as_the_format(&content[head..], version, false);
+        taken += inner_taken;
+        [&content[..head], &inner[..]].concat()
+      }
+      [b'T', ..] => {
+        let terminator = if content[0] == 1 { 2 } else { 1 };
+        assert!(
+          content.len() > terminator
+            && content[content.len() - terminator..]
+              .iter()
+              .all(|&byte| byte == 0),
+          "FFmpeg ends {} with a terminator",
+          id.escape_ascii()
+        );
+        taken += terminator;
+        content[..content.len() - terminator].to_vec()
+      }
+      _ => content.to_vec(),
+    };
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&match version {
+      3 => (content.len() as u32).to_be_bytes(),
+      _ => synchsafe(content.len()),
+    });
+    out.extend_from_slice(flags);
+    out.extend_from_slice(&content);
+  }
+  assert!(top || at == body.len());
+  out.extend_from_slice(&body[at..]);
+  (out, taken)
 }
 
 /// Where `ours` and `theirs` differ, as runs of bytes.
