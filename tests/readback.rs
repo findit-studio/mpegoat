@@ -403,7 +403,9 @@ fn tags(corpus: &Corpus, file: &Path) -> Value {
 /// field that ends in spaces, `ÿ` and a year of spaces: FFprobe reads
 /// each otherwise, and the report names each by its field, the ASCII
 /// comment read as given and not named. Beside an ID3v2 tag that gives
-/// FFmpeg text, FFmpeg reads no ID3v1 field, and none is named.
+/// FFmpeg text, FFmpeg reads no ID3v1 field, and none is named; beside
+/// one that gives it none — a title of no character, which it drops — it
+/// reads the ID3v1 tag, and each field is named as when alone.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
@@ -468,24 +470,24 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     |_| {},
   );
   let read = tags(&corpus, &corpus.put("v1.mp3", &stream));
-  for (field, key, given) in [
-    (Id3v1Field::Title, "title", "Déjà vu"),
-    (Id3v1Field::Artist, "artist", "hello  "),
-    (Id3v1Field::Album, "album", "ÿ"),
-    (Id3v1Field::Year, "date", "    "),
-    (Id3v1Field::Comment, "comment", "two words"),
-  ] {
-    let named = finished
-      .report()
-      .uncarried()
-      .contains(&Uncarried::Id3v1Misread { field });
-    assert_eq!(
-      read[key].as_str() != Some(given),
-      named,
-      "{key}: FFmpeg reads {}",
-      read[key]
-    );
-  }
+  let misread = |read: &Value, report: &[Uncarried]| {
+    for (field, key, given) in [
+      (Id3v1Field::Title, "title", "Déjà vu"),
+      (Id3v1Field::Artist, "artist", "hello  "),
+      (Id3v1Field::Album, "album", "ÿ"),
+      (Id3v1Field::Year, "date", "    "),
+      (Id3v1Field::Comment, "comment", "two words"),
+    ] {
+      let named = report.contains(&Uncarried::Id3v1Misread { field });
+      assert_eq!(
+        read[key].as_str() != Some(given),
+        named,
+        "{key}: FFmpeg reads {}",
+        read[key]
+      );
+    }
+  };
+  misread(&read, finished.report().uncarried());
   assert_eq!(finished.report().uncarried().len(), 4);
 
   // Beside an ID3v2 tag of text, FFmpeg reads no ID3v1 field: none named.
@@ -498,6 +500,20 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   assert_eq!(read["title"], "B6");
   assert_eq!(read["artist"], Value::Null);
   assert!(finished.report().is_empty(), "{:?}", finished.report());
+
+  // Beside an ID3v2 tag that gives FFmpeg no text, it reads the ID3v1
+  // tag: each field named as when alone.
+  let dropped = [TextFrame::new(FrameId::TIT2, "")];
+  let options = Options::new(Layer::III)
+    .with_id3v2(Id3v2::new().with_text(&dropped))
+    .with_id3v1(v1);
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let read = tags(&corpus, &corpus.put("dropped.mp3", &stream));
+  assert_eq!(read["comment"], "two words");
+  let report = finished.report().uncarried();
+  assert_eq!(report[0], Uncarried::Id3v2EmptyText { at: Place::Text(0) });
+  misread(&read, &report[1..]);
+  assert_eq!(report.len(), 5);
 }
 
 /// **B7 — every picture the format allows reads back, and the ones it
