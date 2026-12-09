@@ -59,7 +59,7 @@
 //! `want` — LAME's scheme (`addVbr`), and FFmpeg's (`mp3_xing_add_frame`,
 //! `mp3enc.c` 292–316). So the bag always holds between 200 and 399
 //! counts evenly spread over the frames so far, and entry `i` is the count
-//! at `i` percent of the bag ([`Bag`], law X2).
+//! at `i` percent of the bag (law X2).
 
 use crate::{crc, header::FrameHeader};
 

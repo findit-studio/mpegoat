@@ -11,8 +11,8 @@
 //! | [`Writer::frame`] | one coded frame, as the encoder made it | [`Yielded`]: before the first frame the reserved Xing frame, then the frame itself |
 //! | [`Writer::finish`] | — | [`Finished`]: the tail to write at the stream's end, and the [`Patch`] — the Xing frame filled in, and where it lies |
 //!
-//! [`mpegoat::io`](crate::io) is the same three steps over a
-//! [`std::io::Write`].
+//! `mpegoat::io`, with the `std` feature, is the same three steps over a
+//! `std::io::Write`.
 //!
 //! # What a stream is
 //!

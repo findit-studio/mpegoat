@@ -25,6 +25,12 @@
 //! over every length and alignment, and `benches/crc16.rs` measures what
 //! the folding gains.
 //!
+//! Under Miri the x86-64 folding runs wherever the target's features hold
+//! it (`-C target-feature=+pclmulqdq,+ssse3`), which is how its `unsafe`
+//! is checked on a machine that is not one; Miri has no PMULL, so there
+//! the AArch64 folding is held off, and the folding in portable
+//! arithmetic the laws keep (`simd::soft`) stands for it.
+//!
 //! # The folding
 //!
 //! A bit-reflected CRC reads a message as a polynomial over GF(2) whose
@@ -41,16 +47,31 @@
 //! bits, congruent mod P. Four registers fold side by side, 512 bits
 //! ahead, then into one. A last run short of a block is folded by
 //! splitting the register and the run at the last sixteen bytes
-//! ([`shuffles`]). The one register left is reduced by three more folds —
+//! (`shuffles`). The one register left is reduced by three more folds —
 //! to 80 bits, 48, then 32 — and a Barrett reduction, with no table
-//! ([`reduce`]): the tables are the scalar road's, and a frame is summed
+//! (`reduce`): the tables are the scalar road's, and a frame is summed
 //! once every 26 ms of audio, by when they have left the cache.
 //!
 //! Every constant is computed at compile time from the polynomial
-//! ([`x_pow_mod`], [`quotient`]), none written down.
+//! (`x_pow_mod`, `quotient`), none written down.
 
-/// The polynomial x¹⁶ + x¹⁵ + x² + 1, bit `j` its coefficient of x^j.
+/// The polynomial x¹⁶ + x¹⁵ + x² + 1, bit `j` its coefficient of x^j: what
+/// the folding's constants are computed from, where there is a folding.
+#[cfg(any(
+  test,
+  all(target_arch = "x86_64", not(mpegoat_force_scalar)),
+  all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    not(mpegoat_force_scalar),
+    not(miri)
+  )
+))]
 const POLY: u32 = 0x1_8005;
+
+/// The bytes of one register of the folding: a run shorter than this is
+/// the scalar road's on every CPU.
+const BLOCK: usize = 16;
 
 /// The same polynomial without its leading term, bit-reflected: what a
 /// byte-wise or bit-wise update xors in.
@@ -109,12 +130,7 @@ pub enum Backend {
 /// [`Backend::Scalar`] everywhere.
 #[allow(unreachable_code)]
 pub fn backend() -> Backend {
-  #[cfg(all(
-    target_arch = "x86_64",
-    not(mpegoat_force_scalar),
-    not(miri),
-    feature = "std"
-  ))]
+  #[cfg(all(target_arch = "x86_64", not(mpegoat_force_scalar), feature = "std"))]
   if std::arch::is_x86_feature_detected!("pclmulqdq")
     && std::arch::is_x86_feature_detected!("ssse3")
   {
@@ -123,7 +139,6 @@ pub fn backend() -> Backend {
   #[cfg(all(
     target_arch = "x86_64",
     not(mpegoat_force_scalar),
-    not(miri),
     not(feature = "std"),
     target_feature = "pclmulqdq",
     target_feature = "ssse3"
@@ -161,7 +176,7 @@ pub fn backend() -> Backend {
 #[inline]
 #[allow(unsafe_code)]
 pub fn crc16(crc: u16, bytes: &[u8]) -> u16 {
-  if bytes.len() < simd::BLOCK {
+  if bytes.len() < BLOCK {
     return scalar(crc, bytes);
   }
   match backend() {
@@ -169,7 +184,7 @@ pub fn crc16(crc: u16, bytes: &[u8]) -> u16 {
     // PCLMULQDQ and SSSE3 — asked at run time, or held by the target's
     // features — which, with x86-64's own SSE2, is every feature the
     // function is compiled with.
-    #[cfg(all(target_arch = "x86_64", not(mpegoat_force_scalar), not(miri)))]
+    #[cfg(all(target_arch = "x86_64", not(mpegoat_force_scalar)))]
     Backend::Pclmulqdq => unsafe { simd::x86_64::crc16(crc, bytes) },
     // SAFETY: `backend` answers `Pmull` only where the CPU has `aes`,
     // which holds PMULL — asked at run time, or held by the target's
@@ -212,12 +227,20 @@ pub fn bytewise(mut crc: u16, bytes: &[u8]) -> u16 {
   crc
 }
 
-/// The folding's arithmetic and its two instruction sets.
+/// The folding's arithmetic and its two instruction sets: compiled where
+/// one of the two is, and for the laws.
+#[cfg(any(
+  test,
+  all(target_arch = "x86_64", not(mpegoat_force_scalar)),
+  all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    not(mpegoat_force_scalar),
+    not(miri)
+  )
+))]
 mod simd {
   use super::POLY;
-
-  /// The bytes of one register.
-  pub(super) const BLOCK: usize = 16;
 
   /// x^`n` mod P, bit `j` the coefficient of x^j.
   pub(super) const fn x_pow_mod(n: u32) -> u64 {
@@ -321,7 +344,7 @@ mod simd {
     ((v >> 112) ^ (clmul(q, P) >> 111)) as u16
   }
 
-  #[cfg(all(target_arch = "x86_64", not(mpegoat_force_scalar), not(miri)))]
+  #[cfg(all(target_arch = "x86_64", not(mpegoat_force_scalar)))]
   pub(super) mod x86_64 {
     use core::arch::x86_64::{
       __m128i, _mm_and_si128, _mm_andnot_si128, _mm_clmulepi64_si128, _mm_cmpgt_epi8,
@@ -329,7 +352,7 @@ mod simd {
       _mm_shuffle_epi8, _mm_unpackhi_epi64, _mm_xor_si128,
     };
 
-    use super::{BLOCK, K128_HI, K128_LO, K512_HI, K512_LO, SHUFFLES, reduce};
+    use super::{super::BLOCK, K128_HI, K128_LO, K512_HI, K512_LO, SHUFFLES, reduce};
 
     /// Sixteen bytes as a register, as they lie in memory.
     #[inline]
@@ -434,7 +457,7 @@ mod simd {
       vreinterpretq_u8_u64, vreinterpretq_u64_u8,
     };
 
-    use super::{BLOCK, K128_HI, K128_LO, K512_HI, K512_LO, SHUFFLES, reduce};
+    use super::{super::BLOCK, K128_HI, K128_LO, K512_HI, K512_LO, SHUFFLES, reduce};
 
     /// Sixteen bytes as a register, as they lie in memory.
     #[inline]
@@ -518,9 +541,9 @@ mod simd {
     //! The folding in portable arithmetic, for the laws: the same
     //! registers, constants and steps as the two instruction sets', the
     //! multiplication a loop. It proves the arithmetic on every target,
-    //! Miri's among them, where the instructions themselves cannot run.
+    //! those among them where the instructions themselves cannot run.
 
-    use super::{BLOCK, K128_HI, K128_LO, K512_HI, K512_LO, SHUFFLES, reduce};
+    use super::{super::BLOCK, K128_HI, K128_LO, K512_HI, K512_LO, SHUFFLES, reduce};
 
     /// Two 64-bit halves multiplied without carries.
     pub(in super::super) fn clmul(a: u64, b: u64) -> u128 {
@@ -633,7 +656,12 @@ mod tests {
   /// or, under Miri, enough of them to meet every branch.
   fn lengths() -> impl Iterator<Item = usize> {
     let step = if cfg!(miri) { 7 } else { 1 };
-    (0..=300).step_by(step).chain([417, 1440, 1441, 4096 + 5])
+    let longer: &[usize] = if cfg!(miri) {
+      &[417, 1441]
+    } else {
+      &[417, 1440, 1441, 4096 + 5]
+    };
+    (0..=300).step_by(step).chain(longer.iter().copied())
   }
 
   /// **C1 — the checksum is CRC-16/ARC.** Its check value, of the nine
@@ -664,7 +692,12 @@ mod tests {
     for len in lengths() {
       for align in 0..alignments {
         let bytes = &data[align..align + len];
-        for start in [0u16, 0xFFFF, 0x1D0F, 0x8005] {
+        let starts: &[u16] = if cfg!(miri) {
+          &[0, 0x1D0F]
+        } else {
+          &[0, 0xFFFF, 0x1D0F, 0x8005]
+        };
+        for &start in starts {
           let expected = bitwise(start, bytes);
           assert_eq!(scalar(start, bytes), expected, "scalar, {len} at {align}");
           assert_eq!(
@@ -678,7 +711,7 @@ mod tests {
             "{:?}, {len} at {align}",
             backend()
           );
-          if len >= simd::BLOCK {
+          if len >= BLOCK {
             assert_eq!(
               simd::soft::crc16(start, bytes),
               expected,
@@ -695,9 +728,9 @@ mod tests {
   /// dispatcher takes the carry-less multiply, so C2 tested it — and the
   /// function itself, called directly, answers as the definition does.
   #[test]
-  #[cfg(not(any(mpegoat_force_scalar, miri)))]
+  #[cfg(not(mpegoat_force_scalar))]
   fn c3_the_instruction_set_the_cpu_has_is_the_one_tested() {
-    let data = noise(2048, 0x1234_5678);
+    let data = noise(if cfg!(miri) { 300 } else { 2048 }, 0x1234_5678);
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("pclmulqdq")
       && std::arch::is_x86_feature_detected!("ssse3")
@@ -710,7 +743,7 @@ mod tests {
         assert_eq!(folded, bitwise(0xA5A5, &data[..len]), "{len}");
       }
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
     if std::arch::is_aarch64_feature_detected!("aes") {
       assert_eq!(backend(), Backend::Pmull);
       for len in (16..data.len()).step_by(3) {
