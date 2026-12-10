@@ -4612,6 +4612,8 @@ mod tests {
         false,
         [false; 2],
       ),
+      (v4, &[user("REPLAYGAIN_TRACK_GAI", "-3")], false, [false; 2]),
+      (v4, &[user("REPLAYGAIN_ALBUM", "-3")], false, [false; 2]),
       (
         v4,
         &[user("REPLAYGAIN_TRACK_GAIN", "-3")],

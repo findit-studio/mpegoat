@@ -342,14 +342,18 @@ fn ffmpeg_gained(corpus: &Corpus, file: &Path) -> Vec<u8> {
 /// album's peak alone, to `--rva-album`, the same; an empty value FFmpeg
 /// alone, at 0 dB; −21474.83648 dB mpg123 alone, −21474.83647 dB and
 /// −4294967308 dB — −12 to FFmpeg, which keeps an `int`'s low 32 bits —
-/// both; a `TXXX` of another name, neither. Of an unsynchronised version
-/// 2.3 tag mpg123 takes none, as it skips the tag, and FFmpeg the one
-/// before the first zero, not after; of version 2.4, both. The tag's gain
-/// with none in the Xing frame both apply, and nothing is reported. The
-/// peak beside a gain FFmpeg reads, and keeps +10 dB to +6 by a peak of
-/// one half, and mpg123 does not: reported to mpg123. Of a peak beside no
-/// gain FFmpeg reads no replay gain at all — its filter's 10 dB more not
-/// applied, as beside a gain of 0 dB they are — reported to both.
+/// both; a `TXXX` of another name, or of one that only opens with a
+/// key's, neither; beside a gain mpg123 does not apply, of no encoder
+/// string or of no originator, FFmpeg alone; beside `LAME3.90.`, a
+/// track's gain both, and nothing raised, an album's FFmpeg, and the
+/// Xing frame's track gain raised. Of an unsynchronised version 2.3 tag
+/// mpg123 takes none, as it skips the tag, and FFmpeg the one before the
+/// first zero, not after; of version 2.4, both. The tag's gain with none
+/// in the Xing frame both apply, and nothing is reported. The peak beside
+/// a gain FFmpeg reads, and keeps +10 dB to +6 by a peak of one half, and
+/// mpg123 does not: reported to mpg123. Of a peak beside no gain FFmpeg
+/// reads no replay gain at all — its filter's 10 dB more not applied, as
+/// beside a gain of 0 dB they are — reported to both.
 #[test]
 #[ignore = "requires the ffmpeg, ffprobe and mpg123 CLIs"]
 fn b4_a_gain_mpg123_will_not_apply_is_reported() {
@@ -603,6 +607,9 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       Heard::Twelve,
       Heard::Silent,
     ),
+    // A name that only opens with the key's neither reader takes:
+    // FFmpeg's matches whole, and mpg123's a gain's or a peak's whole.
+    ("REPLAYGAIN_TRACK_GAI", "-12.00 dB", Heard::Six, Heard::Six),
     ("mood", "-12.00 dB", Heard::Six, Heard::Six),
   ] {
     let what = format!("{description} = {value:?}");
@@ -637,6 +644,103 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       "{what}: mpg123"
     );
   }
+  // A gain mpg123 does not apply — beside no encoder string, or of no
+  // originator — the tag's takes no place of: mpg123 applies the tag's
+  // as it would alone, and the Xing frame's gain, alone, not at all;
+  // FFmpeg applies the tag's in place of the Xing frame's. FFmpeg alone
+  // named, beside the gain unheeded.
+  let text = [TextFrame::user("REPLAYGAIN_TRACK_GAIN", "-12.00 dB")];
+  for (encoder, originator) in [
+    (Encoder::NONE, Originator::Automatic),
+    (lame, Originator::Unset),
+  ] {
+    let what = format!("{encoder:?}, {originator:?}, beside the tag's");
+    let bare = Options::new(Layer::III).with_encoder(encoder);
+    let tagged = bare.with_id3v2(Id3v2::new().with_text(&text));
+    let (file, report) = gained(
+      &corpus,
+      &frames,
+      "unapplied.mp3",
+      &tagged,
+      track(originator),
+    );
+    assert_eq!(
+      report,
+      [
+        Uncarried::ReplayGainUnheeded,
+        overridden(ffmpeg),
+        peak_unread
+      ],
+      "{what}"
+    );
+    let (alone, _) = gained(
+      &corpus,
+      &frames,
+      "tag-alone.mp3",
+      &tagged,
+      ReplayGain::new(),
+    );
+    let (xing, _) = gained(&corpus, &frames, "xing-alone.mp3", &bare, track(originator));
+    let by_tag = corpus.mpg123(&["--rva-mix"], &alone);
+    assert!(by_tag != corpus.mpg123(&[], &alone), "{what}: mpg123");
+    assert!(
+      corpus.mpg123(&["--rva-mix"], &file) == by_tag,
+      "{what}: mpg123"
+    );
+    assert!(
+      corpus.mpg123(&["--rva-mix"], &xing) == corpus.mpg123(&[], &xing),
+      "{what}: mpg123"
+    );
+    let by_tag = ffmpeg_gained(&corpus, &alone);
+    assert!(by_tag != ffmpeg_gained(&corpus, &xing), "{what}: FFmpeg");
+    assert!(ffmpeg_gained(&corpus, &file) == by_tag, "{what}: FFmpeg");
+  }
+
+  // Beside a LAME before 3.95, the gain mpg123 takes from the tag it does
+  // not raise: of the track's kind, both readers take the tag's, and
+  // nothing is raised; of the album's, mpg123 still raises the Xing
+  // frame's track gain, −6 dB to none.
+  let old = Encoder::new(b"LAME3.90.").unwrap();
+  for (description, by_mpg123, raised) in [
+    ("REPLAYGAIN_TRACK_GAIN", Heard::Twelve, false),
+    ("REPLAYGAIN_ALBUM_GAIN", Heard::Zero, true),
+  ] {
+    let what = format!("{description}, beside LAME3.90.");
+    let text = [TextFrame::user(description, "-12.00 dB")];
+    let options = Options::new(Layer::III)
+      .with_encoder(old)
+      .with_id3v2(Id3v2::new().with_text(&text));
+    let (file, report) = gained(
+      &corpus,
+      &frames,
+      "old-tagged.mp3",
+      &options,
+      track(Originator::Automatic),
+    );
+    let mut expected = Vec::new();
+    if raised {
+      expected.push(Uncarried::ReplayGainRaised);
+    }
+    expected.push(overridden(ffmpeg));
+    if !raised {
+      expected.push(overridden(mpg123));
+    }
+    expected.push(peak_unread);
+    assert_eq!(report, expected, "{what}");
+    let pcm = ffmpeg_gained(&corpus, &file);
+    assert_eq!(
+      heard(&pcm, &twelve.0, &six.0, &zero, &what),
+      Heard::Twelve,
+      "{what}: FFmpeg"
+    );
+    let pcm = corpus.mpg123(&["--rva-mix"], &file);
+    assert_eq!(
+      heard(&pcm, &twelve.1, &six.1, &plain, &what),
+      by_mpg123,
+      "{what}: mpg123"
+    );
+  }
+
   // An album's peak alone, to `--rva-album`: mpg123 drops the Xing
   // frame's album gain for it; FFmpeg keeps it.
   let text = [TextFrame::user("REPLAYGAIN_ALBUM_PEAK", "0.5")];
@@ -1685,7 +1789,9 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
 /// as its genre — or otherwise, and named: a number past its list, a
 /// number where the format makes none, `((`, a value after a number in
 /// parentheses; a list's values after the first it prints where its
-/// values are numbers, and the list is named. ID3v2 text past ASCII it
+/// values are numbers, and the list is named. The genre of a tag it skips
+/// it prints none of, and none is named; of a version 2.4 tag written
+/// unsynchronised, which it reads, it is named. ID3v2 text past ASCII it
 /// prints as written, of either version, and none is named.
 #[test]
 #[ignore = "requires the mpg123 CLI"]
@@ -1859,6 +1965,37 @@ fn b9_the_tags_mpg123_prints_are_the_text_given_or_reported() {
     assert_eq!(
       report.contains(&Uncarried::Id3v2ValuesUnread { at: Place::Text(0) }),
       values.len() > 1,
+      "{what}: {report:?}"
+    );
+  }
+
+  // The genre of a tag mpg123 skips it does not print, and none is named
+  // to it: of version 2.3, written unsynchronised, beside a title whose
+  // `ÿ` the scheme puts a zero after; of version 2.4, which it reads,
+  // printed and named.
+  let text = [new(b"TCON", "148"), new(b"TIT2", "ÿà")];
+  for (version, as_printed, named) in [(v3, "", false), (v4, "Unknown", true)] {
+    let what = format!("{version:?}, unsynchronised");
+    let tag = Id3v2::new()
+      .with_version(version)
+      .with_unsynchronisation(true)
+      .with_text(&text);
+    let options = Options::new(Layer::III).with_id3v2(tag);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let printed = corpus.mpg123_tags(&corpus.put("b9-tcon-skipped.mp3", &stream));
+    assert_eq!(printed[4], as_printed, "{what}");
+    let report = finished.report().uncarried();
+    assert_eq!(
+      report.contains(&Uncarried::Id3v2GenreRenamed {
+        at: Place::Text(0),
+        reader: Reader::Mpg123,
+      }),
+      named,
+      "{what}: {report:?}"
+    );
+    assert_eq!(
+      report.contains(&Uncarried::Id3v2Skipped),
+      !named,
       "{what}: {report:?}"
     );
   }
