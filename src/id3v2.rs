@@ -3872,7 +3872,11 @@ mod tests {
   /// it falls in it reads cut short, and after it reads from the wrong
   /// place. A title before an altered picture gives text; a chapter
   /// alone gives none; a UTF-16 title of one character, cut short, is
-  /// empty to it, of two is not; a `TXXX` cut short still decodes.
+  /// empty to it, of two is not; a `TXXX` cut short still decodes; and
+  /// of a picture whose last bytes FFmpeg reads as frames, a header of
+  /// no size — which it passes — and a title gives the title, and a
+  /// header that opens with a zero — taken for the padding, where it
+  /// stops — and a title gives none.
   #[test]
   fn i12_text_ffmpeg_takes_from_a_tag_it_misreads() {
     let picture = [Picture::new("image/png", &[0xFF, 0xE0, 1, 2])];
@@ -3882,6 +3886,10 @@ mod tests {
     let one = [TextFrame::new(FrameId::TIT2, "é")];
     let two = [TextFrame::new(FrameId::TIT2, "éa")];
     let user = [TextFrame::user("é", "x")];
+    let passing: [u8; 78] = landing(LANDED);
+    let landed = [Picture::new("image/png", &passing)];
+    let stopping: [u8; 90] = landing(STOPPED);
+    let stopped = [Picture::new("image/png", &stopping)];
     fn v3(tag: Id3v2<'_>) -> Id3v2<'_> {
       tag
         .with_version(Id3v2Version::V3)
@@ -3897,9 +3905,35 @@ mod tests {
       (v3(Id3v2::new().with_text(&one)), false),
       (v3(Id3v2::new().with_text(&two)), true),
       (v3(Id3v2::new().with_text(&user)), true),
+      (v3(Id3v2::new().with_pictures(&landed)), true),
+      (v3(Id3v2::new().with_pictures(&stopped)), false),
     ] {
       assert!(tag.unsync_misread(), "{tag:?}");
       assert_eq!(tag.gives_text(), gives, "{tag:?}");
     }
+    // Without the title, nothing; the header of no size passed all the
+    // same.
+    let empty: [u8; 78] = landing(&[b"ZZZZ".as_slice(), &[0; 22]].concat());
+    let landed = [Picture::new("image/png", &empty)];
+    assert!(!v3(Id3v2::new().with_pictures(&landed)).gives_text());
+  }
+
+  /// A header of no size, and a title.
+  const LANDED: &[u8] = b"ZZZZ\0\0\0\0\0\0TIT2\0\0\0\x06\0\0\0hello";
+  /// A header that opens with a zero, of four bytes, and a title.
+  const STOPPED: &[u8] = b"\0PAD\0\0\0\x04\0\0xxxxTIT2\0\0\0\x06\0\0\0hello";
+
+  /// A picture of as many `FF E0` pairs as `tail` has bytes — the zeros
+  /// unsynchronisation puts in, which FFmpeg's reader of version 2.3
+  /// takes for the frame's last bytes, and reads as frames — and then
+  /// `tail`. The `B6` law holds FFmpeg to both tails.
+  fn landing<const N: usize>(tail: &[u8]) -> [u8; N] {
+    assert_eq!(N, 3 * tail.len());
+    let mut data = [0u8; N];
+    for pair in data[..2 * tail.len()].chunks_exact_mut(2) {
+      pair.copy_from_slice(&[0xFF, 0xE0]);
+    }
+    data[2 * tail.len()..].copy_from_slice(tail);
+    data
   }
 }

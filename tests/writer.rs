@@ -1446,6 +1446,8 @@ fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
       *b"Info",
     ),
     (Version::Mpeg2, ChannelMode::Mono, true, 4 + 9, *b"Xing"),
+    // `VBRI` 32 bytes after the header, a CRC or none.
+    (Version::Mpeg1, ChannelMode::Stereo, true, 4 + 32, *b"VBRI"),
   ] {
     let unprotected = header(version, Layer::III, 9, 0, false, mode);
     let plain = FrameHeader::from_bits(unprotected.bits() & !(u32::from(protected) << 16)).unwrap();
@@ -1488,14 +1490,15 @@ fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
 /// the ID3v1 tag after it and a free format stream's Xing frame before
 /// it, is of no more than 65,538 bytes, as its last look reads four bytes
 /// from the 65,536th (`mp3_read_header`, `libavformat/mp3dec.c` 414–431
-/// in FFmpeg 9.0.1). A first frame unlike the rest in a bit FFmpeg
-/// compares is named skipped, and in a bit it does not, nothing; two
-/// first frames unlike the rest and each other, both; and of two frames,
-/// the stream is named short. Frames each unlike the next are named
-/// short at 65,538 bytes and not at 65,539, with the ID3v1 tag and
-/// without; a pair that starts at the 65,536th byte is found, the frames
-/// before it named skipped, and one a byte later is not, and nothing is
-/// named. A free format stream, of whose headers FFmpeg reads none, is
+/// in FFmpeg 9.0.1); the ID3v2 tag, which it reads first, it does not
+/// count. A first frame unlike the rest in a bit FFmpeg compares is
+/// named skipped, and in a bit it does not, nothing; two first frames
+/// unlike the rest and each other, both; and of two frames, the stream is
+/// named short. Frames each unlike the next are named short at 65,538
+/// bytes and not at 65,539, with the ID3v1 tag and without, and with an
+/// ID3v2 tag before them; a pair that starts at the 65,536th byte is
+/// found, the frames before it named skipped, and one a byte later is
+/// not, and nothing is named. A free format stream, of whose headers FFmpeg reads none, is
 /// named short at 65,538 bytes, its Xing frame counted, and not at
 /// 65,539, and no frame of it is named skipped.
 #[test]
@@ -1580,11 +1583,16 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
   };
   let bytes = |frames: &[Vec<u8>]| frames.iter().map(Vec::len).sum::<usize>();
   let id3v1 = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("W14"));
+  // The ID3v2 tag FFmpeg reads before its search, which counts none of it.
+  let title = [TextFrame::new(FrameId::TIT2, "W14")];
+  let id3v2 = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&title));
   for (options, faster, padded, tagged) in [
     (&seekable, 0, 69, 0),
     (&seekable, 0, 70, 0),
     (&id3v1, 3, 43, 128),
     (&id3v1, 3, 44, 128),
+    (&id3v2, 0, 69, 0),
+    (&id3v2, 0, 70, 0),
   ] {
     let count = 157 - usize::from(tagged > 0);
     let frames = alternating(count, faster, padded);
