@@ -104,12 +104,12 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 8 KiB, a [`Head`] about 700 bytes, and neither
+//! A [`Writer`] is about 9 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 8
+//! are the caller's own, borrowed until the head is written. Of the 9
 //! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — and about 2 KiB the
+//! stream's may be, twice a stated bit rate's — and about 2.5 KiB the
 //! report, which holds every line it can have. Nothing here allocates, so
 //! no allocation can fail.
 
@@ -118,9 +118,9 @@ use core::fmt;
 use crate::{
   crc,
   header::{ChannelMode, FrameHeader, HeaderRefusal, Layer},
-  id3v1::{ID3V1_LEN, Id3v1},
-  id3v2::{Head, Id3v2, Id3v2Refusal},
-  report::{Report, Uncarried},
+  id3v1::{ID3V1_LEN, Id3v1, Readers},
+  id3v2::{Head, Id3v2, Id3v2Refusal, TagGain},
+  report::{Reader, Report, Uncarried},
   xing::{Bag, Encoder, Fields, Gapless, ReplayGain, XingFrame},
 };
 
@@ -612,8 +612,9 @@ pub struct Writer {
   /// where readers will not take it, as any other is.
   gapless: Option<Gapless>,
   replay_gain: ReplayGain,
-  /// Whether the ID3v2 tag holds a replay gain of its own.
-  v2_gain: bool,
+  /// The replay gain readers take from the ID3v2 tag in place of the
+  /// Xing frame's.
+  tag_gain: TagGain,
 }
 
 impl fmt::Debug for Writer {
@@ -638,12 +639,13 @@ impl Writer {
     let mut report = Report::new();
     // Layer I and II streams are frames alone.
     let tagged = matches!(options.layer, Layer::III);
-    // Whether FFmpeg takes text from the ID3v2 tag, and so does not read
-    // the ID3v1 tag.
-    let mut v2_text = false;
-    // Whether the ID3v2 tag holds a replay gain readers take before the
-    // Xing frame's.
-    let mut v2_gain = false;
+    // What readers read of the ID3v1 tag: FFmpeg none where it takes
+    // text from the ID3v2 tag, mpg123 the fields the ID3v2 tag gives it
+    // none of.
+    let mut readers = Readers::ALL;
+    // The replay gain readers take from the ID3v2 tag before the Xing
+    // frame's.
+    let mut tag_gain = TagGain::default();
     let head = match options.id3v2 {
       Some(tag) if tagged => {
         let head = tag.encode()?;
@@ -657,8 +659,11 @@ impl Writer {
           report.push(Uncarried::Id3v2Skipped);
         }
         tag.misread(&mut report);
-        v2_text = tag.gives_text();
-        v2_gain = tag.holds_replay_gain();
+        readers = Readers {
+          ffmpeg: !tag.gives_text(),
+          mpg123: tag.mpg123_gaps(),
+        };
+        tag_gain = tag.replay_gain();
         head
       }
       Some(_) => {
@@ -668,7 +673,7 @@ impl Writer {
       None => Head::none(),
     };
     let id3v1 = match options.id3v1 {
-      Some(tag) if tagged => Some(tag.encode(&mut report, !v2_text)),
+      Some(tag) if tagged => Some(tag.encode(&mut report, readers)),
       Some(_) => {
         report.push(Uncarried::Id3v1);
         None
@@ -708,7 +713,7 @@ impl Writer {
       audio_crc: 0,
       gapless: None,
       replay_gain: ReplayGain::new(),
-      v2_gain,
+      tag_gain,
     };
     Ok((writer, head))
   }
@@ -934,7 +939,7 @@ impl Writer {
       audio_crc,
       gapless,
       replay_gain,
-      v2_gain,
+      tag_gain,
       ..
     } = self;
     let mut len = head_len.saturating_add(audio_len);
@@ -1004,11 +1009,33 @@ impl Writer {
           report.push(Uncarried::ReplayGainUnheeded);
         }
         // Written, and applied otherwise.
-        if replay_gain.raised_beside(encoder) {
+        if replay_gain.raised_beside(encoder, tag_gain.mpg123) {
           report.push(Uncarried::ReplayGainRaised);
         }
-        if v2_gain && replay_gain.has_gain() {
-          report.push(Uncarried::ReplayGainOverridden);
+        // Written, and taken from the ID3v2 tag in its place: by FFmpeg
+        // all of it, by mpg123 the gains it would apply of each kind.
+        if tag_gain.ffmpeg && replay_gain.has_gain() {
+          report.push(Uncarried::ReplayGainOverridden {
+            reader: Reader::Ffmpeg,
+          });
+        }
+        let applied = replay_gain.applied_by_mpg123(encoder);
+        if (0..2).any(|kind| applied[kind] && tag_gain.mpg123[kind]) {
+          report.push(Uncarried::ReplayGainOverridden {
+            reader: Reader::Mpg123,
+          });
+        }
+        // Written, and not read: by FFmpeg beside no gain, by mpg123 in
+        // any case.
+        if replay_gain.peak() != 0 {
+          if !replay_gain.has_gain() {
+            report.push(Uncarried::ReplayGainPeakUnread {
+              reader: Reader::Ffmpeg,
+            });
+          }
+          report.push(Uncarried::ReplayGainPeakUnread {
+            reader: Reader::Mpg123,
+          });
         }
         Some(Patch {
           offset: head_len,

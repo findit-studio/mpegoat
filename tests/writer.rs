@@ -526,11 +526,7 @@ proptest! {
 /// contents is still FFmpeg's, the bag halved eight times over.
 #[test]
 fn w4_a_long_stream_is_written_in_constant_memory() {
-  assert!(
-    size_of::<Writer>() <= 8 * 1024 + 512,
-    "{}",
-    size_of::<Writer>()
-  );
+  assert!(size_of::<Writer>() <= 9 * 1024, "{}", size_of::<Writer>());
   assert!(size_of::<Head<'_>>() <= 1024, "{}", size_of::<Head<'_>>());
   assert!(
     size_of::<mpegoat::Finished>() <= 5 * 1024 + 512,
@@ -1018,23 +1014,32 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// and readers drop cannot be beside; a free format stream is searched
 /// by FFmpeg from no header, so skips no frame; a text frame FFmpeg takes
 /// at the tag's top level, where it would read the frame otherwise, keeps
-/// it from reading the ID3v1 tag; and a layer I or II stream, which
-/// leaves out both tags, judges neither. The most is 29 — a sink that
-/// cannot seek under a named encoder, a delay and a replay gain, one free
-/// format frame; a version 2.4 tag whose only text of its own is empty,
-/// and a chapter of a genre that opens with a number, a list, a key two
-/// frames share and a frame of 128 bytes; and every ID3v1 field cut,
-/// respelled and misread, and a genre past FFmpeg's list — and the report
-/// holds every one of them, in the order they were found, none dropped.
+/// it from reading the ID3v1 tag — a `TXXX` of a replay gain among them;
+/// a genre of the tag mpg123 reads keeps it from printing ID3v1's; and a
+/// layer I or II stream, which leaves out both tags, judges neither. The
+/// most is 36 — a sink that cannot seek under a named encoder, a delay
+/// and a replay gain, one free format frame; a version 2.4 tag whose only
+/// text of its own is empty to FFmpeg — an album, and a genre list whose
+/// second value is past mpg123's list — a chapter of a genre that opens
+/// with a number, a list, a key two frames share and a frame of 128
+/// bytes, and a chapter of no title; and every ID3v1 field cut,
+/// respelled and misread to both readers, and a genre past FFmpeg's list
+/// — and the report holds every one of them, in the order they were
+/// found, none dropped.
 #[test]
 fn w10_the_fullest_report_holds_every_line() {
-  use mpegoat::{Chapter, Id3v1Field, Id3v2Version, Place};
+  use mpegoat::{Chapter, Id3v1Field, Id3v2Version, Place, Reader};
 
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
   let frame = free_frame(first, 500, false, 1);
-  // An empty first value, which FFmpeg does not take: FFmpeg takes no
-  // text from the tag, and reads the ID3v1 tag.
-  let text = [TextFrame::new(FrameId::TALB, "")];
+  // Empty first values, which FFmpeg does not take: FFmpeg takes no text
+  // from the tag, and reads the ID3v1 tag. mpg123 reads the genre's
+  // second, past its list.
+  let genres = ["", "148"];
+  let text = [
+    TextFrame::new(FrameId::TALB, ""),
+    TextFrame::list(FrameId::TCON, &genres),
+  ];
   let artists = ["Ana", "Bo"];
   let note = "w".repeat(130);
   let chapter = [
@@ -1044,7 +1049,7 @@ fn w10_the_fullest_report_holds_every_line() {
     TextFrame::user("Title", "Ouverture"),
     TextFrame::new(FrameId::new(*b"TIT3"), &note),
   ];
-  let chapters = [Chapter::new(0, 26, &chapter)];
+  let chapters = [Chapter::new(0, 26, &chapter), Chapter::new(26, 52, &[])];
   // 31 characters: the first ISO-8859-1's and past ASCII, the rest none
   // of ISO-8859-1's; and five for the year.
   let long = format!("é{}", "—".repeat(30));
@@ -1073,13 +1078,21 @@ fn w10_the_fullest_report_holds_every_line() {
   let chapter = |frame| Place::ChapterText { chapter: 0, frame };
   let mut every = vec![
     Uncarried::Id3v2EmptyText { at: Place::Text(0) },
-    Uncarried::Id3v2ValuesUnread { at: chapter(1) },
-    Uncarried::Id3v2GenreRenamed { at: chapter(0) },
+    Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
+    Uncarried::Id3v2GenreRenamed {
+      at: chapter(0),
+      reader: Reader::Ffmpeg,
+    },
+    Uncarried::Id3v2GenreRenamed {
+      at: Place::Text(1),
+      reader: Reader::Mpg123,
+    },
     Uncarried::Id3v2KeyShared {
       at: chapter(3),
       first: chapter(2),
     },
     Uncarried::Id3v2ChapterMisread { at: chapter(4) },
+    Uncarried::Id3v2ChapterUntitled { chapter: 1 },
   ];
   for field in [
     Id3v1Field::Title,
@@ -1090,11 +1103,14 @@ fn w10_the_fullest_report_holds_every_line() {
   ] {
     every.push(Uncarried::Id3v1Cut { field });
     every.push(Uncarried::Id3v1Respelled { field });
-    every.push(Uncarried::Id3v1Misread { field });
+    for reader in [Reader::Ffmpeg, Reader::Mpg123] {
+      every.push(Uncarried::Id3v1Misread { field, reader });
+    }
   }
   every.extend([
     Uncarried::Id3v1Misread {
       field: Id3v1Field::Genre,
+      reader: Reader::Ffmpeg,
     },
     Uncarried::FrameCount,
     Uncarried::SeekTable,
@@ -1108,7 +1124,7 @@ fn w10_the_fullest_report_holds_every_line() {
     Uncarried::ReplayGain,
     Uncarried::ShortStream { frames: 1 },
   ]);
-  assert_eq!(every.len(), 29);
+  assert_eq!(every.len(), 36);
   assert_eq!(finished.report().uncarried(), every);
 }
 

@@ -14,7 +14,7 @@ use std::{io::Cursor, num::NonZeroU8};
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v1Field, Id3v2,
-  Id3v2Version, Layer, Options, Picture, PictureType, Place, TextFrame, Uncarried, Version,
+  Id3v2Version, Layer, Options, Picture, PictureType, Place, Reader, TextFrame, Uncarried, Version,
 };
 use support::{Corpus, Parsed, SOURCES, filled, header, silent, symphonia_seek, write};
 use symphonia::core::{
@@ -510,15 +510,21 @@ fn r4_an_independent_reader_reads_back_the_tag() {
       // report names it (W8). This reader is not FFmpeg: it reads the tag
       // as it is written, which is what holds the bytes to the format.
       // FFmpeg and mutagen read the empty `TPUB` as no frame, and FFmpeg
-      // a list's first value alone: named.
+      // a list's first value alone, and titles the last chapter, of no
+      // title, `ch2` — but in the version 2.3 tag it misreads, whose
+      // chapters it drops: named.
       let mut expected = Vec::new();
-      if matches!(version, Id3v2Version::V3) && unsynchronisation {
+      let misread = matches!(version, Id3v2Version::V3) && unsynchronisation;
+      if misread {
         expected.push(Uncarried::Id3v2Unsynchronised);
         expected.push(Uncarried::Id3v2Skipped);
       }
       expected.push(Uncarried::Id3v2EmptyText { at: Place::Text(4) });
       if matches!(version, Id3v2Version::V4) {
         expected.push(Uncarried::Id3v2ValuesUnread { at: Place::Text(9) });
+      }
+      if !misread {
+        expected.push(Uncarried::Id3v2ChapterUntitled { chapter: 2 });
       }
       assert_eq!(finished.report().uncarried(), expected, "{what}");
 
@@ -610,7 +616,8 @@ fn r4_an_independent_reader_reads_back_the_tag() {
 /// the genre; a field longer than its place is read cut where it was cut,
 /// a character outside ISO-8859-1 as the `?` it was written as, and the
 /// report names both by the field — and, as no ID3v2 tag gives FFmpeg
-/// text, each field FFmpeg reads otherwise: one past ASCII (law F8).
+/// or mpg123 text, each field each reads otherwise: one past ASCII (law
+/// F8).
 #[test]
 fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
   let made = frames(Version::Mpeg1, Layer::III, 0, ChannelMode::Stereo, &[9], 30);
@@ -638,10 +645,20 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
     finished.report().uncarried(),
     [
       Uncarried::Id3v1Misread {
-        field: Id3v1Field::Title
+        field: Id3v1Field::Title,
+        reader: Reader::Ffmpeg,
       },
       Uncarried::Id3v1Misread {
-        field: Id3v1Field::Artist
+        field: Id3v1Field::Title,
+        reader: Reader::Mpg123,
+      },
+      Uncarried::Id3v1Misread {
+        field: Id3v1Field::Artist,
+        reader: Reader::Ffmpeg,
+      },
+      Uncarried::Id3v1Misread {
+        field: Id3v1Field::Artist,
+        reader: Reader::Mpg123,
       },
     ]
   );
@@ -681,7 +698,12 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
         field: Id3v1Field::Artist
       },
       Uncarried::Id3v1Misread {
-        field: Id3v1Field::Artist
+        field: Id3v1Field::Artist,
+        reader: Reader::Ffmpeg,
+      },
+      Uncarried::Id3v1Misread {
+        field: Id3v1Field::Artist,
+        reader: Reader::Mpg123,
       },
       Uncarried::Id3v1Cut {
         field: Id3v1Field::Year

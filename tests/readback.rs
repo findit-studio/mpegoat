@@ -23,7 +23,7 @@ use std::path::Path;
 use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Id3v1,
   Id3v1Field, Id3v2, Id3v2Refusal, Id3v2Version, Layer, OpenError, Options, Originator, Picture,
-  PictureType, Place, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
+  PictureType, Place, Reader, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use serde_json::Value;
 use support::{Corpus, Parsed, SOURCES, header, silent, write};
@@ -329,15 +329,27 @@ fn ffmpeg_gained(corpus: &Corpus, file: &Path) -> Vec<u8> {
 /// originator, the gain is applied: the samples differ, and nothing is
 /// reported; FFmpeg applies it in every case. An automatic gain beside a
 /// string mpg123 takes for a LAME before 3.95 — `LAME3.90.`, `LAME3.94`,
-/// `LAME3.9`, `LAME 3.90`, `LAME2.98` — it applies 6 dB louder: −6 dB as
-/// none, −12 as −6 beside `LAME3.100`, and it is reported; beside
-/// `LAME3.95`, `LAME3.100`, `LAME4.0` or `LAMEx`, or of the user's
-/// originator, as written, and not; an album gain the same. Beside an ID3v2 tag's `REPLAYGAIN_TRACK_GAIN` of −12 dB, both
-/// readers apply −12 dB, not the Xing frame's −6; beside its
-/// `REPLAYGAIN_ALBUM_GAIN`, FFmpeg applies the tag's album gain and
-/// mpg123 the Xing frame's track gain — each reported; beside a `TXXX` of
-/// another name, the Xing frame's, and not. The tag's gain with none in
-/// the Xing frame both apply, and nothing is reported.
+/// `LAME3.9`, `LAME 3.90`, `LAME+3.9`, `LAME-0.0`, `LAME2.98`, as
+/// `strtoul` reads them — it applies 6 dB louder: −6 dB as none, −12 as
+/// −6 beside `LAME3.100`, and it is reported; beside `LAME-3.9`, which
+/// wraps past every version, `LAME3.95`, `LAME3.100`, `LAME4.0` or
+/// `LAMEx`, or of the user's originator, as written, and not; an album
+/// gain the same. Beside an ID3v2 tag's `TXXX` of a replay gain, each
+/// reader takes the tag's by its rule, as its samples show, and the report
+/// names exactly the readers that take it in place of the Xing frame's:
+/// `REPLAYGAIN_TRACK_GAIN` of −12 dB, case aside, both; its album's,
+/// FFmpeg alone; a track's peak alone, mpg123 alone, at 0 dB, and an
+/// album's peak alone, to `--rva-album`, the same; an empty value FFmpeg
+/// alone, at 0 dB; −21474.83648 dB mpg123 alone, −21474.83647 dB and
+/// −4294967308 dB — −12 to FFmpeg, which keeps an `int`'s low 32 bits —
+/// both; a `TXXX` of another name, neither. Of an unsynchronised version
+/// 2.3 tag mpg123 takes none, as it skips the tag, and FFmpeg the one
+/// before the first zero, not after; of version 2.4, both. The tag's gain
+/// with none in the Xing frame both apply, and nothing is reported. The
+/// peak beside a gain FFmpeg reads, and keeps +10 dB to +6 by a peak of
+/// one half, and mpg123 does not: reported to mpg123. Of a peak beside no
+/// gain FFmpeg reads no replay gain at all — its filter's 10 dB more not
+/// applied, as beside a gain of 0 dB they are — reported to both.
 #[test]
 #[ignore = "requires the ffmpeg, ffprobe and mpg123 CLIs"]
 fn b4_a_gain_mpg123_will_not_apply_is_reported() {
@@ -409,7 +421,11 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     );
   }
 
-  // A LAME before 3.95, to mpg123: 6 dB louder.
+  // A LAME before 3.95, to mpg123: 6 dB louder. The peak beside the
+  // track's gain mpg123 does not read.
+  let peak_unread = Uncarried::ReplayGainPeakUnread {
+    reader: Reader::Mpg123,
+  };
   let (reference, _) = gained(
     &corpus,
     &frames,
@@ -423,8 +439,11 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     (b"LAME3.94", Originator::Automatic, true),
     (b"LAME3.9", Originator::Automatic, true),
     (b"LAME 3.90", Originator::Automatic, true),
+    (b"LAME+3.9", Originator::Automatic, true),
+    (b"LAME-0.0", Originator::Automatic, true),
     (b"LAME2.98", Originator::Automatic, true),
     (b"LAME3.90.", Originator::User, false),
+    (b"LAME-3.9", Originator::Automatic, false),
     (b"LAME3.95", Originator::Automatic, false),
     (b"LAME3.100", Originator::Automatic, false),
     (b"LAME4.0", Originator::Automatic, false),
@@ -433,11 +452,12 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     let what = format!("{}, {originator:?}", encoder.escape_ascii());
     let options = Options::new(Layer::III).with_encoder(Encoder::new(encoder).unwrap());
     let (file, report) = gained(&corpus, &frames, "old.mp3", &options, track(originator));
-    assert_eq!(
-      report,
-      raised.then_some(Uncarried::ReplayGainRaised).as_slice(),
-      "{what}"
-    );
+    let mut expected: Vec<Uncarried> = raised
+      .then_some(Uncarried::ReplayGainRaised)
+      .into_iter()
+      .collect();
+    expected.push(peak_unread);
+    assert_eq!(report, expected, "{what}");
     let plain = corpus.mpg123(&[], &file);
     assert_eq!(
       plain == corpus.mpg123(&["--rva-mix"], &file),
@@ -478,40 +498,116 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     );
   }
 
-  // Beside the ID3v2 tag's own replay gain, the tag's.
+  // Beside the ID3v2 tag's own replay gain, the tag's, as each reader
+  // takes it.
+  let lamed = Options::new(Layer::III).with_encoder(lame);
   let (twelve, _) = gained(
     &corpus,
     &frames,
     "twelve.mp3",
-    &Options::new(Layer::III).with_encoder(lame),
+    &lamed,
     ReplayGain::new().with_track(Gain::from_tenths(-120).unwrap()),
   );
   let (six, _) = gained(
     &corpus,
     &frames,
     "six.mp3",
-    &Options::new(Layer::III).with_encoder(lame),
+    &lamed,
     track(Originator::Automatic),
   );
-  let (twelve_ffmpeg, twelve_mpg123) = (
+  let (zero, _) = gained(
+    &corpus,
+    &frames,
+    "zero.mp3",
+    &lamed,
+    ReplayGain::new().with_track(Gain::from_tenths(0).unwrap()),
+  );
+  let (six_album, _) = gained(
+    &corpus,
+    &frames,
+    "six-album.mp3",
+    &lamed,
+    album(Originator::Automatic),
+  );
+  let twelve = (
     ffmpeg_gained(&corpus, &twelve),
     corpus.mpg123(&["--rva-mix"], &twelve),
   );
-  let (six_ffmpeg, six_mpg123) = (
+  let six = (
     ffmpeg_gained(&corpus, &six),
     corpus.mpg123(&["--rva-mix"], &six),
   );
-  assert!(twelve_ffmpeg != six_ffmpeg && twelve_mpg123 != six_mpg123);
-  for (description, ffmpeg_takes, mpg123_takes) in [
-    ("REPLAYGAIN_TRACK_GAIN", true, true),
-    ("replaygain_track_gain", true, true),
-    ("REPLAYGAIN_ALBUM_GAIN", true, false),
-    ("mood", false, false),
+  let plain = corpus.mpg123(&[], &zero);
+  let zero = ffmpeg_gained(&corpus, &zero);
+  assert!(twelve.0 != six.0 && twelve.1 != six.1 && zero != six.0 && plain != six.1);
+  // What a reader decodes: as the reference, or silence.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum Heard {
+    Twelve,
+    Six,
+    Zero,
+    Silent,
+  }
+  let heard = |pcm: &[u8], twelve: &[u8], six: &[u8], zero: &[u8], what: &str| match pcm {
+    pcm if pcm == twelve => Heard::Twelve,
+    pcm if pcm == six => Heard::Six,
+    pcm if pcm == zero => Heard::Zero,
+    pcm if !pcm.is_empty() && pcm.iter().all(|&byte| byte == 0) => Heard::Silent,
+    _ => panic!("{what}: none of the references"),
+  };
+  let overridden = |reader| Uncarried::ReplayGainOverridden { reader };
+  let (ffmpeg, mpg123) = (Reader::Ffmpeg, Reader::Mpg123);
+  for (description, value, by_ffmpeg, by_mpg123) in [
+    (
+      "REPLAYGAIN_TRACK_GAIN",
+      "-12.00 dB",
+      Heard::Twelve,
+      Heard::Twelve,
+    ),
+    (
+      "replaygain_track_gain",
+      "-12.00 dB",
+      Heard::Twelve,
+      Heard::Twelve,
+    ),
+    // FFmpeg, of no track gain, applies the album's.
+    (
+      "REPLAYGAIN_ALBUM_GAIN",
+      "-12.00 dB",
+      Heard::Twelve,
+      Heard::Six,
+    ),
+    // A peak alone mpg123 takes for the track's, of no gain.
+    ("REPLAYGAIN_TRACK_PEAK", "0.5", Heard::Six, Heard::Zero),
+    ("REPLAYGAIN_ALBUM_PEAK", "0.5", Heard::Six, Heard::Six),
+    // An empty value FFmpeg reads as 0 dB, and mpg123 not at all.
+    ("REPLAYGAIN_TRACK_GAIN", "", Heard::Zero, Heard::Six),
+    // Past what FFmpeg reads, as `parse_value` does: −21474.83648 dB not,
+    // −21474.83647 dB yes; and a number past an `int` cut to its low 32
+    // bits, −12. mpg123 takes them all, and hears silence.
+    (
+      "REPLAYGAIN_TRACK_GAIN",
+      "-21474.83648",
+      Heard::Six,
+      Heard::Silent,
+    ),
+    (
+      "REPLAYGAIN_TRACK_GAIN",
+      "-21474.83647",
+      Heard::Silent,
+      Heard::Silent,
+    ),
+    (
+      "REPLAYGAIN_TRACK_GAIN",
+      "-4294967308",
+      Heard::Twelve,
+      Heard::Silent,
+    ),
+    ("mood", "-12.00 dB", Heard::Six, Heard::Six),
   ] {
-    let text = [TextFrame::user(description, "-12.00 dB")];
-    let options = Options::new(Layer::III)
-      .with_encoder(lame)
-      .with_id3v2(Id3v2::new().with_text(&text));
+    let what = format!("{description} = {value:?}");
+    let text = [TextFrame::user(description, value)];
+    let options = lamed.with_id3v2(Id3v2::new().with_text(&text));
     let (file, report) = gained(
       &corpus,
       &frames,
@@ -519,39 +615,98 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       &options,
       track(Originator::Automatic),
     );
-    let taken = ffmpeg_takes || mpg123_takes;
+    let mut expected = Vec::new();
+    if by_ffmpeg != Heard::Six {
+      expected.push(overridden(ffmpeg));
+    }
+    if by_mpg123 != Heard::Six {
+      expected.push(overridden(mpg123));
+    }
+    expected.push(peak_unread);
+    assert_eq!(report, expected, "{what}");
+    let pcm = ffmpeg_gained(&corpus, &file);
     assert_eq!(
-      report,
-      taken.then_some(Uncarried::ReplayGainOverridden).as_slice(),
-      "{description}"
+      heard(&pcm, &twelve.0, &six.0, &zero, &what),
+      by_ffmpeg,
+      "{what}: FFmpeg"
     );
-    let ffmpeg = ffmpeg_gained(&corpus, &file);
-    assert!(
-      &ffmpeg
-        == if ffmpeg_takes {
-          &twelve_ffmpeg
-        } else {
-          &six_ffmpeg
-        },
-      "{description}: FFmpeg"
+    let pcm = corpus.mpg123(&["--rva-mix"], &file);
+    assert_eq!(
+      heard(&pcm, &twelve.1, &six.1, &plain, &what),
+      by_mpg123,
+      "{what}: mpg123"
     );
-    let mpg123 = corpus.mpg123(&["--rva-mix"], &file);
-    assert!(
-      &mpg123
-        == if mpg123_takes {
-          &twelve_mpg123
-        } else {
-          &six_mpg123
-        },
-      "{description}: mpg123"
+  }
+  // An album's peak alone, to `--rva-album`: mpg123 drops the Xing
+  // frame's album gain for it; FFmpeg keeps it.
+  let text = [TextFrame::user("REPLAYGAIN_ALBUM_PEAK", "0.5")];
+  let options = lamed.with_id3v2(Id3v2::new().with_text(&text));
+  let (file, report) = gained(
+    &corpus,
+    &frames,
+    "album-peak.mp3",
+    &options,
+    album(Originator::Automatic),
+  );
+  assert_eq!(report, [overridden(mpg123)]);
+  assert!(ffmpeg_gained(&corpus, &file) == ffmpeg_gained(&corpus, &six_album));
+  assert!(corpus.mpg123(&["--rva-album"], &file) == corpus.mpg123(&[], &file));
+  assert!(corpus.mpg123(&["--rva-album"], &six_album) != corpus.mpg123(&[], &six_album));
+  // Where the reader does not read the `TXXX`: mpg123 skips a version
+  // 2.3 tag written with unsynchronisation, and FFmpeg the frames after
+  // its first zero — a UTF-16 `ÿ` puts one in — but reads those before;
+  // version 2.4's both read.
+  let gain = TextFrame::user("REPLAYGAIN_TRACK_GAIN", "-12.00 dB");
+  let zeroed = TextFrame::new(FrameId::TIT2, "ÿà");
+  for (version, text, by_ffmpeg, by_mpg123) in [
+    (Id3v2Version::V3, [zeroed, gain], Heard::Six, Heard::Six),
+    (Id3v2Version::V3, [gain, zeroed], Heard::Twelve, Heard::Six),
+    (
+      Id3v2Version::V4,
+      [zeroed, gain],
+      Heard::Twelve,
+      Heard::Twelve,
+    ),
+  ] {
+    let what = format!("{version:?} {text:?}");
+    let tag = Id3v2::new()
+      .with_version(version)
+      .with_unsynchronisation(true)
+      .with_text(&text);
+    let (file, report) = gained(
+      &corpus,
+      &frames,
+      "unsynchronised.mp3",
+      &lamed.with_id3v2(tag),
+      track(Originator::Automatic),
+    );
+    assert_eq!(
+      report.contains(&overridden(ffmpeg)),
+      by_ffmpeg != Heard::Six,
+      "{what}: {report:?}"
+    );
+    assert_eq!(
+      report.contains(&overridden(mpg123)),
+      by_mpg123 != Heard::Six,
+      "{what}: {report:?}"
+    );
+    let pcm = ffmpeg_gained(&corpus, &file);
+    assert_eq!(
+      heard(&pcm, &twelve.0, &six.0, &zero, &what),
+      by_ffmpeg,
+      "{what}: FFmpeg"
+    );
+    let pcm = corpus.mpg123(&["--rva-mix"], &file);
+    assert_eq!(
+      heard(&pcm, &twelve.1, &six.1, &plain, &what),
+      by_mpg123,
+      "{what}: mpg123"
     );
   }
   // The tag's gain and none in the Xing frame: nothing in its place, and
   // both readers apply the tag's.
-  let text = [TextFrame::user("REPLAYGAIN_TRACK_GAIN", "-12.00 dB")];
-  let options = Options::new(Layer::III)
-    .with_encoder(lame)
-    .with_id3v2(Id3v2::new().with_text(&text));
+  let alone = [gain];
+  let options = lamed.with_id3v2(Id3v2::new().with_text(&alone));
   let (file, report) = gained(
     &corpus,
     &frames,
@@ -560,10 +715,77 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     ReplayGain::new(),
   );
   assert!(report.is_empty(), "{report:?}");
-  assert!(ffmpeg_gained(&corpus, &file) == twelve_ffmpeg, "FFmpeg");
+  assert!(ffmpeg_gained(&corpus, &file) == twelve.0, "FFmpeg");
+  assert!(corpus.mpg123(&["--rva-mix"], &file) == twelve.1, "mpg123");
+
+  // The peak: FFmpeg keeps a gain below clipping by it, and mpg123 does
+  // not read it. A gain of +10 dB with a peak of one half: FFmpeg
+  // applies +6 dB, mpg123 +10, as without the peak.
+  let loud = Gain::from_tenths(100).unwrap();
+  let (peaked, report) = gained(
+    &corpus,
+    &frames,
+    "peaked.mp3",
+    &lamed,
+    ReplayGain::new().with_peak(1 << 22).with_track(loud),
+  );
+  assert_eq!(report, [peak_unread]);
+  let (unpeaked, report) = gained(
+    &corpus,
+    &frames,
+    "unpeaked.mp3",
+    &lamed,
+    ReplayGain::new().with_track(loud),
+  );
+  assert!(report.is_empty(), "{report:?}");
+  assert!(ffmpeg_gained(&corpus, &peaked) != ffmpeg_gained(&corpus, &unpeaked));
+  assert!(corpus.mpg123(&["--rva-mix"], &peaked) == corpus.mpg123(&["--rva-mix"], &unpeaked));
+  // A peak beside no gain FFmpeg does not read either: its `volume`
+  // filter, asked for 10 dB more than the gain, applies them only beside
+  // replay gain it read — beside a gain of 0 dB and the peak, limited to
+  // +6 dB by it.
+  let preamped = |file: &Path| {
+    corpus.ffmpeg(&[
+      "-i",
+      file.to_str().unwrap(),
+      "-af",
+      "volume=replaygain=track:replaygain_preamp=10",
+      "-f",
+      "s16le",
+      "-",
+    ])
+  };
+  let (none, report) = gained(&corpus, &frames, "none.mp3", &lamed, ReplayGain::new());
+  assert!(report.is_empty(), "{report:?}");
+  let (alone, report) = gained(
+    &corpus,
+    &frames,
+    "peak-alone.mp3",
+    &lamed,
+    ReplayGain::new().with_peak(1 << 22),
+  );
+  assert_eq!(
+    report,
+    [
+      Uncarried::ReplayGainPeakUnread { reader: ffmpeg },
+      peak_unread
+    ]
+  );
+  let (beside, report) = gained(
+    &corpus,
+    &frames,
+    "peak-beside.mp3",
+    &lamed,
+    ReplayGain::new()
+      .with_peak(1 << 22)
+      .with_track(Gain::from_tenths(0).unwrap()),
+  );
+  assert_eq!(report, [peak_unread]);
+  let none = preamped(&none);
+  assert!(preamped(&alone) == none, "FFmpeg reads the peak alone");
   assert!(
-    corpus.mpg123(&["--rva-mix"], &file) == twelve_mpg123,
-    "mpg123"
+    preamped(&beside) != none,
+    "FFmpeg reads no peak beside a gain"
   );
 }
 
@@ -822,7 +1044,17 @@ fn tags(corpus: &Corpus, file: &Path) -> Value {
 /// 2.3 tag written with unsynchronisation mpg123 skips whole: of a title
 /// before a picture the scheme puts a zero into, FFprobe reads the title
 /// and mpg123 none, and the report names the tag skipped; written
-/// without, mpg123 reads the title, and nothing is named.
+/// without, mpg123 reads the title, and nothing is named. Of each frame
+/// FFmpeg lands on in a misread tag — after a data length indicator,
+/// encrypted, compressed, of a zero byte order mark, of an unknown
+/// encoding, empty, of a lone surrogate, a `COMM` too short — it reads
+/// the ID3v1 tag exactly where the report names its field. A chapter of
+/// no title it titles `ch1`, and the report names it; one of a title, or
+/// a `TXXX` it files under `title`, it reads, and nothing is named; of an
+/// unsynchronised version 2.3 tag it reads no chapter. A version 2.3 day
+/// or time and a `TXXX` of version 2.2's name for it keep their keys
+/// without a year, and are not named; beside one, the `TXXX` is dropped,
+/// and named.
 #[test]
 #[ignore = "requires the ffmpeg, ffprobe and mpg123 CLIs"]
 fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
@@ -852,7 +1084,10 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     [
       Uncarried::Id3v2EmptyText { at: Place::Text(0) },
       Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
-      Uncarried::Id3v2GenreRenamed { at: Place::Text(2) },
+      Uncarried::Id3v2GenreRenamed {
+        at: Place::Text(2),
+        reader: Reader::Ffmpeg,
+      },
     ]
   );
   // A number alone is the format's way to name ID3v1's genre, and read
@@ -895,7 +1130,10 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       (Id3v1Field::Year, "date", "    "),
       (Id3v1Field::Comment, "comment", "two words"),
     ] {
-      let named = report.contains(&Uncarried::Id3v1Misread { field });
+      let named = report.contains(&Uncarried::Id3v1Misread {
+        field,
+        reader: Reader::Ffmpeg,
+      });
       assert_eq!(
         read[key].as_str() != Some(given),
         named,
@@ -905,7 +1143,8 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     }
   };
   misread(&read, finished.report().uncarried());
-  assert_eq!(finished.report().uncarried().len(), 4);
+  // And the title and album to mpg123 (law B9).
+  assert_eq!(finished.report().uncarried().len(), 6);
 
   // Beside an ID3v2 tag of text, FFmpeg reads no ID3v1 field: none named.
   let title = [TextFrame::new(FrameId::TIT2, "B6")];
@@ -916,7 +1155,15 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let read = tags(&corpus, &corpus.put("both.mp3", &stream));
   assert_eq!(read["title"], "B6");
   assert_eq!(read["artist"], Value::Null);
-  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  // mpg123 prints the album of ID3v1, as the ID3v2 tag gives it none
+  // (law B9).
+  assert_eq!(
+    finished.report().uncarried(),
+    [Uncarried::Id3v1Misread {
+      field: Id3v1Field::Album,
+      reader: Reader::Mpg123,
+    }]
+  );
 
   // Beside an ID3v2 tag that gives FFmpeg no text, it reads the ID3v1
   // tag: each field named as when alone.
@@ -930,7 +1177,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let report = finished.report().uncarried();
   assert_eq!(report[0], Uncarried::Id3v2EmptyText { at: Place::Text(0) });
   misread(&read, &report[1..]);
-  assert_eq!(report.len(), 5);
+  assert_eq!(report.len(), 7);
   // Nor does a chapter's text, which FFmpeg reads into the chapter.
   let overture = [TextFrame::new(FrameId::TIT2, "Overture")];
   let chapters = [Chapter::new(0, 26, &overture)];
@@ -946,10 +1193,10 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let report = finished.report().uncarried();
   assert_eq!(report[0], Uncarried::Id3v2EmptyText { at: Place::Text(0) });
   misread(&read, &report[1..]);
-  assert_eq!(report.len(), 5);
+  assert_eq!(report.len(), 7);
 
-  // ID3v1's genres past FFmpeg's list it reads as none: named. 255 is
-  // none, as written.
+  // ID3v1's genres past FFmpeg's list it reads as none: named, as those
+  // past mpg123's (law B9). 255 is none, as written.
   for (genre, as_read) in [
     (191u8, Some("Psybient")),
     (192, None),
@@ -964,17 +1211,16 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     );
     let read = tags(&corpus, &corpus.put("v1-genre.mp3", &stream));
     assert_eq!(read["genre"].as_str(), as_read, "{genre}");
-    let named = finished.report().uncarried()
-      == [Uncarried::Id3v1Misread {
-        field: Id3v1Field::Genre,
-      }];
-    assert_eq!(
-      named,
-      (192..=254).contains(&genre),
-      "{genre}: {:?}",
-      finished.report()
-    );
-    assert!(named || finished.report().is_empty(), "{genre}");
+    let mut named = Vec::new();
+    for (reader, list) in [(Reader::Ffmpeg, 191), (Reader::Mpg123, 147)] {
+      if (list + 1..=254).contains(&genre) {
+        named.push(Uncarried::Id3v1Misread {
+          field: Id3v1Field::Genre,
+          reader,
+        });
+      }
+    }
+    assert_eq!(finished.report().uncarried(), named, "{genre}");
   }
 
   // Pairs alone, of which FFmpeg reads the first value: named.
@@ -1071,6 +1317,75 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       &[("artist", "Alice"), ("mood", "calm"), ("Mood ", "angry")],
       false,
     ),
+    // A day and a time `merge_date` takes only beside a year: without
+    // one, a `TXXX` of version 2.2's name for either keeps its own key;
+    // beside one, it is dropped.
+    (
+      v3,
+      &[new(b"TDAT", "0105"), new(b"TIT2", "t"), user("TDA", "x")],
+      &[("TDAT", "0105"), ("title", "t"), ("TDA", "x")],
+      false,
+    ),
+    (
+      v4,
+      &[new(b"TDAT", "0105"), new(b"TIT2", "t"), user("TDA", "x")],
+      &[("TDAT", "0105"), ("title", "t"), ("TDA", "x")],
+      false,
+    ),
+    (
+      v3,
+      &[
+        new(b"TDAT", "0105"),
+        new(b"TIME", "1230"),
+        new(b"TIT2", "t"),
+        user("TIM", "y"),
+      ],
+      &[
+        ("TDAT", "0105"),
+        ("TIME", "1230"),
+        ("title", "t"),
+        ("TIM", "y"),
+      ],
+      false,
+    ),
+    (
+      v4,
+      &[
+        new(b"TDAT", "0105"),
+        new(b"TIME", "1230"),
+        new(b"TIT2", "t"),
+        user("TIM", "y"),
+      ],
+      &[
+        ("TDAT", "0105"),
+        ("TIME", "1230"),
+        ("title", "t"),
+        ("TIM", "y"),
+      ],
+      false,
+    ),
+    (
+      v3,
+      &[
+        new(b"TDAT", "0105"),
+        new(b"TYER", "2020"),
+        new(b"TIT2", "t"),
+        user("TDA", "x"),
+      ],
+      &[("date", "2020-05-01"), ("title", "t")],
+      true,
+    ),
+    (
+      v4,
+      &[
+        new(b"TDAT", "0105"),
+        new(b"TYER", "2020"),
+        new(b"TIT2", "t"),
+        user("TDA", "x"),
+      ],
+      &[("date", "2020-05-01"), ("title", "t")],
+      true,
+    ),
   ] {
     let what = format!("{version:?} {text:?}");
     let options =
@@ -1128,6 +1443,69 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     });
     assert_eq!(finished.report().uncarried(), named.as_slice(), "{text:?}");
   }
+
+  // A chapter of no title FFmpeg titles with its element identifier,
+  // `ch` and its place: named — of no frame, of a `TXXX` of another
+  // description, of an empty title, of version 2.2's name, which a
+  // chapter does not rename; not of a title, nor a `TXXX` FFmpeg files
+  // under `title`, an empty one among them. The first such chapter.
+  for (version, text, untitled) in [
+    (v4, &[][..], true),
+    (v3, &[][..], true),
+    (v4, &[user("mood", "calm")], true),
+    (v4, &[new(b"TIT2", "")], true),
+    (v3, &[user("TT2", "t")], true),
+    (v4, &[new(b"TIT2", "t")], false),
+    (v3, &[user("Title", "t")], false),
+    (v4, &[user("tit2", "t")], false),
+    (v4, &[user("title", "")], false),
+  ] {
+    let what = format!("{version:?} {text:?}");
+    let titled = [new(b"TIT2", "one")];
+    let chapters = [
+      Chapter::new(0, 1000, &titled),
+      Chapter::new(1000, 2000, text),
+    ];
+    let options = Options::new(Layer::III)
+      .with_id3v2(Id3v2::new().with_version(version).with_chapters(&chapters));
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let probed = corpus.probe(&["-show_chapters"], &corpus.put("untitled.mp3", &stream));
+    let titles: Vec<Option<&str>> = probed["chapters"]
+      .as_array()
+      .expect("chapters")
+      .iter()
+      .map(|chapter| chapter["tags"]["title"].as_str())
+      .collect();
+    assert_eq!(titles[0], Some("one"), "{what}");
+    assert_eq!(titles[1] == Some("ch1"), untitled, "{what}: {titles:?}");
+    let named = untitled.then_some(Uncarried::Id3v2ChapterUntitled { chapter: 1 });
+    let report = finished.report().uncarried();
+    assert_eq!(
+      report
+        .iter()
+        .filter(|line| matches!(line, Uncarried::Id3v2ChapterUntitled { .. }))
+        .collect::<Vec<_>>(),
+      named.iter().collect::<Vec<_>>(),
+      "{what}"
+    );
+  }
+  // Of a version 2.3 tag written with unsynchronisation, which puts a
+  // zero into every chapter's offsets, FFmpeg reads no chapter: none
+  // named untitled.
+  let chapters = [Chapter::new(0, 1000, &[])];
+  let options = Options::new(Layer::III).with_id3v2(
+    Id3v2::new()
+      .with_version(v3)
+      .with_unsynchronisation(true)
+      .with_chapters(&chapters),
+  );
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let probed = corpus.probe(&["-show_chapters"], &corpus.put("untitled.mp3", &stream));
+  assert_eq!(probed["chapters"].as_array().map(Vec::len), Some(0));
+  assert_eq!(
+    finished.report().uncarried(),
+    [Uncarried::Id3v2Unsynchronised, Uncarried::Id3v2Skipped]
+  );
 
   // A version 2.4 chapter's frame of 128 bytes or more, whose synchsafe
   // size FFmpeg reads as plain: the chapter gone, and named. Of 127
@@ -1204,6 +1582,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     assert_eq!(report[0], Uncarried::Id3v2Unsynchronised, "{tag:?}");
     let named = report.contains(&Uncarried::Id3v1Misread {
       field: Id3v1Field::Title,
+      reader: Reader::Ffmpeg,
     });
     assert_eq!(named, !gives, "{tag:?}: {report:?}");
   }
@@ -1212,11 +1591,46 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   // the law I12's: a header of no size, which it passes, and a title,
   // `hello`, which it takes; a header that opens with a zero, which it
   // takes for the padding and stops at, and the title, which it does not
-  // reach, reading the ID3v1 tag instead.
-  for (tail, gives) in [
-    (&b"ZZZZ\0\0\0\0\0\0TIT2\0\0\0\x06\0\0\0hello"[..], true),
-    (b"\0PAD\0\0\0\x04\0\0xxxxTIT2\0\0\0\x06\0\0\0hello", false),
+  // reach, reading the ID3v1 tag instead. And a frame of each way FFmpeg
+  // reads one it lands on: a data length indicator passed before the
+  // title; a frame called encrypted, or compressed, which gives no text,
+  // beside one of neither; a `TXXX` of a byte order mark of zeros, and
+  // one of an encoding FFmpeg does not know, empty and filed; a text of
+  // ISO-8859-1 that opens with its end; one of UTF-16 of a high surrogate
+  // no low one follows, empty, beside one of two characters; a `COMM` too
+  // short to read, beside one of four bytes.
+  for (tail, gives, title) in [
+    (
+      &b"ZZZZ\0\0\0\0\0\0TIT2\0\0\0\x06\0\0\0hello"[..],
+      true,
+      Some("hello"),
+    ),
+    (
+      b"\0PAD\0\0\0\x04\0\0xxxxTIT2\0\0\0\x06\0\0\0hello",
+      false,
+      None,
+    ),
+    (b"TIT2\0\0\0\x08\0\x01\0\0\0\x04\0hi\0", true, Some("hi")),
+    (b"TIT2\0\0\0\x04\0\x04\0hi\0", false, None),
+    (b"TIT2\0\0\0\x04\0\x08\0hi\0", false, None),
+    (b"TIT2\0\0\0\x04\0\0\0hi\0", true, Some("hi")),
+    (
+      b"TXXX\0\0\0\x09\0\0\x01\0\0\xFE\xFF\x01\x68\0\0",
+      true,
+      None,
+    ),
+    (b"TXXX\0\0\0\x04\0\0\x05ab\0", true, None),
+    (b"TIT2\0\0\0\x04\0\0\0\0hi", false, None),
+    (b"TIT2\0\0\0\x07\0\0\x01\xFE\xFF\xD8\0\0\x41", false, None),
+    (
+      b"TIT2\0\0\0\x07\0\0\x01\xFE\xFF\x01\x68\0\x41",
+      true,
+      Some("ŨA"),
+    ),
+    (b"COMM\0\0\0\x02\0\0\0e", false, None),
+    (b"COMM\0\0\0\x04\0\0\0eng", true, None),
   ] {
+    let what = tail.escape_ascii();
     let mut landing: Vec<u8> = [0xFF, 0xE0].repeat(tail.len());
     landing.extend_from_slice(tail);
     let landed = [Picture::new("image/png", &landing)];
@@ -1225,14 +1639,17 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       .with_id3v1(marked);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     let read = tags(&corpus, &corpus.put("landing.mp3", &stream));
-    assert_eq!(read["title"] == "hello", gives, "{read}");
-    assert_eq!(read["comment"] == "v1", !gives, "{read}");
+    if let Some(title) = title {
+      assert_eq!(read["title"], title, "{what}: {read}");
+    }
+    assert_eq!(read["comment"] == "v1", !gives, "{what}: {read}");
     let report = finished.report().uncarried();
-    assert_eq!(report[0], Uncarried::Id3v2Unsynchronised);
+    assert_eq!(report[0], Uncarried::Id3v2Unsynchronised, "{what}");
     let named = report.contains(&Uncarried::Id3v1Misread {
       field: Id3v1Field::Title,
+      reader: Reader::Ffmpeg,
     });
-    assert_eq!(named, !gives, "{report:?}");
+    assert_eq!(named, !gives, "{what}: {report:?}");
   }
 
   // mpg123 skips a version 2.3 tag written with unsynchronisation whole,
@@ -1250,6 +1667,238 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     assert_eq!(corpus.mpg123_title(&file) == "B6 skipped", !on, "{on}");
     let report = finished.report().uncarried();
     assert_eq!(report.contains(&Uncarried::Id3v2Skipped), on, "{report:?}");
+  }
+}
+
+/// **B9 — the tags mpg123 prints are the text given, or the report
+/// names them.** Over libmp3lame's frames, read back as mpg123's CLI
+/// prints them (`-t -v --long-tag`). An ID3v1 tag of `Déjà vu`, a field
+/// that ends in spaces, `ÿ`, a year of spaces and an ASCII comment, alone
+/// and beside ID3v2 tags: mpg123 prints a field of ID3v1 where the ID3v2
+/// tag gives it none of it — of no frame, an empty one, a `TDRC` it does
+/// not print, a tag it skips — and the comment always, each byte past
+/// ASCII as U+FFFD; each field it prints is the text given, the ID3v2
+/// tag's or the ID3v1 tag's, exactly where the report does not name it
+/// to mpg123. ID3v1's genres past mpg123's list of 147 it prints as
+/// `Unknown`, and the report names them, but none, 255, and one beside a
+/// genre of the ID3v2 tag. A `TCON` it prints as written — a number alone
+/// as its genre — or otherwise, and named: a number past its list, a
+/// number where the format makes none, `((`, a value after a number in
+/// parentheses; a list's values after the first it prints where its
+/// values are numbers, and the list is named. ID3v2 text past ASCII it
+/// prints as written, of either version, and none is named.
+#[test]
+#[ignore = "requires the mpg123 CLI"]
+fn b9_the_tags_mpg123_prints_are_the_text_given_or_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let (v3, v4) = (Id3v2Version::V3, Id3v2Version::V4);
+  let new = |id: &[u8; 4], text: &'static str| TextFrame::new(FrameId::new(*id), text);
+  let fields = [
+    Id3v1Field::Title,
+    Id3v1Field::Artist,
+    Id3v1Field::Album,
+    Id3v1Field::Year,
+    Id3v1Field::Comment,
+  ];
+  // mpg123's places of those fields among the six it prints.
+  let printed_at = [0, 1, 2, 3, 5];
+  let v1 = Id3v1::new()
+    .with_title("Déjà vu")
+    .with_artist("hello  ")
+    .with_album("ÿ")
+    .with_year("    ")
+    .with_comment("two words");
+  let given_v1 = ["Déjà vu", "hello  ", "ÿ", "    ", "two words"];
+  let full = [
+    new(b"TIT2", "a"),
+    new(b"TPE1", "b"),
+    new(b"TALB", "c"),
+    new(b"TYER", "2026"),
+  ];
+  let title = [new(b"TIT2", "v2 title")];
+  let empty = [new(b"TIT2", "")];
+  let recorded = [new(b"TDRC", "2026")];
+  let skipped = [new(b"TIT2", "ÿ v2")];
+  for (tag, given_v2, named) in [
+    (None, [None; 5], 2),
+    (
+      Some(Id3v2::new().with_text(&title)),
+      [Some("v2 title"), None, None, None, None],
+      1,
+    ),
+    (Some(Id3v2::new().with_text(&empty)), [None; 5], 2),
+    (
+      Some(Id3v2::new().with_text(&full)),
+      [Some("a"), Some("b"), Some("c"), Some("2026"), None],
+      0,
+    ),
+    (Some(Id3v2::new().with_text(&recorded)), [None; 5], 2),
+    (
+      Some(
+        Id3v2::new()
+          .with_version(v3)
+          .with_unsynchronisation(true)
+          .with_text(&skipped),
+      ),
+      [None; 5],
+      2,
+    ),
+  ] {
+    let what = format!("{tag:?}");
+    let mut options = Options::new(Layer::III).with_id3v1(v1);
+    if let Some(tag) = tag {
+      options = options.with_id3v2(tag);
+    }
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let printed = corpus.mpg123_tags(&corpus.put("b9.mp3", &stream));
+    let report = finished.report().uncarried();
+    let mut count = 0;
+    for (index, field) in fields.into_iter().enumerate() {
+      let given = given_v2[index].unwrap_or(given_v1[index]);
+      let as_printed = &printed[printed_at[index]];
+      let reported = report.contains(&Uncarried::Id3v1Misread {
+        field,
+        reader: Reader::Mpg123,
+      });
+      count += reported as usize;
+      assert_eq!(
+        as_printed != given,
+        reported,
+        "{what}: {field} printed {as_printed:?}, given {given:?}: {report:?}"
+      );
+    }
+    assert_eq!(count, named, "{what}: {printed:?}");
+  }
+  // The bytes past ASCII as U+FFFD.
+  let (stream, _) = write(
+    &Options::new(Layer::III).with_id3v1(v1),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
+  let printed = corpus.mpg123_tags(&corpus.put("b9.mp3", &stream));
+  assert_eq!(printed[0], "D\u{FFFD}j\u{FFFD} vu");
+  assert_eq!(printed[2], "\u{FFFD}");
+
+  // ID3v1's genres: past 147, `Unknown`, and named; 255 none, as written.
+  let rock = [new(b"TCON", "Rock")];
+  for (genre, as_printed, beside) in [
+    (0u8, "Blues", None),
+    (17, "Rock", None),
+    (147, "SynthPop", None),
+    (148, "Unknown", None),
+    (191, "Unknown", None),
+    (192, "Unknown", None),
+    (254, "Unknown", None),
+    (255, "Unknown", None),
+    (148, "Rock", Some(Id3v2::new().with_text(&rock))),
+  ] {
+    let mut options =
+      Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("B9").with_genre(genre));
+    if let Some(tag) = beside {
+      options = options.with_id3v2(tag);
+    }
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let printed = corpus.mpg123_tags(&corpus.put("b9-genre.mp3", &stream));
+    assert_eq!(printed[4], as_printed, "{genre}");
+    let named = finished
+      .report()
+      .uncarried()
+      .contains(&Uncarried::Id3v1Misread {
+        field: Id3v1Field::Genre,
+        reader: Reader::Mpg123,
+      });
+    assert_eq!(
+      named,
+      as_printed == "Unknown" && genre != 255,
+      "{genre}: {:?}",
+      finished.report()
+    );
+  }
+
+  // The ID3v2 tag's genre.
+  for (version, values, as_printed, named) in [
+    (v3, &["17"][..], "Rock", false),
+    (v4, &["(17)"], "Rock", false),
+    (v3, &["147"], "SynthPop", false),
+    (v3, &["148"], "Unknown", true),
+    (v4, &["(148)"], "Unknown", true),
+    (v3, &["(300)"], "Unknown", true),
+    (v4, &["Rock"], "Rock", false),
+    (v4, &["80s Pop"], "80s Pop", false),
+    (v3, &[" 17"], " 17", false),
+    (v3, &["(4)Eurodisco"], "Disco, Eurodisco", false),
+    (v4, &["(RX)"], "(RX)", false),
+    (v3, &["17)"], "Rock", true),
+    (v4, &["(17"], "Rock", true),
+    (v3, &["(17)18"], "Rock, Techno", true),
+    (v4, &["1("], "(", true),
+    (v3, &["((Rock)"], "(Rock)", true),
+    (v4, &["17", "Pop"], "Rock, Pop", false),
+    (v4, &["", "17"], "Rock", false),
+    (v4, &["(17)", "Pop"], "Rock, ", true),
+    (v4, &["17", "148"], "Rock, Unknown", true),
+  ] {
+    let what = format!("{version:?} {values:?}");
+    let text = [TextFrame::list(FrameId::TCON, values)];
+    let options =
+      Options::new(Layer::III).with_id3v2(Id3v2::new().with_version(version).with_text(&text));
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let printed = corpus.mpg123_tags(&corpus.put("b9-tcon.mp3", &stream));
+    assert_eq!(printed[4], as_printed, "{what}");
+    let report = finished.report().uncarried();
+    assert_eq!(
+      report.contains(&Uncarried::Id3v2GenreRenamed {
+        at: Place::Text(0),
+        reader: Reader::Mpg123,
+      }),
+      named,
+      "{what}: {report:?}"
+    );
+    // A list's later values are named apart, to both readers.
+    assert_eq!(
+      report.contains(&Uncarried::Id3v2ValuesUnread { at: Place::Text(0) }),
+      values.len() > 1,
+      "{what}: {report:?}"
+    );
+  }
+
+  // Text past ASCII mpg123 prints as written, of either version, and of a
+  // list the first value.
+  let artists = ["Alice", "Bob"];
+  for (version, unsynchronisation, title) in [
+    (v4, false, "Déjà vu 章 🦀"),
+    (v4, true, "ÿà album"),
+    (v3, false, "Ünïcödé"),
+  ] {
+    // Version 2.3 holds no list.
+    let artists = if version == v4 {
+      &artists[..]
+    } else {
+      &artists[..1]
+    };
+    let text = [
+      TextFrame::new(FrameId::TIT2, title),
+      TextFrame::list(FrameId::TPE1, artists),
+    ];
+    let tag = Id3v2::new()
+      .with_version(version)
+      .with_unsynchronisation(unsynchronisation)
+      .with_text(&text);
+    let (stream, finished) = write(
+      &Options::new(Layer::III).with_id3v2(tag),
+      frames.iter().map(Vec::as_slice),
+      |_| {},
+    );
+    let printed = corpus.mpg123_tags(&corpus.put("b9-text.mp3", &stream));
+    assert_eq!((&printed[0][..], &printed[1][..]), (title, "Alice"));
+    let report = finished.report().uncarried();
+    let unread = Uncarried::Id3v2ValuesUnread { at: Place::Text(1) };
+    assert_eq!(
+      report,
+      (version == v4).then_some(unread).as_slice(),
+      "{title}"
+    );
   }
 }
 
@@ -1368,6 +2017,7 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
     read_v1 += v1 as u32;
     let named = report.contains(&Uncarried::Id3v1Misread {
       field: Id3v1Field::Title,
+      reader: Reader::Ffmpeg,
     });
     assert_eq!(
       named, v1,

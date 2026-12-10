@@ -596,7 +596,7 @@ impl ReplayGain {
   /// `encoder`: every gain beside no string, as mpg123 reads the LAME
   /// extension only beside one, and a gain of no originator beside any
   /// (`check_lame_tag`, `src/libmpg123/parse.c` 276, 368 in mpg123
-  /// 1.34.1). The peak no reader here applies, so it is not counted.
+  /// 1.34.1). The peak mpg123 reads in no case, and is counted apart.
   pub(crate) fn unheeded_beside(&self, encoder: Encoder) -> bool {
     let mut gains = self.track.into_iter().chain(self.album);
     if encoder.as_bytes()[0] == 0 {
@@ -606,17 +606,31 @@ impl ReplayGain {
     }
   }
 
+  /// Of the track's gain and the album's, whether mpg123 applies it,
+  /// written beside `encoder`: stated, of an originator, beside a string
+  /// ([`Self::unheeded_beside`]) — where no ID3v2 `TXXX` of its kind
+  /// comes first (`check_lame_tag`, `src/libmpg123/parse.c` 382–389 in
+  /// mpg123 1.34.1).
+  pub(crate) fn applied_by_mpg123(&self, encoder: Encoder) -> [bool; 2] {
+    let named = encoder.as_bytes()[0] != 0;
+    [self.track, self.album]
+      .map(|gain| named && gain.is_some_and(|gain| gain.originator != Originator::Unset))
+  }
+
   /// Whether mpg123 raises a gain of it by 6 dB, written beside
   /// `encoder`: a gain of the automatic originator beside a string it
   /// takes for a LAME before 3.95 ([`Encoder::is_old_lame`];
-  /// `check_lame_tag`, `src/libmpg123/parse.c` 368–373 in mpg123 1.34.1).
-  pub(crate) fn raised_beside(&self, encoder: Encoder) -> bool {
+  /// `check_lame_tag`, `src/libmpg123/parse.c` 368–373 in mpg123 1.34.1),
+  /// of a kind — the track's, the album's — it does not take from an
+  /// ID3v2 `TXXX` in its place (`taken`).
+  pub(crate) fn raised_beside(&self, encoder: Encoder, taken: [bool; 2]) -> bool {
     encoder.is_old_lame()
-      && self
-        .track
+      && [self.track, self.album]
         .into_iter()
-        .chain(self.album)
-        .any(|gain| gain.originator == Originator::Automatic)
+        .zip(taken)
+        .any(|(gain, taken)| {
+          !taken && gain.is_some_and(|gain| gain.originator == Originator::Automatic)
+        })
   }
 
   /// Whether it states a gain: the track's or the album's.

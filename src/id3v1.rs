@@ -38,10 +38,18 @@
 //! `libavformat/id3v1.c` 272–274): the byte is the format's, and a
 //! reader with a longer list reads it. The bytes stay the format's:
 //! ExifTool reads them as written.
+//!
+//! **So does mpg123's, field by field.** It prints a field's bytes with
+//! each past ASCII as U+FFFD (`unknown2utf8`, `src/local.c` 113–156 in
+//! mpg123 1.34.1), and a genre past the last of its list, 147, as
+//! `Unknown` (`print_id3_tag`, `src/metaprint.c` 284–292). It prints the
+//! ID3v1 field where the ID3v2 tag gives it none of that field, and the
+//! comment always (`id3_gap`, 58–68, 169–176), and there each is
+//! reported too.
 
 use core::num::NonZeroU8;
 
-use crate::report::{Id3v1Field, Report, Uncarried};
+use crate::report::{Id3v1Field, Reader, Report, Uncarried};
 
 /// The last genre of FFmpeg's list, and of Winamp's (`ID3v1_GENRE_MAX`,
 /// `libavformat/id3v1.h` in FFmpeg 9.0.1): FFmpeg reads a genre past it
@@ -50,6 +58,32 @@ pub const GENRE_MAX: u8 = 191;
 
 /// The bytes of an ID3v1 tag.
 pub const ID3V1_LEN: usize = 128;
+
+/// mpg123's last genre of ID3v1's list, `SynthPop` (`genre_count`,
+/// `src/genre.c` 161, 274 in mpg123 1.34.1): it prints a genre past it,
+/// but none (`0xFF`), as `Unknown`.
+const MPG123_GENRE_MAX: u8 = 147;
+
+/// What of an ID3v1 tag each reader reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Readers {
+  /// Whether FFmpeg reads the tag, all of it: where the ID3v2 tag gives
+  /// it no text (`mp3_read_header`, `libavformat/mp3dec.c` 401–402 in
+  /// FFmpeg 9.0.1).
+  pub(crate) ffmpeg: bool,
+  /// Of each field, in [`Id3v1Field`]'s order, whether mpg123 prints it:
+  /// where the ID3v2 tag gives it none of the field
+  /// ([`Id3v2::mpg123_gaps`](crate::Id3v2)).
+  pub(crate) mpg123: [bool; 6],
+}
+
+impl Readers {
+  /// Beside no ID3v2 tag: each reader reads every field.
+  pub(crate) const ALL: Self = Self {
+    ffmpeg: true,
+    mpg123: [true; 6],
+  };
+}
 
 /// An ID3v1 tag: five texts, a track number and a genre.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -165,10 +199,9 @@ impl<'a> Id3v1<'a> {
     self
   }
 
-  /// The tag's 128 bytes, each field's loss added to `report` — and,
-  /// where `ffmpeg_reads` it, as FFmpeg does where the ID3v2 tag gives it
-  /// no text, what FFmpeg reads otherwise.
-  pub(crate) fn encode(&self, report: &mut Report, ffmpeg_reads: bool) -> [u8; ID3V1_LEN] {
+  /// The tag's 128 bytes, each field's loss added to `report` — and what
+  /// each reader reads otherwise of the fields it reads, of `readers`.
+  pub(crate) fn encode(&self, report: &mut Report, readers: Readers) -> [u8; ID3V1_LEN] {
     let mut tag = [0u8; ID3V1_LEN];
     tag[..3].copy_from_slice(b"TAG");
     let comment_len = if self.track.is_some() { 28 } else { 30 };
@@ -188,18 +221,37 @@ impl<'a> Id3v1<'a> {
       if respelled {
         report.push(Uncarried::Id3v1Respelled { field });
       }
-      if ffmpeg_reads && misread(place) {
-        report.push(Uncarried::Id3v1Misread { field });
+      let written = written(place);
+      if readers.ffmpeg && (!written.is_ascii() || written.last() == Some(&b' ')) {
+        report.push(Uncarried::Id3v1Misread {
+          field,
+          reader: Reader::Ffmpeg,
+        });
+      }
+      if readers.mpg123[field as usize] && !written.is_ascii() {
+        report.push(Uncarried::Id3v1Misread {
+          field,
+          reader: Reader::Mpg123,
+        });
       }
     }
     if let Some(track) = self.track {
       // Byte 125 stays zero: ID3v1.1's mark.
       tag[126] = track.get();
     }
-    tag[127] = self.genre.unwrap_or(0xFF);
-    if ffmpeg_reads && (GENRE_MAX + 1..0xFF).contains(&tag[127]) {
+    let genre = self.genre.unwrap_or(0xFF);
+    tag[127] = genre;
+    let field = Id3v1Field::Genre;
+    if readers.ffmpeg && (GENRE_MAX + 1..0xFF).contains(&genre) {
       report.push(Uncarried::Id3v1Misread {
-        field: Id3v1Field::Genre,
+        field,
+        reader: Reader::Ffmpeg,
+      });
+    }
+    if readers.mpg123[field as usize] && (MPG123_GENRE_MAX + 1..0xFF).contains(&genre) {
+      report.push(Uncarried::Id3v1Misread {
+        field,
+        reader: Reader::Mpg123,
       });
     }
     tag
@@ -227,18 +279,19 @@ fn latin1(field: &mut [u8], text: &str) -> (bool, bool) {
   (chars.next().is_some(), respelled)
 }
 
-/// Whether FFmpeg reads the field `place` otherwise than it is written:
-/// it copies the bytes to the first zero into its UTF-8 metadata as they
-/// are, and drops the spaces they end with (`get_string`,
-/// `libavformat/id3v1.c` 221–248 in FFmpeg 9.0.1) — so a byte past ASCII,
-/// or a last byte that is a space, is read otherwise.
-fn misread(place: &[u8]) -> bool {
+/// The bytes of the field `place` a reader reads: those to the first
+/// zero. FFmpeg copies them into its UTF-8 metadata as they are, and
+/// drops the spaces they end with (`get_string`, `libavformat/id3v1.c`
+/// 221–248 in FFmpeg 9.0.1); mpg123 prints each past ASCII as U+FFFD
+/// (`unknown2utf8`, `src/local.c` 113–156 in mpg123 1.34.1). So a byte
+/// past ASCII each reads otherwise, and FFmpeg a last byte that is a
+/// space.
+fn written(place: &[u8]) -> &[u8] {
   let end = place
     .iter()
     .position(|&byte| byte == 0)
     .unwrap_or(place.len());
-  let written = &place[..end];
-  !written.is_ascii() || written.last() == Some(&b' ')
+  &place[..end]
 }
 
 #[cfg(test)]
@@ -248,6 +301,12 @@ mod tests {
   use proptest::prelude::*;
 
   use super::*;
+
+  /// Neither reader reads the tag: an ID3v2 tag gives each its text.
+  const NONE: Readers = Readers {
+    ffmpeg: false,
+    mpg123: [false; 6],
+  };
 
   /// A field's text: ASCII, the rest of ISO-8859-1, characters past it,
   /// and a NUL now and then, of any length about a field's.
@@ -278,16 +337,21 @@ mod tests {
     /// for none; and the report lists a field as cut exactly where its
     /// text had more characters than its place, and as respelled exactly
     /// where one of those written was not ISO-8859-1's — in the fields'
-    /// order; and, where FFmpeg reads the tag, as misread exactly where
-    /// a byte written is past ASCII or the last is a space, and the genre
-    /// exactly where it is 192 to 254, past FFmpeg's list and not none.
+    /// order; and, where FFmpeg reads the tag, as misread by it exactly
+    /// where a byte written is past ASCII or the last is a space, and the
+    /// genre exactly where it is 192 to 254, past FFmpeg's list and not
+    /// none; and, of each field mpg123 prints, as misread by it exactly
+    /// where a byte written is past ASCII, and the genre exactly where it
+    /// is 148 to 254, past mpg123's list and not none.
     #[test]
     fn t3_every_tag_is_its_fields_and_its_losses(
       texts in proptest::array::uniform5(text()),
       track in proptest::option::of(1u8..=255),
       genre in proptest::option::of(any::<u8>()),
-      ffmpeg_reads in any::<bool>(),
+      ffmpeg in any::<bool>(),
+      mpg123 in proptest::array::uniform6(any::<bool>()),
     ) {
+      let readers = Readers { ffmpeg, mpg123 };
       let mut tag = Id3v1::new()
         .with_title(&texts[0])
         .with_artist(&texts[1])
@@ -301,7 +365,7 @@ mod tests {
         tag = tag.with_genre(genre);
       }
       let mut report = Report::new();
-      let bytes = tag.encode(&mut report, ffmpeg_reads);
+      let bytes = tag.encode(&mut report, readers);
 
       prop_assert_eq!(&bytes[..3], b"TAG");
       let places = [
@@ -331,12 +395,20 @@ mod tests {
         if written.iter().any(|&char| !(1..=0xFF).contains(&(char as u32))) {
           losses.push(Uncarried::Id3v1Respelled { field });
         }
-        if ffmpeg_reads && (expected.iter().any(|&byte| byte >= 0x80) || expected.last() == Some(&b' ')) {
-          losses.push(Uncarried::Id3v1Misread { field });
+        let past_ascii = expected.iter().any(|&byte| byte >= 0x80);
+        if ffmpeg && (past_ascii || expected.last() == Some(&b' ')) {
+          losses.push(Uncarried::Id3v1Misread { field, reader: Reader::Ffmpeg });
+        }
+        if mpg123[field as usize] && past_ascii {
+          losses.push(Uncarried::Id3v1Misread { field, reader: Reader::Mpg123 });
         }
       }
-      if ffmpeg_reads && genre.is_some_and(|genre| (192..=254).contains(&genre)) {
-        losses.push(Uncarried::Id3v1Misread { field: Id3v1Field::Genre });
+      let field = Id3v1Field::Genre;
+      if ffmpeg && genre.is_some_and(|genre| (192..=254).contains(&genre)) {
+        losses.push(Uncarried::Id3v1Misread { field, reader: Reader::Ffmpeg });
+      }
+      if mpg123[5] && genre.is_some_and(|genre| (148..=254).contains(&genre)) {
+        losses.push(Uncarried::Id3v1Misread { field, reader: Reader::Mpg123 });
       }
       prop_assert_eq!(report.uncarried(), &losses[..]);
       match track {
@@ -361,7 +433,7 @@ mod tests {
       .with_year("2026")
       .with_comment("Comment")
       .with_genre(17)
-      .encode(&mut report, false);
+      .encode(&mut report, NONE);
     assert!(report.is_empty(), "{report:?}");
     assert_eq!(&tag[..3], b"TAG");
     assert_eq!(&tag[3..8], b"Title");
@@ -379,7 +451,9 @@ mod tests {
     // A field of exactly its width is whole.
     let thirty = "123456789012345678901234567890";
     let mut report = Report::new();
-    let tag = Id3v1::new().with_title(thirty).encode(&mut report, true);
+    let tag = Id3v1::new()
+      .with_title(thirty)
+      .encode(&mut report, Readers::ALL);
     assert!(report.is_empty());
     assert_eq!(&tag[3..33], thirty.as_bytes());
     assert_eq!(tag[127], 0xFF, "no genre");
@@ -396,7 +470,7 @@ mod tests {
       .with_year("2026-12-09")
       .with_comment("12345678901234567890123456789")
       .with_track(NonZeroU8::new(7).unwrap())
-      .encode(&mut report, true);
+      .encode(&mut report, Readers::ALL);
     assert_eq!(
       report.uncarried(),
       [
@@ -426,43 +500,59 @@ mod tests {
     assert_eq!(tag[125..127], [0, 7]);
   }
 
-  /// **T4 — a field FFmpeg reads otherwise is reported by its name, where
-  /// FFmpeg reads the tag.** A character past ASCII — written as its one
-  /// ISO-8859-1 byte, which FFmpeg's UTF-8 metadata holds as no character
-  /// — and spaces at a field's end, which FFmpeg drops, a field of spaces
-  /// alone with them; not a space within, nor a field FFmpeg does not
-  /// read as the ID3v2 tag gives it text.
+  /// **T4 — a field a reader reads otherwise is reported by its name and
+  /// the reader's, where the reader reads it.** A character past ASCII —
+  /// written as its one ISO-8859-1 byte, which FFmpeg's UTF-8 metadata
+  /// holds as no character, and mpg123 prints as U+FFFD — to each; spaces
+  /// at a field's end, which FFmpeg drops, a field of spaces alone with
+  /// them, to FFmpeg alone; a genre of 148 to 191, past mpg123's list and
+  /// within FFmpeg's, to mpg123 alone; not a space within, nor a field a
+  /// reader does not read as the ID3v2 tag gives it that text.
   #[test]
-  fn t4_a_field_ffmpeg_reads_otherwise_is_reported_by_its_name() {
+  fn t4_a_field_a_reader_reads_otherwise_is_reported_by_its_name() {
     let tag = Id3v1::new()
       .with_title("Déjà vu")
       .with_artist("hello  ")
       .with_album("ÿ")
       .with_year("    ")
-      .with_comment("two words");
+      .with_comment("two words")
+      .with_genre(148);
+    let misread = |field, reader| Uncarried::Id3v1Misread { field, reader };
+    let (ffmpeg, mpg123) = (Reader::Ffmpeg, Reader::Mpg123);
     let mut report = Report::new();
-    let bytes = tag.encode(&mut report, true);
+    let bytes = tag.encode(&mut report, Readers::ALL);
     assert_eq!(&bytes[3..10], b"D\xE9j\xE0 vu");
     assert_eq!(&bytes[33..40], b"hello  ");
+    assert_eq!(bytes[127], 148);
     assert_eq!(
       report.uncarried(),
       [
-        Uncarried::Id3v1Misread {
-          field: Id3v1Field::Title
-        },
-        Uncarried::Id3v1Misread {
-          field: Id3v1Field::Artist
-        },
-        Uncarried::Id3v1Misread {
-          field: Id3v1Field::Album
-        },
-        Uncarried::Id3v1Misread {
-          field: Id3v1Field::Year
-        },
+        misread(Id3v1Field::Title, ffmpeg),
+        misread(Id3v1Field::Title, mpg123),
+        misread(Id3v1Field::Artist, ffmpeg),
+        misread(Id3v1Field::Album, ffmpeg),
+        misread(Id3v1Field::Album, mpg123),
+        misread(Id3v1Field::Year, ffmpeg),
+        misread(Id3v1Field::Genre, mpg123),
+      ]
+    );
+    // mpg123 alone, of the album and the genre the ID3v2 tag does not
+    // give it.
+    let mut report = Report::new();
+    let readers = Readers {
+      ffmpeg: false,
+      mpg123: [false, false, true, false, false, true],
+    };
+    assert_eq!(tag.encode(&mut report, readers), bytes);
+    assert_eq!(
+      report.uncarried(),
+      [
+        misread(Id3v1Field::Album, mpg123),
+        misread(Id3v1Field::Genre, mpg123),
       ]
     );
     let mut report = Report::new();
-    assert_eq!(tag.encode(&mut report, false), bytes);
+    assert_eq!(tag.encode(&mut report, NONE), bytes);
     assert!(report.is_empty(), "{report:?}");
   }
 }

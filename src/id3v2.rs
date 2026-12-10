@@ -148,7 +148,7 @@
 
 use core::fmt;
 
-use crate::report::{Report, Uncarried};
+use crate::report::{Reader, Report, Uncarried};
 
 /// The version of an ID3v2 tag.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -929,8 +929,17 @@ impl<'a> Id3v2<'a> {
   /// One more count of the tag, to its first zero, made only of a version
   /// 2.3 tag that asks for the scheme.
   pub(crate) fn unsync_misread(&self) -> bool {
+    self.first_zero().is_some()
+  }
+
+  /// The top-level frame — its place among [`Self::item`]'s — a version
+  /// 2.3 tag that asks for unsynchronisation has its first zero put into,
+  /// or after whose last `0xFF` it falls: where FFmpeg's reading of the
+  /// tag goes wrong ([`Self::unsync_misread`]). The frames before it
+  /// FFmpeg reads right. One more count of the tag, to its first zero.
+  fn first_zero(&self) -> Option<usize> {
     if !self.unsync_whole() {
-      return false;
+      return None;
     }
     let mut unsync = Unsync::new();
     let mut at = Cursor::START;
@@ -940,20 +949,21 @@ impl<'a> Id3v2<'a> {
       }
       let len = run.len();
       if unsync.count(run) != len {
-        return true;
+        return Some(next.item);
       }
       at = next;
     }
-    false
+    None
   }
 
   /// What FFmpeg reads otherwise than it is written, added to `report`:
   /// a text frame of an empty first value, a list, a genre that opens
   /// with a number, a frame read under another's key, a version 2.4
-  /// chapter's frame of 128 bytes or more — each kind at its first frame,
-  /// of the tag's and then its chapters', as FFmpeg reads a chapter's
-  /// frames as it reads the tag's (`read_ttag`, `libavformat/id3v2.c`
-  /// 338–375 in FFmpeg 9.0.1).
+  /// chapter's frame of 128 bytes or more, a chapter of no title — each
+  /// kind at its first frame, of the tag's and then its chapters', as
+  /// FFmpeg reads a chapter's frames as it reads the tag's (`read_ttag`,
+  /// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1); and what mpg123
+  /// does, of the tag's genre ([`mpg123_genre_misread`]).
   pub(crate) fn misread(&self, report: &mut Report) {
     let (mut empty, mut unread, mut genre) = (None, None, None);
     let chapters = self
@@ -992,7 +1002,22 @@ impl<'a> Id3v2<'a> {
       report.push(Uncarried::Id3v2ValuesUnread { at });
     }
     if let Some(at) = genre {
-      report.push(Uncarried::Id3v2GenreRenamed { at });
+      report.push(Uncarried::Id3v2GenreRenamed {
+        at,
+        reader: Reader::Ffmpeg,
+      });
+    }
+    // mpg123 reads the tag's genre, no chapter's, where it reads the tag.
+    if !self.unsync_skipped()
+      && let Some(at) = self
+        .text
+        .iter()
+        .position(|frame| frame.id == FrameId::TCON && mpg123_genre_misread(frame.values()))
+    {
+      report.push(Uncarried::Id3v2GenreRenamed {
+        at: Place::Text(at),
+        reader: Reader::Mpg123,
+      });
     }
     let shared = shared_key(self.text, true)
       .map(|(at, first)| (Place::Text(at), Place::Text(first)))
@@ -1032,21 +1057,149 @@ impl<'a> Id3v2<'a> {
         report.push(Uncarried::Id3v2ChapterMisread { at });
       }
     }
+    if let Some(chapter) = self.untitled_chapter() {
+      report.push(Uncarried::Id3v2ChapterUntitled { chapter });
+    }
   }
 
-  /// Whether the tag holds a replay gain of its own: a `TXXX` of the
-  /// description `REPLAYGAIN_TRACK_GAIN` or `REPLAYGAIN_ALBUM_GAIN`, case
-  /// aside — which FFmpeg (`ff_replaygain_export`,
-  /// `libavformat/replaygain.c` 91–102 in FFmpeg 9.0.1) and mpg123
-  /// (`process_extra`, `src/libmpg123/id3.c` 767–801 in mpg123 1.34.1)
-  /// take before the Xing frame's.
-  pub(crate) fn holds_replay_gain(&self) -> bool {
-    self.text.iter().any(|frame| {
-      frame.description.is_some_and(|description| {
-        description.eq_ignore_ascii_case("REPLAYGAIN_TRACK_GAIN")
-          || description.eq_ignore_ascii_case("REPLAYGAIN_ALBUM_GAIN")
+  /// The first chapter FFmpeg titles with its element identifier, of
+  /// those it reads right: of no frame it files under `title` — a `TIT2`
+  /// of a first value, a `TXXX` of the description `title` or `TIT2`,
+  /// case aside (`avpriv_new_chapter`, `av_dict_copy`,
+  /// `libavformat/id3v2.c` 1238–1243 in FFmpeg 9.0.1). Of a version 2.3
+  /// tag FFmpeg misreads, the chapters before the first zero
+  /// ([`Self::first_zero`]) — none, as unsynchronisation puts a zero into
+  /// each chapter's offsets, eight bytes of `0xFF`; of a version 2.4 tag,
+  /// not one holding a frame of 128 bytes or more
+  /// ([`Uncarried::Id3v2ChapterMisread`]).
+  fn untitled_chapter(&self) -> Option<usize> {
+    let zero = self.first_zero();
+    self
+      .chapters
+      .iter()
+      .enumerate()
+      .find_map(|(chapter, entry)| {
+        // The chapters follow the text frames and the table of contents.
+        let item = self.text.len() + 1 + chapter;
+        let long = self.version == Id3v2Version::V4
+          && entry
+            .text
+            .iter()
+            .any(|frame| text_len(frame, self.version) >= CHAPTER_FRAME_PLAIN);
+        let read = zero.is_none_or(|zero| item < zero) && !long;
+        let titled = entry.text.iter().any(|frame| {
+          gives_entry(frame)
+            && presented_key(filed_key(frame), false).eq_ignore_ascii_case(b"title")
+        });
+        (read && !titled).then_some(chapter)
+      })
+  }
+
+  /// The replay gain FFmpeg and mpg123 take from the tag's `TXXX` frames
+  /// in place of the Xing frame's.
+  pub(crate) fn replay_gain(&self) -> TagGain {
+    TagGain {
+      ffmpeg: self.ffmpeg_takes_gain(),
+      mpg123: self.mpg123_takes_gain(),
+    }
+  }
+
+  /// Whether FFmpeg takes a replay gain from the tag: whether it files a
+  /// `TXXX` of a key of [`GAIN_KEYS`] — the first of each, as it files no
+  /// frame of a key it filed one of (`read_ttag`'s
+  /// `AV_DICT_DONT_OVERWRITE`, `libavformat/id3v2.c` 374 in FFmpeg 9.0.1)
+  /// — of a value it reads ([`GainText`]; `ff_replaygain_export_raw`,
+  /// `libavformat/replaygain.c` 75). Of a version 2.3 tag it misreads,
+  /// the frames it reads, as it reads them ([`Self::misread_walk`]).
+  fn ffmpeg_takes_gain(&self) -> bool {
+    let mut filed = GainFiled::default();
+    if self.unsync_misread() {
+      self.misread_walk(|tag, mut content| {
+        let key = tag.split(|&byte| byte == 0).next().unwrap_or(&[]);
+        if !(key == b"TXXX" || key == b"TXX") || content.left < 1 {
+          return false;
+        }
+        let encoding = content.read();
+        let mut key = GainKey::new();
+        if content.string(encoding, |char| key.push(char)).is_none() {
+          return false;
+        }
+        let Some(kind) = key.kind() else {
+          return false;
+        };
+        let mut value = GainText::new();
+        if content.string(encoding, |char| value.push(char)).is_some() {
+          filed.file(kind, value.read());
+        }
+        filed.whole()
+      });
+    } else {
+      for frame in self.text {
+        let Some(description) = frame.description else {
+          continue;
+        };
+        let mut key = GainKey::new();
+        description.chars().for_each(|char| key.push(char as u32));
+        if let Some(kind) = key.kind() {
+          let mut value = GainText::new();
+          let first = frame.values().first().copied().unwrap_or("");
+          first.chars().for_each(|char| value.push(char as u32));
+          filed.file(kind, value.read());
+        }
+      }
+    }
+    filed.takes()
+  }
+
+  /// Of the track and the album, whether mpg123 takes a replay gain or
+  /// peak from the tag: a `TXXX` of the description `REPLAYGAIN_TRACK_GAIN`
+  /// or `REPLAYGAIN_TRACK_PEAK` — of the album, `ALBUM` — case aside, of a
+  /// value not empty (`process_extra`, `src/libmpg123/id3.c` 750–801 in
+  /// mpg123 1.34.1): of a list, of a value not empty, as mpg123 reads past
+  /// the empty ones a list opens with (`INT123_id3_to_utf8`, 395–408).
+  /// None of a tag mpg123 skips ([`Self::unsync_skipped`]).
+  fn mpg123_takes_gain(&self) -> [bool; 2] {
+    if self.unsync_skipped() {
+      return [false; 2];
+    }
+    [
+      ["REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK"],
+      ["REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK"],
+    ]
+    .map(|keys| {
+      self.text.iter().any(|frame| {
+        frame
+          .description
+          .is_some_and(|description| keys.iter().any(|key| description.eq_ignore_ascii_case(key)))
+          && frame.values().iter().any(|value| !value.is_empty())
       })
     })
+  }
+
+  /// The ID3v1 tag's fields mpg123 prints in place of this tag's, in
+  /// [`Id3v1Field`](crate::Id3v1Field)'s order — title, artist, album,
+  /// year, comment, genre: each of no `TIT2`, `TPE1`, `TALB`, `TYER` or
+  /// `TCON` of a value not empty (`INT123_id3_link`, `src/libmpg123/id3.c`
+  /// 314–327; `id3_gap`, `src/metaprint.c` 58–68, 169–176, 272–293, in
+  /// mpg123 1.34.1), and the comment, as no `COMM` is written. Each of a
+  /// tag mpg123 skips ([`Self::unsync_skipped`]).
+  pub(crate) fn mpg123_gaps(&self) -> [bool; 6] {
+    let skipped = self.unsync_skipped();
+    let gap = |id: FrameId| {
+      skipped
+        || !self
+          .text
+          .iter()
+          .any(|frame| frame.id == id && frame.values().iter().any(|value| !value.is_empty()))
+    };
+    [
+      gap(FrameId::TIT2),
+      gap(FrameId::TPE1),
+      gap(FrameId::TALB),
+      gap(FrameId::TYER),
+      true,
+      gap(FrameId::TCON),
+    ]
   }
 
   /// Whether FFmpeg takes any text from the tag — so that it does not
@@ -1080,30 +1233,50 @@ impl<'a> Id3v2<'a> {
   /// text — and FFmpeg as built with zlib, which it is wherever zlib is
   /// found. Linear in the tag's bytes, and allocates nothing.
   fn misread_gives_text(&self) -> bool {
+    let mut gives = false;
+    self.misread_walk(|tag, content| {
+      gives = match tag {
+        b"USLT" | b"COMM" => lyrics_give_text(content),
+        [b'T', ..] => text_gives_text(tag, content),
+        _ => false,
+      };
+      gives
+    });
+    gives
+  }
+
+  /// Walks a version 2.3 tag FFmpeg misreads as `id3v2_parse` reads it
+  /// (see [`Self::misread_gives_text`]): each frame whose content it
+  /// reads — a text frame, a `USLT`, `COMM`, `GEOB`, `APIC`, `CHAP` or
+  /// `PRIV`, of neither flag that it is compressed or encrypted — handed
+  /// to `visit`, its identifier and its content, until `visit` answers
+  /// that it has seen enough. Linear in the tag's bytes, and allocates
+  /// nothing.
+  fn misread_walk(&self, mut visit: impl FnMut(&[u8; 4], Content<'_, '_>) -> bool) {
     let mut bytes = Written::new(self);
     // The tag's size, the bytes after its header as written.
     let mut len = self.body_len().min(i64::MAX as u64) as i64;
     while len >= 10 {
       if bytes.zeros_left() {
         // Headers of zeros: each of no size, read past to the end.
-        return false;
+        return;
       }
       let mut header = [0u8; 10];
       for byte in &mut header {
         match bytes.next() {
           Some(next) => *byte = next,
-          None => return false,
+          None => return,
         }
       }
       let tag = [header[0], header[1], header[2], header[3]];
       let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
       let flags = u16::from_be_bytes([header[8], header[9]]);
       if size > 1 << 28 {
-        return false;
+        return;
       }
       len -= 10 + size as i64;
       if len < 0 {
-        return false;
+        return;
       }
       if size == 0 {
         continue;
@@ -1113,7 +1286,7 @@ impl<'a> Id3v2<'a> {
       // in version 2.3 too.
       if flags & 0x0001 != 0 {
         if size < 4 {
-          return false;
+          return;
         }
         bytes.pass(4);
         window -= 4;
@@ -1127,22 +1300,15 @@ impl<'a> Id3v2<'a> {
             b"USLT" | b"COMM" | b"GEOB" | b"APIC" | b"CHAP" | b"PRIV"
           ));
       if read && !compressed {
-        let content = Content::new(bytes.clone(), window);
-        let gives = match &tag {
-          b"USLT" | b"COMM" => lyrics_give_text(content),
-          [b'T', ..] => text_gives_text(&tag, content),
-          _ => false,
-        };
-        if gives {
-          return true;
+        if visit(&tag, Content::new(bytes.clone(), window)) {
+          return;
         }
       } else if !read && !encrypted && tag[0] == 0 {
         // Taken for the padding.
-        return false;
+        return;
       }
       bytes.pass(window);
     }
-    false
   }
 
   /// The top-level frames: the text frames, the table of contents where
@@ -1530,6 +1696,332 @@ fn genre_renamed(value: &str) -> bool {
   read.is_some_and(|number| number <= GENRE_MAX) && !bare
 }
 
+/// mpg123's last genre of ID3v1's list, `SynthPop` (`genre_count`,
+/// `src/genre.c` 161, 274 in mpg123 1.34.1): it prints a number past it
+/// as `Unknown`.
+const MPG123_GENRE_MAX: u64 = 147;
+
+/// Whether mpg123 prints the genre of the values `values` otherwise than
+/// written (`print_id3_tag`, `src/metaprint.c` 178–271 in mpg123 1.34.1).
+/// It reads them as one string, from the first not empty, each ended by a
+/// zero (`INT123_id3_to_utf8`, `src/libmpg123/id3.c` 395–408), through a
+/// machine that reads a number — bare, or in parentheses — as ID3v1's
+/// genre of it, and at the first character of no number stops, and
+/// prints the rest to the next zero after the genres. A number alone in
+/// a value, as `17` or `(17)` is, is the format's (ID3v2.4 §4.2.3;
+/// ID3v2.3 §4.2.1), and text it prints as written; read otherwise is:
+/// a number past [`MPG123_GENRE_MAX`], `Unknown` to it; a number it
+/// reads as a genre where the format makes none — a bare one that does
+/// not open its value, or is closed by `)`, or one in parentheses closed
+/// by the value's end: `(17)18`, `17)`, `(17`; a `(` within a number,
+/// which it drops with what came before, or, `((`, reads as `(`, which is
+/// version 2.3's escape (§4.2.1) and version 2.4 has none of, and FFmpeg
+/// reads as written; and a value's end right after a number in
+/// parentheses, before the last value's, where it stops, and prints a
+/// trailing comma for the rest. Text after numbers that repeats their
+/// genres, as `(17)Rock`, it prints once, as version 2.3's refinement of
+/// them: not counted. Allocates nothing.
+fn mpg123_genre_misread(values: &[&str]) -> bool {
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum State {
+    Nothing,
+    Number,
+  }
+  let values = values
+    .iter()
+    .skip_while(|value| value.is_empty())
+    .map(|value| value.as_bytes());
+  // The string's last place: its last value's end.
+  let last = values
+    .clone()
+    .map(|value| value.len() + 1)
+    .sum::<usize>()
+    .checked_sub(1);
+  let Some(last) = last else {
+    // Nothing to read: mpg123 prints the ID3v1 tag's genre.
+    return false;
+  };
+  let bytes = values.flat_map(|value| value.iter().copied().chain([0]));
+  let (mut state, mut num, mut paren, mut start, mut number) =
+    (State::Nothing, 0usize, false, 0usize, 0u64);
+  for (at, byte) in bytes.enumerate() {
+    match state {
+      State::Nothing => match byte {
+        b'(' => {
+          (state, num, paren, number) = (State::Number, at + 1, true, 0);
+        }
+        b'0'..=b'9' => {
+          if at != start {
+            // A bare number within a value.
+            return true;
+          }
+          (state, num, paren, number) = (State::Number, at, false, 0);
+          number = number
+            .saturating_mul(10)
+            .saturating_add((byte - b'0') as u64);
+        }
+        // A value's end before the last: printed as a trailing comma,
+        // and the rest dropped.
+        0 => return at < last,
+        // Text, printed from here to its value's end.
+        _ => return false,
+      },
+      State::Number => match byte {
+        // `((`, or a `(` after digits.
+        b'(' => return true,
+        b')' | 0 if at > num => {
+          if number > MPG123_GENRE_MAX || paren != (byte == b')') {
+            return true;
+          }
+          state = State::Nothing;
+          if byte == 0 {
+            start = at + 1;
+          }
+        }
+        b'0'..=b'9' => {
+          number = number
+            .saturating_mul(10)
+            .saturating_add((byte - b'0') as u64);
+        }
+        // Not a number after all: printed as text from where it opened.
+        _ => return false,
+      },
+    }
+  }
+  false
+}
+
+/// The keys FFmpeg takes a replay gain under from the metadata it read
+/// (`ff_replaygain_export`, `libavformat/replaygain.c` 94–106 in FFmpeg
+/// 9.0.1): of the track and of the album, matched with case ignored.
+const GAIN_KEYS: [&[u8]; 2] = [b"REPLAYGAIN_TRACK_GAIN", b"REPLAYGAIN_ALBUM_GAIN"];
+
+/// The replay gain FFmpeg and mpg123 take from an ID3v2 tag's `TXXX`
+/// frames in place of the Xing frame's
+/// ([`Uncarried::ReplayGainOverridden`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TagGain {
+  /// Whether FFmpeg takes one: it then takes the Xing frame's gains and
+  /// peak, all, from the tag.
+  pub(crate) ffmpeg: bool,
+  /// Of the track and the album, whether mpg123 takes a gain or a peak:
+  /// it then takes the Xing frame's gain of that kind from the tag.
+  pub(crate) mpg123: [bool; 2],
+}
+
+/// A key read a character at a time, held against each of
+/// [`GAIN_KEYS`]: a character past ASCII matches none, as FFmpeg's match
+/// folds the case of ASCII alone (`av_strcasecmp`).
+struct GainKey {
+  len: usize,
+  alike: [bool; 2],
+}
+
+impl GainKey {
+  const fn new() -> Self {
+    Self {
+      len: 0,
+      alike: [true; 2],
+    }
+  }
+
+  fn push(&mut self, char: u32) {
+    for (alike, key) in self.alike.iter_mut().zip(GAIN_KEYS) {
+      *alike = *alike
+        && key.get(self.len).is_some_and(|&byte| {
+          u8::try_from(char).is_ok_and(|char| char.eq_ignore_ascii_case(&byte))
+        });
+    }
+    self.len = self.len.saturating_add(1);
+  }
+
+  /// The key of [`GAIN_KEYS`] read, by its place.
+  fn kind(&self) -> Option<usize> {
+    let kind = self.alike.iter().position(|&alike| alike)?;
+    (self.len == GAIN_KEYS[kind].len()).then_some(kind)
+  }
+}
+
+/// What FFmpeg filed under each of [`GAIN_KEYS`]: nothing, or a value,
+/// and whether it reads that value.
+#[derive(Default)]
+struct GainFiled([Option<bool>; 2]);
+
+impl GainFiled {
+  /// A value under the key `kind`, kept where none was filed before.
+  fn file(&mut self, kind: usize, read: bool) {
+    self.0[kind].get_or_insert(read);
+  }
+
+  /// Whether a value is filed under each key: nothing after changes it.
+  fn whole(&self) -> bool {
+    self.0.iter().all(Option::is_some)
+  }
+
+  /// Whether FFmpeg takes a gain of what was filed.
+  fn takes(&self) -> bool {
+    self.0.contains(&Some(true))
+  }
+}
+
+/// A gain's text, read a character at a time as FFmpeg's `parse_value`
+/// reads it (`libavformat/replaygain.c` 38–66 in FFmpeg 9.0.1): spaces
+/// and tabs skipped; a whole number `strtol` reads in base 0 — more
+/// white space, a sign, then `0x` and hexadecimal, `0` and octal, or
+/// decimal, saturated at a `long`'s 64 bits, and kept in an `int` of 32;
+/// then, after a `.`, up to five digits of a fraction. FFmpeg reads it as
+/// no gain where the whole number is past 21474, or is 21474 and the
+/// fraction past .83647: past an `int32_t` of 10⁻⁵ dB. Text of no number
+/// reads as 0 dB.
+struct GainText {
+  state: GainState,
+  /// The first character after the spaces and tabs: where `strtol` reads
+  /// no number, the fraction is read only after a `.` there.
+  first: Option<u32>,
+  negative: bool,
+  /// The whole number's magnitude, saturated.
+  whole: u64,
+  base: u64,
+  /// The fraction, in 10⁻⁵, and the weight of its next digit.
+  fraction: u32,
+  scale: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GainState {
+  /// Spaces and tabs, `strspn`'s.
+  Lead,
+  /// `strtol`'s white space.
+  Space,
+  /// After the sign, before a digit.
+  Signed,
+  /// After a leading `0`: octal, or `0x`.
+  Zero,
+  /// After `0x`, before a hexadecimal digit.
+  ZeroX,
+  Digits,
+  Fraction,
+  Done,
+}
+
+impl GainText {
+  const fn new() -> Self {
+    Self {
+      state: GainState::Lead,
+      first: None,
+      negative: false,
+      whole: 0,
+      base: 10,
+      fraction: 0,
+      scale: 10_000,
+    }
+  }
+
+  fn push(&mut self, char: u32) {
+    // Past ASCII, a character is no digit, sign or space of C's.
+    let byte = u8::try_from(char).ok().filter(u8::is_ascii).unwrap_or(0x80);
+    loop {
+      match self.state {
+        GainState::Lead => {
+          if matches!(byte, b' ' | b'\t') {
+            return;
+          }
+          self.first = Some(byte as u32);
+          self.state = GainState::Space;
+        }
+        GainState::Space => {
+          if matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
+            return;
+          }
+          self.state = GainState::Signed;
+          if matches!(byte, b'+' | b'-') {
+            self.negative = byte == b'-';
+            return;
+          }
+        }
+        GainState::Signed => {
+          self.state = match byte {
+            b'0' => GainState::Zero,
+            b'1'..=b'9' => {
+              self.whole = (byte - b'0') as u64;
+              GainState::Digits
+            }
+            // No number: `strtol` leaves its end where it began.
+            _ if self.first == Some(b'.' as u32) && byte == b'.' => GainState::Fraction,
+            _ => GainState::Done,
+          };
+          return;
+        }
+        GainState::Zero => {
+          self.state = match byte {
+            b'x' | b'X' => GainState::ZeroX,
+            b'0'..=b'7' => {
+              self.base = 8;
+              self.whole = (byte - b'0') as u64;
+              GainState::Digits
+            }
+            b'.' => GainState::Fraction,
+            _ => GainState::Done,
+          };
+          return;
+        }
+        GainState::ZeroX => {
+          // `0x` of no hexadecimal digit after it reads as `0`, ended at
+          // the `x`: no fraction after it.
+          self.state = match (byte as char).to_digit(16) {
+            Some(digit) => {
+              self.base = 16;
+              self.whole = digit as u64;
+              GainState::Digits
+            }
+            None => GainState::Done,
+          };
+          return;
+        }
+        GainState::Digits => {
+          match (byte as char).to_digit(self.base as u32) {
+            Some(digit) => {
+              self.whole = self
+                .whole
+                .saturating_mul(self.base)
+                .saturating_add(digit as u64);
+            }
+            None if byte == b'.' => self.state = GainState::Fraction,
+            None => self.state = GainState::Done,
+          }
+          return;
+        }
+        GainState::Fraction => {
+          if byte.is_ascii_digit() && self.scale > 0 {
+            self.fraction += self.scale * (byte - b'0') as u32;
+            self.scale /= 10;
+          } else {
+            self.state = GainState::Done;
+          }
+          return;
+        }
+        GainState::Done => return,
+      }
+    }
+  }
+
+  /// Whether FFmpeg reads a gain of the text.
+  fn read(&self) -> bool {
+    // `strtol`'s `long`, saturated, then kept in an `int`.
+    let long = if self.negative {
+      if self.whole > 1 << 63 {
+        i64::MIN
+      } else {
+        (self.whole as i64).wrapping_neg()
+      }
+    } else {
+      i64::try_from(self.whole).unwrap_or(i64::MAX)
+    };
+    let int = long as i32;
+    (int as i64).abs() <= (i32::MAX as i64 - self.fraction as i64) / 100_000
+  }
+}
+
 /// The least content of a chapter's text frame whose synchsafe size
 /// FFmpeg, taking it for 32 plain bits, reads as more than it is
 /// (`read_chapter`, `libavformat/id3v2.c` 737–741 in FFmpeg 9.0.1).
@@ -1906,9 +2398,11 @@ impl<'t, 'a> Content<'t, 'a> {
   }
 
   /// `decode_str` (`libavformat/id3v2.c` 249–331 in FFmpeg 9.0.1): one
-  /// string of the encoding `encoding`. Whether it is not empty, or
-  /// `None` where FFmpeg fails it.
-  fn string(&mut self, encoding: u8) -> Option<bool> {
+  /// string of the encoding `encoding`, each character it decodes to
+  /// before its end handed to `visit` — a byte of ISO-8859-1 or UTF-8, a
+  /// code point of UTF-16, so that a character past ASCII is past it
+  /// either way. Whether it is not empty, or `None` where FFmpeg fails it.
+  fn string(&mut self, encoding: u8, mut visit: impl FnMut(u32)) -> Option<bool> {
     if self.left == 0 {
       return Some(false);
     }
@@ -1919,6 +2413,9 @@ impl<'t, 'a> Content<'t, 'a> {
         loop {
           let byte = self.read();
           text.get_or_insert(byte != 0);
+          if byte != 0 {
+            visit(byte as u32);
+          }
           if self.left == 0 || byte == 0 {
             break;
           }
@@ -1965,6 +2462,9 @@ impl<'t, 'a> Content<'t, 'a> {
             char = low + (high << 10) + 0x10000;
           }
           text.get_or_insert(char != 0);
+          if char != 0 {
+            visit(char);
+          }
         }
         if self.left < 0 {
           self.left += 2;
@@ -1992,12 +2492,12 @@ fn text_gives_text(tag: &[u8; 4], mut content: Content<'_, '_>) -> bool {
     return false;
   }
   let encoding = content.read();
-  let Some(text) = content.string(encoding) else {
+  let Some(text) = content.string(encoding, |_| {}) else {
     return false;
   };
   let key = tag.split(|&byte| byte == 0).next().unwrap_or(&[]);
   if key == b"TXXX" || key == b"TXX" {
-    return content.string(encoding).is_some();
+    return content.string(encoding, |_| {}).is_some();
   }
   text
 }
@@ -2014,7 +2514,7 @@ fn lyrics_give_text(mut content: Content<'_, '_>) -> bool {
   for _ in 0..3 {
     content.read();
   }
-  content.string(encoding).is_some() && content.string(encoding).is_some()
+  content.string(encoding, |_| {}).is_some() && content.string(encoding, |_| {}).is_some()
 }
 
 /// Twenty-eight bits as four bytes of seven.
@@ -3717,8 +4217,10 @@ mod tests {
           at: Place::ChapterText {
             chapter: 0,
             frame: 0
-          }
+          },
+          reader: Reader::Ffmpeg,
         },
+        Uncarried::Id3v2ChapterUntitled { chapter: 0 },
       ]
     );
     assert!(tag.gives_text());
@@ -3805,6 +4307,31 @@ mod tests {
         ],
         None,
       ),
+      // A day and a time `merge_date` takes only beside a year: without
+      // one, each frame keeps its key, and a `TXXX` of version 2.2's
+      // name its own.
+      (
+        &[new(b"TIT2", "t"), new(b"TDAT", "0105"), user("TDA", "x")],
+        None,
+      ),
+      (
+        &[
+          new(b"TIT2", "t"),
+          new(b"TDAT", "0105"),
+          new(b"TIME", "1230"),
+          user("TIM", "y"),
+        ],
+        None,
+      ),
+      (
+        &[
+          new(b"TIT2", "t"),
+          new(b"TYER", "2020"),
+          new(b"TDAT", "0105"),
+          user("TDA", "x"),
+        ],
+        Some((3, 2)),
+      ),
     ] {
       assert_eq!(shared(text), expected, "{text:?}");
     }
@@ -3824,16 +4351,19 @@ mod tests {
     ];
     assert_eq!(
       report(Id3v2::new().with_chapters(&chapters)).uncarried(),
-      [Uncarried::Id3v2KeyShared {
-        at: Place::ChapterText {
-          chapter: 1,
-          frame: 1
+      [
+        Uncarried::Id3v2KeyShared {
+          at: Place::ChapterText {
+            chapter: 1,
+            frame: 1
+          },
+          first: Place::ChapterText {
+            chapter: 1,
+            frame: 0
+          },
         },
-        first: Place::ChapterText {
-          chapter: 1,
-          frame: 0
-        },
-      }]
+        Uncarried::Id3v2ChapterUntitled { chapter: 0 },
+      ]
     );
 
     // A version 2.4 chapter's frame of 128 bytes or more: its encoding
@@ -3916,6 +4446,401 @@ mod tests {
     let empty: [u8; 78] = landing(&[b"ZZZZ".as_slice(), &[0; 22]].concat());
     let landed = [Picture::new("image/png", &empty)];
     assert!(!v3(Id3v2::new().with_pictures(&landed)).gives_text());
+    // Each way FFmpeg reads a frame it lands on, the law B6's too.
+    for (tail, gives) in LANDINGS {
+      let mut data = [0u8; 3 * 19];
+      let data = &mut data[..3 * tail.len()];
+      let (pairs, _) = data[..2 * tail.len()].as_chunks_mut::<2>();
+      pairs.fill([0xFF, 0xE0]);
+      data[2 * tail.len()..].copy_from_slice(tail);
+      let landed = [Picture::new("image/png", data)];
+      let tag = v3(Id3v2::new().with_pictures(&landed));
+      assert!(tag.unsync_misread(), "{}", tail.escape_ascii());
+      assert_eq!(tag.gives_text(), gives, "{}", tail.escape_ascii());
+    }
+  }
+
+  /// Frames FFmpeg lands on, after a picture of as many `FF E0` pairs as
+  /// each has bytes ([`landing`]), and whether it takes text of each: a
+  /// data length indicator's four bytes passed before the text; a frame
+  /// its flags call encrypted, or compressed, which gives none, beside
+  /// one of neither; a `TXXX` of a description of `00 00` for a byte
+  /// order mark, empty, and one of an encoding FFmpeg does not know,
+  /// whose strings are empty, both filed; a text of ISO-8859-1 that
+  /// opens with its end, empty; one of UTF-16 whose high surrogate no low
+  /// one follows, cut there and empty, beside one of two characters; a
+  /// `COMM` of two bytes, too short to read, beside one of four.
+  const LANDINGS: [(&[u8], bool); 11] = [
+    (b"TIT2\0\0\0\x08\0\x01\0\0\0\x04\0hi\0", true),
+    (b"TIT2\0\0\0\x04\0\x04\0hi\0", false),
+    (b"TIT2\0\0\0\x04\0\x08\0hi\0", false),
+    (b"TIT2\0\0\0\x04\0\0\0hi\0", true),
+    (b"TXXX\0\0\0\x09\0\0\x01\0\0\xFE\xFF\x01\x68\0\0", true),
+    (b"TXXX\0\0\0\x04\0\0\x05ab\0", true),
+    (b"TIT2\0\0\0\x04\0\0\0\0hi", false),
+    (b"TIT2\0\0\0\x07\0\0\x01\xFE\xFF\xD8\0\0\x41", false),
+    (b"TIT2\0\0\0\x07\0\0\x01\xFE\xFF\x01\x68\0\x41", true),
+    (b"COMM\0\0\0\x02\0\0\0e", false),
+    (b"COMM\0\0\0\x04\0\0\0eng", true),
+  ];
+
+  /// **I13 — the genres mpg123 prints otherwise than written are found.**
+  /// A number alone in a value, bare or in parentheses, within its list
+  /// of 147, a name, a number that opens text, a reference of letters, a
+  /// list of numbers then a name, empty values it reads past, read as
+  /// written; a number past the list — saturated, not wrapped — a bare
+  /// number closed by `)` or within a value, one in parentheses not
+  /// closed, a `(` within a number, `((`, a value after a number in
+  /// parentheses, an empty value within the list, read otherwise.
+  #[test]
+  fn i13_the_genres_mpg123_prints_otherwise_are_found() {
+    for (values, misread) in [
+      (&["17"][..], false),
+      (&["(17)"], false),
+      (&["0"], false),
+      (&["018"], false),
+      (&["147"], false),
+      (&["(147)"], false),
+      (&["148"], true),
+      (&["(148)"], true),
+      (&["(300)"], true),
+      (&["99999999999999999999"], true),
+      (&["4294967313"], true),
+      (&["Rock"], false),
+      (&["80s Pop"], false),
+      (&["17 "], false),
+      (&[" 17"], false),
+      (&["(4)Eurodisco"], false),
+      (&["(17)Rock"], false),
+      (&["(RX)"], false),
+      (&["(-5)"], false),
+      (&["()"], false),
+      (&["("], false),
+      (&["(17)(4)"], false),
+      (&["(17)(148)"], true),
+      (&["17)"], true),
+      (&["(17"], true),
+      (&["(17)18"], true),
+      (&["1("], true),
+      (&["(1(x"], true),
+      (&["((Rock)"], true),
+      (&["17", "Pop"], false),
+      (&["17", "4"], false),
+      (&["Pop", "17"], false),
+      (&["", "17"], false),
+      (&["", "", "148"], true),
+      (&["17", "148"], true),
+      (&["(17)", "Pop"], true),
+      (&["(17)", "4"], true),
+      (&["17", "", "Pop"], true),
+      (&[""], false),
+      (&[], false),
+    ] {
+      assert_eq!(mpg123_genre_misread(values), misread, "{values:?}");
+    }
+  }
+
+  /// **I14 — a gain's text FFmpeg reads no gain of is found.** As
+  /// `parse_value` reads it: past ±21474.83647 dB in whole or fraction,
+  /// in decimal, hexadecimal and octal, after spaces, tabs, a vertical tab
+  /// or a sign; within it, and text of no number, read — a number past a
+  /// `long` saturated and then cut to an `int`, so read as its low 32
+  /// bits, and digits of the fraction past five, or after `0x` with no
+  /// digit, or after an octal number's `8`, not read.
+  #[test]
+  fn i14_a_gain_ffmpeg_reads_none_of_is_found() {
+    for (text, read) in [
+      ("", true),
+      ("-12.00 dB", true),
+      ("21474", true),
+      ("21474.83647", true),
+      ("21474.836479", true),
+      ("21474.8364", true),
+      ("21474.83648", false),
+      ("21474.9", false),
+      ("21475", false),
+      ("-21475", false),
+      ("-21474.83647", true),
+      ("+21475", false),
+      (" \t-21475", false),
+      ("\x0B21475", false),
+      ("\x0B.5", true),
+      (".5", true),
+      ("0x53E3", false),
+      ("0x53E2", true),
+      ("-0X53E3", false),
+      ("051743", false),
+      ("051742", true),
+      ("08", true),
+      ("021475", true),
+      ("0x", true),
+      ("0x.99999", true),
+      ("0.99999", true),
+      ("4294967308", true),
+      ("-4294967308", true),
+      ("2147483648", false),
+      ("99999999999999999999", true),
+      ("-99999999999999999999", true),
+      ("21475abc", false),
+      ("abc", true),
+      ("- 21475", true),
+      ("é21475", true),
+      ("\u{FF12}1475", true),
+    ] {
+      let mut value = GainText::new();
+      text.chars().for_each(|char| value.push(char as u32));
+      assert_eq!(value.read(), read, "{text:?}");
+    }
+  }
+
+  /// **I15 — the replay gain each reader takes from the tag is found.**
+  /// FFmpeg: the first `TXXX` of `REPLAYGAIN_TRACK_GAIN` or `_ALBUM_GAIN`,
+  /// case aside, of a value it reads, an empty one and a list's first
+  /// among them, of a tag it reads or the frames before a misread one's
+  /// first zero; not a peak alone. mpg123: a gain or a peak of each kind,
+  /// of a value not empty, of a tag it does not skip.
+  #[test]
+  fn i15_the_gain_each_reader_takes_from_the_tag_is_found() {
+    let user = TextFrame::user;
+    let (v3, v4) = (Id3v2Version::V3, Id3v2Version::V4);
+    let late = ["", "-3"];
+    for (version, text, ffmpeg, mpg123) in [
+      (v4, &[user("mood", "-3")][..], false, [false; 2]),
+      (
+        v4,
+        &[user("REPLAYGAIN_TRACK_GAINS", "-3")],
+        false,
+        [false; 2],
+      ),
+      (
+        v4,
+        &[user("REPLAYGAIN_TRACK_GAIN", "-3")],
+        true,
+        [true, false],
+      ),
+      (
+        v3,
+        &[user("replaygain_track_gain", "-3")],
+        true,
+        [true, false],
+      ),
+      (
+        v4,
+        &[user("REPLAYGAIN_ALBUM_GAIN", "-3")],
+        true,
+        [false, true],
+      ),
+      (
+        v4,
+        &[user("REPLAYGAIN_TRACK_PEAK", "0.5")],
+        false,
+        [true, false],
+      ),
+      (
+        v4,
+        &[user("replaygain_album_peak", "0.5")],
+        false,
+        [false, true],
+      ),
+      (v4, &[user("REPLAYGAIN_TRACK_GAIN", "")], true, [false; 2]),
+      (v4, &[user("REPLAYGAIN_TRACK_PEAK", "")], false, [false; 2]),
+      (
+        v4,
+        &[user("REPLAYGAIN_TRACK_GAIN", "21475")],
+        false,
+        [true, false],
+      ),
+      (
+        v4,
+        &[
+          user("REPLAYGAIN_TRACK_GAIN", "21475"),
+          user("replaygain_track_gain", "-3"),
+        ],
+        false,
+        [true, false],
+      ),
+      (
+        v4,
+        &[
+          user("REPLAYGAIN_TRACK_GAIN", "21475"),
+          user("REPLAYGAIN_ALBUM_GAIN", "-3"),
+        ],
+        true,
+        [true, true],
+      ),
+      (
+        v4,
+        &[TextFrame::user_list("REPLAYGAIN_TRACK_GAIN", &late)],
+        true,
+        [true, false],
+      ),
+    ] {
+      let tag = Id3v2::new().with_version(version).with_text(text);
+      assert_eq!(
+        tag.replay_gain(),
+        TagGain { ffmpeg, mpg123 },
+        "{version:?} {text:?}"
+      );
+      // Unsynchronised, of version 2.4, alike; of version 2.3, mpg123
+      // skips it, and FFmpeg reads it right, as nothing here holds a
+      // `0xFF`.
+      let unsynchronised = tag.with_unsynchronisation(true);
+      let skipped = version == v3 && unsynchronised.unsync_skipped();
+      assert_eq!(
+        unsynchronised.replay_gain(),
+        TagGain {
+          ffmpeg,
+          mpg123: if skipped { [false; 2] } else { mpg123 },
+        },
+        "{version:?} {text:?}, unsynchronised"
+      );
+    }
+    // A version 2.3 tag FFmpeg misreads: the gain before the first zero
+    // it takes, the one after not; mpg123 neither, as it skips the tag.
+    let gain = user("REPLAYGAIN_TRACK_GAIN", "-3");
+    let zero = TextFrame::new(FrameId::TIT2, "ÿà");
+    for (text, ffmpeg) in [(&[gain, zero], true), (&[zero, gain], false)] {
+      let tag = Id3v2::new()
+        .with_version(v3)
+        .with_unsynchronisation(true)
+        .with_text(text);
+      assert!(tag.unsync_misread() && tag.unsync_skipped());
+      assert_eq!(
+        tag.replay_gain(),
+        TagGain {
+          ffmpeg,
+          mpg123: [false; 2]
+        },
+        "{text:?}"
+      );
+    }
+    // A picture's tail FFmpeg lands on, a `TXXX` after the first zero it
+    // reads all the same, and a text frame before the picture, which it
+    // reads right: of the key, the first filed is the gain it takes, or
+    // refuses.
+    for (first, landed, ffmpeg) in [
+      (None, &b"21475"[..], false),
+      (None, b"-3", true),
+      (Some("21475"), b"-3", false),
+      (Some("-3"), b"21475", true),
+    ] {
+      let mut tail = b"TXXX\0\0\0\0\0\0\0REPLAYGAIN_TRACK_GAIN\0".to_vec();
+      tail.extend_from_slice(landed);
+      tail[7] = (tail.len() - 10) as u8;
+      let mut data: Vec<u8> = [0xFF, 0xE0].repeat(tail.len());
+      data.extend_from_slice(&tail);
+      let pictures = [Picture::new("image/png", &data)];
+      let text: Vec<TextFrame<'_>> = first
+        .map(|value| user("REPLAYGAIN_TRACK_GAIN", value))
+        .into_iter()
+        .collect();
+      let tag = Id3v2::new()
+        .with_version(v3)
+        .with_unsynchronisation(true)
+        .with_text(&text)
+        .with_pictures(&pictures);
+      assert!(tag.unsync_misread());
+      assert_eq!(
+        tag.replay_gain().ffmpeg,
+        ffmpeg,
+        "{first:?}, {}",
+        landed.escape_ascii()
+      );
+    }
+  }
+
+  /// **I16 — the first chapter FFmpeg titles with its element identifier
+  /// is found, of those it reads right.** A chapter of no frame, of a
+  /// `TXXX` of another description, of an empty title, of version 2.2's
+  /// name, which a chapter does not rename; not one of a title, of a
+  /// `TXXX` FFmpeg files under `title`, an empty one among them; the
+  /// second where the first has a title; not one of a version 2.4 frame
+  /// FFmpeg misreads, nor of a version 2.3 tag after its first zero,
+  /// while one before it is.
+  #[test]
+  fn i16_the_untitled_chapter_is_found() {
+    let user = TextFrame::user;
+    let new = |text| TextFrame::new(FrameId::TIT2, text);
+    for (text, untitled) in [
+      (&[][..], true),
+      (&[user("mood", "calm")], true),
+      (&[new("")], true),
+      (&[user("TT2", "t")], true),
+      (&[new("t")], false),
+      (&[user("Title", "t")], false),
+      (&[user("tit2", "t")], false),
+      (&[user("title", "")], false),
+    ] {
+      let chapters = [Chapter::new(0, 1, text)];
+      let tag = Id3v2::new().with_chapters(&chapters);
+      assert_eq!(tag.untitled_chapter(), untitled.then_some(0), "{text:?}");
+    }
+    let titled = [new("t")];
+    let chapters = [Chapter::new(0, 1, &titled), Chapter::new(1, 2, &[])];
+    assert_eq!(
+      Id3v2::new().with_chapters(&chapters).untitled_chapter(),
+      Some(1)
+    );
+    // Of a version 2.4 frame FFmpeg misreads: that chapter is not read
+    // right, though version 2.3 reads it.
+    let long = "x".repeat(200);
+    let mood = [user("mood", &long)];
+    let chapters = [Chapter::new(0, 1, &mood)];
+    for (version, untitled) in [(Id3v2Version::V4, None), (Id3v2Version::V3, Some(0))] {
+      let tag = Id3v2::new().with_version(version).with_chapters(&chapters);
+      assert_eq!(tag.untitled_chapter(), untitled, "{version:?}");
+    }
+    // Of a version 2.3 tag FFmpeg misreads, none: a chapter's offsets,
+    // eight bytes of `0xFF`, take zeros from unsynchronisation, so every
+    // chapter's frame holds the first zero or follows it.
+    let chapters = [Chapter::new(0, 1, &[])];
+    let picture = [Picture::new("image/png", &[0xFF, 0xE0, 1, 2])];
+    let v3 = Id3v2::new()
+      .with_version(Id3v2Version::V3)
+      .with_unsynchronisation(true)
+      .with_chapters(&chapters);
+    for tag in [v3, v3.with_pictures(&picture)] {
+      assert_eq!(tag.first_zero(), Some(1), "{tag:?}");
+      assert_eq!(tag.untitled_chapter(), None, "{tag:?}");
+    }
+  }
+
+  /// **I17 — the ID3v1 fields mpg123 prints in the ID3v2 tag's place are
+  /// found.** Each field of no `TIT2`, `TPE1`, `TALB`, `TYER` or `TCON` of
+  /// a value not empty — not of a `TDRC`, nor a `TXXX` — and the comment;
+  /// every one of a tag mpg123 skips.
+  #[test]
+  fn i17_the_fields_mpg123_takes_from_id3v1_are_found() {
+    let new = |id: &[u8; 4], text| TextFrame::new(FrameId::new(*id), text);
+    let late = ["", "b"];
+    let all = [true; 6];
+    for (text, gaps) in [
+      (&[][..], all),
+      (&[new(b"TIT2", "a")], [false, true, true, true, true, true]),
+      (&[new(b"TIT2", "")], all),
+      (
+        &[TextFrame::list(FrameId::TPE1, &late)],
+        [true, false, true, true, true, true],
+      ),
+      (&[new(b"TALB", "a")], [true, true, false, true, true, true]),
+      (
+        &[new(b"TYER", "2020")],
+        [true, true, true, false, true, true],
+      ),
+      (&[new(b"TDRC", "2020")], all),
+      (&[new(b"TCON", "17")], [true, true, true, true, true, false]),
+      (&[TextFrame::user("TIT2", "a")], all),
+    ] {
+      let tag = Id3v2::new().with_text(text);
+      assert_eq!(tag.mpg123_gaps(), gaps, "{text:?}");
+    }
+    let title = [new(b"TIT2", "ÿ")];
+    let tag = Id3v2::new()
+      .with_version(Id3v2Version::V3)
+      .with_unsynchronisation(true)
+      .with_text(&title);
+    assert!(tag.unsync_skipped());
+    assert_eq!(tag.mpg123_gaps(), all);
   }
 
   /// A header of no size, and a title.

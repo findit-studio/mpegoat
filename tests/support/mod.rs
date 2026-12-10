@@ -878,6 +878,43 @@ impl Corpus {
       .map_or_else(String::new, |title| title.trim().to_owned())
   }
 
+  /// The tags mpg123's CLI prints of `file` (`mpg123 -t -v --long-tag`),
+  /// each as printed: the title, the artist, the album, the year, the
+  /// genre and the comment, in that order — each empty where it prints
+  /// none. Run in a UTF-8 locale, of which mpg123 takes the name alone,
+  /// so it prints its UTF-8 as it holds it (`check_locale`, `utf8outstr`,
+  /// `src/local.c` in mpg123 1.34.1). Each line is a tab, the field's
+  /// name, a colon and the spaces that align the values, which are taken
+  /// off exactly — a value's own spaces kept.
+  pub fn mpg123_tags(&self, file: &Path) -> [String; 6] {
+    let output = Command::new("mpg123")
+      .current_dir(self.dir.path())
+      .env("LC_ALL", "C.UTF-8")
+      .args(["-t", "-v", "--long-tag"])
+      .arg(file)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| panic!("mpg123 does not run: {error}"));
+    assert!(output.status.success(), "mpg123 fails on {file:?}");
+    let fields = [
+      "\tTitle:   ",
+      "\tArtist:  ",
+      "\tAlbum:   ",
+      "\tYear:    ",
+      "\tGenre:   ",
+      "\tComment: ",
+    ];
+    fields.map(|field| {
+      output
+        .stderr
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(field.as_bytes()))
+        .map_or_else(String::new, |value| {
+          String::from_utf8(value.to_vec()).expect("mpg123 prints UTF-8")
+        })
+    })
+  }
+
   /// The audio of `file` as mpg123 decodes it, with `args`: 16-bit
   /// samples, the channels interleaved, in the machine's byte order. Its
   /// length is the samples a player hears, mpg123's gapless trim taken
