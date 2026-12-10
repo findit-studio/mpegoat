@@ -440,10 +440,16 @@ pub enum Uncarried {
   /// judges a replay gain by what it hands over
   /// ([`Self::ReplayGainOverridden`]): it applies the gain of a `TXXX`
   /// described U+FEFF then `REPLAYGAIN_TRACK_GAIN`, and takes no peak of
-  /// one whose value is U+FEFF alone. FFmpeg reads one byte order mark,
-  /// and the character after it as written; version 2.4's UTF-8
+  /// one whose value is U+FEFF alone. It files a `TXXX` and a picture
+  /// under the description it hands over, too, and keeps one of each
+  /// description — of a picture, of each type — the later in the
+  /// earlier's place (`add_id3_text`, `add_id3_picture`, 225–295): one
+  /// of a description `Stimmung` and one of U+FEFF then `Stimmung` it
+  /// hands over as one, the later of the two. FFmpeg reads one byte order
+  /// mark, and the character after it as written; version 2.4's UTF-8
   /// libmpg123 hands over as written; it reads no chapter. The first such
-  /// frame: of the text frames, then of the pictures, which libmpg123
+  /// frame — the marked one, where it takes another's place or gives way
+  /// to one: of the text frames, then of the pictures, which libmpg123
   /// hands an application that asks for them (`MPG123_PICTURE`).
   Id3v2ByteOrderMark {
     /// The frame.

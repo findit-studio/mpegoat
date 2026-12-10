@@ -2040,8 +2040,13 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
 /// of version 2.3 that opens with U+FEFF or U+FFFE — a value, a `TXXX`'s
 /// description, a picture's description — it hands over without the
 /// character, which it takes for a byte order mark, and the report names
-/// the first frame of one: exactly the first it hands over otherwise,
-/// and of a tag it skips none; of version 2.4 each as given.
+/// the first frame of one: where no two collide, exactly the first it
+/// hands over otherwise, and of a tag it skips none; of version 2.4 each
+/// as given. A `TXXX` or a picture of such a description it files under
+/// the description it hands over, so where another is of that
+/// description — a picture, of its type too — it hands over one of the
+/// two, the later in the earlier's place, and the report names the
+/// marked one.
 #[test]
 #[ignore = "requires mpg123-tags (ci/tools.sh)"]
 fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
@@ -2443,6 +2448,113 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
           .as_slice(),
         "{what}"
       );
+    }
+  }
+  // The library files a `TXXX` and a picture under the description it
+  // hands over, and keeps one of each description — of a picture, of
+  // each type — the later in the earlier's place (`add_id3_text`,
+  // `add_id3_picture`). So one whose description it hands over without
+  // the character takes the place of one of that description before it,
+  // or gives way to one after it, and the application is handed the
+  // later of the two. The report names the frame of the marked string;
+  // above, where no two collide, it is the first not handed over as
+  // given. Of a description within ASCII, written in ISO-8859-1 beside
+  // the marked one's UTF-16, and of one past it, both UTF-16, alike; of
+  // version 2.4, both as given.
+  let one: Vec<u8> = data.iter().copied().chain([1]).collect();
+  let two: Vec<u8> = data.iter().copied().chain([2]).collect();
+  let title = [new(b"TIT2", "x")];
+  for (plain, marked) in [
+    ("Stimmung", "\u{FEFF}Stimmung"),
+    ("Stimmung ☃", "\u{FEFF}Stimmung ☃"),
+  ] {
+    for (first, second, mark) in [(plain, marked, 1), (marked, plain, 0)] {
+      let text = [TextFrame::user(first, "1"), TextFrame::user(second, "2")];
+      let pictures = [
+        Picture::new("image/png", &one).with_description(first),
+        Picture::new("image/png", &two).with_description(second),
+      ];
+      for version in [v3, v4] {
+        let what = format!("{version:?} {first:?} then {second:?}");
+        let tag = Id3v2::new().with_version(version).with_text(&text);
+        let (stream, finished) = write(
+          &Options::new(Layer::III).with_id3v2(tag),
+          frames.iter().map(Vec::as_slice),
+          |_| {},
+        );
+        let read = corpus.mpg123_tags(&corpus.put("b9-mark-filed.mp3", &stream));
+        let held: Vec<(Vec<u8>, &[u8])> = read
+          .v2
+          .as_ref()
+          .expect("the tag")
+          .extra
+          .iter()
+          .map(|(description, text)| (c_string(description), text.as_slice()))
+          .collect();
+        let (filed, report) = if version == v3 {
+          (
+            vec![(plain.as_bytes().to_vec(), &b"2"[..])],
+            Some(Uncarried::Id3v2ByteOrderMark {
+              at: Place::Text(mark),
+            }),
+          )
+        } else {
+          (
+            vec![
+              (first.as_bytes().to_vec(), &b"1"[..]),
+              (second.as_bytes().to_vec(), &b"2"[..]),
+            ],
+            None,
+          )
+        };
+        assert_eq!(held, filed, "{what}, TXXX");
+        assert_eq!(
+          finished.report().uncarried(),
+          report.as_slice(),
+          "{what}, TXXX"
+        );
+
+        let tag = Id3v2::new()
+          .with_version(version)
+          .with_text(&title)
+          .with_pictures(&pictures);
+        let (stream, finished) = write(
+          &Options::new(Layer::III).with_id3v2(tag),
+          frames.iter().map(Vec::as_slice),
+          |_| {},
+        );
+        let read = corpus.mpg123_tags(&corpus.put("b9-mark-filed.mp3", &stream));
+        let held: Vec<(u8, Vec<u8>, &[u8])> = read
+          .v2
+          .as_ref()
+          .expect("the tag")
+          .pictures
+          .iter()
+          .map(|held| (held.kind, c_string(&held.description), held.data.as_slice()))
+          .collect();
+        let (filed, report) = if version == v3 {
+          (
+            vec![(0, plain.as_bytes().to_vec(), two.as_slice())],
+            Some(Uncarried::Id3v2ByteOrderMark {
+              at: Place::Picture(mark),
+            }),
+          )
+        } else {
+          (
+            vec![
+              (0, first.as_bytes().to_vec(), one.as_slice()),
+              (0, second.as_bytes().to_vec(), two.as_slice()),
+            ],
+            None,
+          )
+        };
+        assert_eq!(held, filed, "{what}, pictures");
+        assert_eq!(
+          finished.report().uncarried(),
+          report.as_slice(),
+          "{what}, pictures"
+        );
+      }
     }
   }
   // A version 2.3 tag the library skips: none of it handed over, and only

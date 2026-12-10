@@ -1072,8 +1072,11 @@ impl<'a> Id3v2<'a> {
   /// character after it is written `FF FE` or `FE FF`, a byte order mark's
   /// bytes again. libmpg123 skips each such pair a string opens with
   /// ([`mpg123_text`]), so hands over the string without the character,
-  /// and every other string as written. It reads no chapter. Version 2.4
-  /// is written in UTF-8, which it hands over as written.
+  /// and every other string as written — but a `TXXX` or a picture it
+  /// files under the description it hands over, in the place of one of
+  /// that description before it, or giving way to one after it. It reads
+  /// no chapter. Version 2.4 is written in UTF-8, which it hands over as
+  /// written.
   fn byte_order_mark(&self) -> Option<Place> {
     if self.version != Id3v2Version::V3 || self.unsync_skipped() {
       return None;
