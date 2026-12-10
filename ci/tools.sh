@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds the tools the `#[ignore]`d laws hold this crate's files against:
 # the `lame` CLI and libmp3lame, then the `ffmpeg` and `ffprobe` CLIs over
-# that libmp3lame, and the `mpg123` CLI, into one prefix.
+# that libmp3lame, the `mpg123` CLI, and `mpg123-tags` (`ci/mpg123-tags.c`):
+# the tags libmpg123's API hands an application. Into one prefix.
 #
 # The laws compare bytes with what these tools write, so the versions are
 # part of the laws. A package manager's FFmpeg moves with every release,
@@ -20,6 +21,8 @@ if [ "$#" -ne 1 ]; then
 fi
 mkdir -p "$1"
 PREFIX="$(cd "$1" && pwd)"
+# This script's directory, where `mpg123-tags.c` lies.
+HERE="$(cd "$(dirname "$0")" && pwd)"
 
 LAME_VERSION="4.0"
 # The release tarball's SHA-256, as Homebrew's `lame` 4.0 formula records
@@ -147,6 +150,12 @@ tar -xjf "$work/mpg123.tar.bz2" -C "$work"
   make -j"$jobs"
   make install
 )
+
+# The laws read the tags as libmpg123's API hands them to an application,
+# not as the `mpg123` program displays them: linked against the static
+# library built above, so it is that version's.
+"${CC:-cc}" -O2 -I"$PREFIX/include" "$HERE/mpg123-tags.c" "$PREFIX/lib/libmpg123.a" -lm \
+  -o "$PREFIX/bin/mpg123-tags"
 
 "$PREFIX/bin/lame" --version | head -n 1
 "$PREFIX/bin/ffmpeg" -hide_banner -version | head -n 1

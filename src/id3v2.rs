@@ -148,7 +148,7 @@
 
 use core::fmt;
 
-use crate::report::{Reader, Report, Uncarried};
+use crate::report::{Report, Uncarried};
 
 /// The version of an ID3v2 tag.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -962,8 +962,7 @@ impl<'a> Id3v2<'a> {
   /// chapter's frame of 128 bytes or more, a chapter of no title — each
   /// kind at its first frame, of the tag's and then its chapters', as
   /// FFmpeg reads a chapter's frames as it reads the tag's (`read_ttag`,
-  /// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1); and what mpg123
-  /// does, of the tag's genre ([`mpg123_genre_misread`]).
+  /// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1).
   pub(crate) fn misread(&self, report: &mut Report) {
     let (mut empty, mut unread, mut genre) = (None, None, None);
     let chapters = self
@@ -1002,22 +1001,7 @@ impl<'a> Id3v2<'a> {
       report.push(Uncarried::Id3v2ValuesUnread { at });
     }
     if let Some(at) = genre {
-      report.push(Uncarried::Id3v2GenreRenamed {
-        at,
-        reader: Reader::Ffmpeg,
-      });
-    }
-    // mpg123 reads the tag's genre, no chapter's, where it reads the tag.
-    if !self.unsync_skipped()
-      && let Some(at) = self
-        .text
-        .iter()
-        .position(|frame| frame.id == FrameId::TCON && mpg123_genre_misread(frame.values()))
-    {
-      report.push(Uncarried::Id3v2GenreRenamed {
-        at: Place::Text(at),
-        reader: Reader::Mpg123,
-      });
+      report.push(Uncarried::Id3v2GenreRenamed { at });
     }
     let shared = shared_key(self.text, true)
       .map(|(at, first)| (Place::Text(at), Place::Text(first)))
@@ -1068,9 +1052,13 @@ impl<'a> Id3v2<'a> {
   /// case aside (`avpriv_new_chapter`, `av_dict_copy`,
   /// `libavformat/id3v2.c` 1238–1243 in FFmpeg 9.0.1). Of a version 2.3
   /// tag FFmpeg misreads, the chapters before the first zero
-  /// ([`Self::first_zero`]) — none, as unsynchronisation puts a zero into
-  /// each chapter's offsets, eight bytes of `0xFF`; of a version 2.4 tag,
-  /// not one holding a frame of 128 bytes or more
+  /// ([`Self::first_zero`]) — none, as unsynchronisation puts zeros into
+  /// each chapter's offsets, eight bytes of `0xFF`. The chapter the first
+  /// zero falls in FFmpeg reads short by them (`read_chapter`, 708–760):
+  /// it presents it, titled with its element identifier unless a title
+  /// frame lies whole before the cut, or drops it — a misread, which
+  /// [`Uncarried::Id3v2Unsynchronised`] names. Of a version 2.4 tag, not
+  /// one holding a frame of 128 bytes or more
   /// ([`Uncarried::Id3v2ChapterMisread`]).
   fn untitled_chapter(&self) -> Option<usize> {
     let zero = self.first_zero();
@@ -1174,32 +1162,6 @@ impl<'a> Id3v2<'a> {
           && frame.values().iter().any(|value| !value.is_empty())
       })
     })
-  }
-
-  /// The ID3v1 tag's fields mpg123 prints in place of this tag's, in
-  /// [`Id3v1Field`](crate::Id3v1Field)'s order — title, artist, album,
-  /// year, comment, genre: each of no `TIT2`, `TPE1`, `TALB`, `TYER` or
-  /// `TCON` of a value not empty (`INT123_id3_link`, `src/libmpg123/id3.c`
-  /// 314–327; `id3_gap`, `src/metaprint.c` 58–68, 169–176, 272–293, in
-  /// mpg123 1.34.1), and the comment, as no `COMM` is written. Each of a
-  /// tag mpg123 skips ([`Self::unsync_skipped`]).
-  pub(crate) fn mpg123_gaps(&self) -> [bool; 6] {
-    let skipped = self.unsync_skipped();
-    let gap = |id: FrameId| {
-      skipped
-        || !self
-          .text
-          .iter()
-          .any(|frame| frame.id == id && frame.values().iter().any(|value| !value.is_empty()))
-    };
-    [
-      gap(FrameId::TIT2),
-      gap(FrameId::TPE1),
-      gap(FrameId::TALB),
-      gap(FrameId::TYER),
-      true,
-      gap(FrameId::TCON),
-    ]
   }
 
   /// Whether FFmpeg takes any text from the tag — so that it does not
@@ -1694,101 +1656,6 @@ fn genre_renamed(value: &str) -> bool {
       .and_then(|rest| rest.strip_suffix(b")"))
       .is_some_and(alone);
   read.is_some_and(|number| number <= GENRE_MAX) && !bare
-}
-
-/// mpg123's last genre of ID3v1's list, `SynthPop` (`genre_count`,
-/// `src/genre.c` 161, 274 in mpg123 1.34.1): it prints a number past it
-/// as `Unknown`.
-const MPG123_GENRE_MAX: u64 = 147;
-
-/// Whether mpg123 prints the genre of the values `values` otherwise than
-/// written (`print_id3_tag`, `src/metaprint.c` 178–271 in mpg123 1.34.1).
-/// It reads them as one string, from the first not empty, each ended by a
-/// zero (`INT123_id3_to_utf8`, `src/libmpg123/id3.c` 395–408), through a
-/// machine that reads a number — bare, or in parentheses — as ID3v1's
-/// genre of it, and at the first character of no number stops, and
-/// prints the rest to the next zero after the genres. A number alone in
-/// a value, as `17` or `(17)` is, is the format's (ID3v2.4 §4.2.3;
-/// ID3v2.3 §4.2.1), and text it prints as written; read otherwise is:
-/// a number past [`MPG123_GENRE_MAX`], `Unknown` to it; a number it
-/// reads as a genre where the format makes none — a bare one that does
-/// not open its value, or is closed by `)`, or one in parentheses closed
-/// by the value's end: `(17)18`, `17)`, `(17`; a `(` within a number,
-/// which it drops with what came before, or, `((`, reads as `(`, which is
-/// version 2.3's escape (§4.2.1) and version 2.4 has none of, and FFmpeg
-/// reads as written; and a value's end right after a number in
-/// parentheses, before the last value's, where it stops, and prints a
-/// trailing comma for the rest. Text after numbers that repeats their
-/// genres, as `(17)Rock`, it prints once, as version 2.3's refinement of
-/// them: not counted. Allocates nothing.
-fn mpg123_genre_misread(values: &[&str]) -> bool {
-  #[derive(Clone, Copy, PartialEq, Eq)]
-  enum State {
-    Nothing,
-    Number,
-  }
-  let values = values
-    .iter()
-    .skip_while(|value| value.is_empty())
-    .map(|value| value.as_bytes());
-  // The string's last place: its last value's end.
-  let last = values
-    .clone()
-    .map(|value| value.len() + 1)
-    .sum::<usize>()
-    .checked_sub(1);
-  let Some(last) = last else {
-    // Nothing to read: mpg123 prints the ID3v1 tag's genre.
-    return false;
-  };
-  let bytes = values.flat_map(|value| value.iter().copied().chain([0]));
-  let (mut state, mut num, mut paren, mut start, mut number) =
-    (State::Nothing, 0usize, false, 0usize, 0u64);
-  for (at, byte) in bytes.enumerate() {
-    match state {
-      State::Nothing => match byte {
-        b'(' => {
-          (state, num, paren, number) = (State::Number, at + 1, true, 0);
-        }
-        b'0'..=b'9' => {
-          if at != start {
-            // A bare number within a value.
-            return true;
-          }
-          (state, num, paren, number) = (State::Number, at, false, 0);
-          number = number
-            .saturating_mul(10)
-            .saturating_add((byte - b'0') as u64);
-        }
-        // A value's end before the last: printed as a trailing comma,
-        // and the rest dropped.
-        0 => return at < last,
-        // Text, printed from here to its value's end.
-        _ => return false,
-      },
-      State::Number => match byte {
-        // `((`, or a `(` after digits.
-        b'(' => return true,
-        b')' | 0 if at > num => {
-          if number > MPG123_GENRE_MAX || paren != (byte == b')') {
-            return true;
-          }
-          state = State::Nothing;
-          if byte == 0 {
-            start = at + 1;
-          }
-        }
-        b'0'..=b'9' => {
-          number = number
-            .saturating_mul(10)
-            .saturating_add((byte - b'0') as u64);
-        }
-        // Not a number after all: printed as text from where it opened.
-        _ => return false,
-      },
-    }
-  }
-  false
 }
 
 /// The keys FFmpeg takes a replay gain under from the metadata it read
@@ -4218,7 +4085,6 @@ mod tests {
             chapter: 0,
             frame: 0
           },
-          reader: Reader::Ffmpeg,
         },
         Uncarried::Id3v2ChapterUntitled { chapter: 0 },
       ]
@@ -4484,62 +4350,6 @@ mod tests {
     (b"COMM\0\0\0\x04\0\0\0eng", true),
   ];
 
-  /// **I13 — the genres mpg123 prints otherwise than written are found.**
-  /// A number alone in a value, bare or in parentheses, within its list
-  /// of 147, a name, a number that opens text, a reference of letters, a
-  /// list of numbers then a name, empty values it reads past, read as
-  /// written; a number past the list — saturated, not wrapped — a bare
-  /// number closed by `)` or within a value, one in parentheses not
-  /// closed, a `(` within a number, `((`, a value after a number in
-  /// parentheses, an empty value within the list, read otherwise.
-  #[test]
-  fn i13_the_genres_mpg123_prints_otherwise_are_found() {
-    for (values, misread) in [
-      (&["17"][..], false),
-      (&["(17)"], false),
-      (&["0"], false),
-      (&["018"], false),
-      (&["147"], false),
-      (&["(147)"], false),
-      (&["148"], true),
-      (&["(148)"], true),
-      (&["(300)"], true),
-      (&["99999999999999999999"], true),
-      (&["4294967313"], true),
-      (&["Rock"], false),
-      (&["80s Pop"], false),
-      (&["17 "], false),
-      (&[" 17"], false),
-      (&["(4)Eurodisco"], false),
-      (&["(17)Rock"], false),
-      (&["(RX)"], false),
-      (&["(-5)"], false),
-      (&["()"], false),
-      (&["("], false),
-      (&["(17)(4)"], false),
-      (&["(17)(148)"], true),
-      (&["17)"], true),
-      (&["(17"], true),
-      (&["(17)18"], true),
-      (&["1("], true),
-      (&["(1(x"], true),
-      (&["((Rock)"], true),
-      (&["17", "Pop"], false),
-      (&["17", "4"], false),
-      (&["Pop", "17"], false),
-      (&["", "17"], false),
-      (&["", "", "148"], true),
-      (&["17", "148"], true),
-      (&["(17)", "Pop"], true),
-      (&["(17)", "4"], true),
-      (&["17", "", "Pop"], true),
-      (&[""], false),
-      (&[], false),
-    ] {
-      assert_eq!(mpg123_genre_misread(values), misread, "{values:?}");
-    }
-  }
-
   /// **I14 — a gain's text FFmpeg reads no gain of is found.** As
   /// `parse_value` reads it: past ±21474.83647 dB in whole or fraction,
   /// in decimal, hexadecimal and octal, after spaces, tabs, a vertical tab
@@ -4757,8 +4567,9 @@ mod tests {
   /// name, which a chapter does not rename; not one of a title, of a
   /// `TXXX` FFmpeg files under `title`, an empty one among them; the
   /// second where the first has a title; not one of a version 2.4 frame
-  /// FFmpeg misreads, nor of a version 2.3 tag after its first zero,
-  /// while one before it is.
+  /// FFmpeg misreads, nor of a version 2.3 tag it misreads — of which
+  /// every chapter holds the first zero or follows it, the one it falls
+  /// in read short (law B6).
   #[test]
   fn i16_the_untitled_chapter_is_found() {
     let user = TextFrame::user;
@@ -4805,44 +4616,6 @@ mod tests {
       assert_eq!(tag.first_zero(), Some(1), "{tag:?}");
       assert_eq!(tag.untitled_chapter(), None, "{tag:?}");
     }
-  }
-
-  /// **I17 — the ID3v1 fields mpg123 prints in the ID3v2 tag's place are
-  /// found.** Each field of no `TIT2`, `TPE1`, `TALB`, `TYER` or `TCON` of
-  /// a value not empty — not of a `TDRC`, nor a `TXXX` — and the comment;
-  /// every one of a tag mpg123 skips.
-  #[test]
-  fn i17_the_fields_mpg123_takes_from_id3v1_are_found() {
-    let new = |id: &[u8; 4], text| TextFrame::new(FrameId::new(*id), text);
-    let late = ["", "b"];
-    let all = [true; 6];
-    for (text, gaps) in [
-      (&[][..], all),
-      (&[new(b"TIT2", "a")], [false, true, true, true, true, true]),
-      (&[new(b"TIT2", "")], all),
-      (
-        &[TextFrame::list(FrameId::TPE1, &late)],
-        [true, false, true, true, true, true],
-      ),
-      (&[new(b"TALB", "a")], [true, true, false, true, true, true]),
-      (
-        &[new(b"TYER", "2020")],
-        [true, true, true, false, true, true],
-      ),
-      (&[new(b"TDRC", "2020")], all),
-      (&[new(b"TCON", "17")], [true, true, true, true, true, false]),
-      (&[TextFrame::user("TIT2", "a")], all),
-    ] {
-      let tag = Id3v2::new().with_text(text);
-      assert_eq!(tag.mpg123_gaps(), gaps, "{text:?}");
-    }
-    let title = [new(b"TIT2", "ÿ")];
-    let tag = Id3v2::new()
-      .with_version(Id3v2Version::V3)
-      .with_unsynchronisation(true)
-      .with_text(&title);
-    assert!(tag.unsync_skipped());
-    assert_eq!(tag.mpg123_gaps(), all);
   }
 
   /// A header of no size, and a title.

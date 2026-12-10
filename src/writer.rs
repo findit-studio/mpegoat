@@ -104,12 +104,12 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 9 KiB, a [`Head`] about 700 bytes, and neither
+//! A [`Writer`] is about 8.5 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 9
+//! are the caller's own, borrowed until the head is written. Of the 8.5
 //! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — and about 2.5 KiB the
+//! stream's may be, twice a stated bit rate's — and about 2 KiB the
 //! report, which holds every line it can have. Nothing here allocates, so
 //! no allocation can fail.
 
@@ -118,7 +118,7 @@ use core::fmt;
 use crate::{
   crc,
   header::{ChannelMode, FrameHeader, HeaderRefusal, Layer},
-  id3v1::{ID3V1_LEN, Id3v1, Readers},
+  id3v1::{ID3V1_LEN, Id3v1},
   id3v2::{Head, Id3v2, Id3v2Refusal, TagGain},
   report::{Reader, Report, Uncarried},
   xing::{Bag, Encoder, Fields, Gapless, ReplayGain, XingFrame},
@@ -639,10 +639,9 @@ impl Writer {
     let mut report = Report::new();
     // Layer I and II streams are frames alone.
     let tagged = matches!(options.layer, Layer::III);
-    // What readers read of the ID3v1 tag: FFmpeg none where it takes
-    // text from the ID3v2 tag, mpg123 the fields the ID3v2 tag gives it
-    // none of.
-    let mut readers = Readers::ALL;
+    // Whether FFmpeg reads the ID3v1 tag: not where it takes text from
+    // the ID3v2 tag.
+    let mut ffmpeg_reads = true;
     // The replay gain readers take from the ID3v2 tag before the Xing
     // frame's.
     let mut tag_gain = TagGain::default();
@@ -659,10 +658,7 @@ impl Writer {
           report.push(Uncarried::Id3v2Skipped);
         }
         tag.misread(&mut report);
-        readers = Readers {
-          ffmpeg: !tag.gives_text(),
-          mpg123: tag.mpg123_gaps(),
-        };
+        ffmpeg_reads = !tag.gives_text();
         tag_gain = tag.replay_gain();
         head
       }
@@ -673,7 +669,7 @@ impl Writer {
       None => Head::none(),
     };
     let id3v1 = match options.id3v1 {
-      Some(tag) if tagged => Some(tag.encode(&mut report, readers)),
+      Some(tag) if tagged => Some(tag.encode(&mut report, ffmpeg_reads)),
       Some(_) => {
         report.push(Uncarried::Id3v1);
         None

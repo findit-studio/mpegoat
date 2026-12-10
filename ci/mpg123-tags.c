@@ -1,0 +1,121 @@
+/* The tags libmpg123's API hands an application, of each file named: the
+ * reader the laws call mpg123 (`Reader::Mpg123`). Not the `mpg123`
+ * program's display of them (`-t`, `--long-tag`), which rewrites the text
+ * by the locale and by whether its output is a terminal (`check_locale`,
+ * `utf8outstr`, `src/local.c` in mpg123 1.34.1).
+ *
+ * ci/tools.sh builds it against the libmpg123 it builds, statically, as
+ * `mpg123-tags`. For each file, one line of JSON:
+ *
+ *   {"v1": null | {"title": [bytes], "artist": [...], "album": [...],
+ *                  "year": [...], "comment": [...], "genre": n},
+ *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
+ *                  "genre", "comment": likewise,
+ *                  "text": [{"id": [bytes], "text": [bytes]}],
+ *                  "extra": [{"description": [bytes], "text": [bytes]}]}}
+ *
+ * The ID3v1 fields are the tag's bytes as the library holds them, each
+ * of its whole width; the ID3v2 ones — the six it links, each text frame
+ * by its identifier, and each `TXXX` — are the UTF-8 it converts the text
+ * to, the values of a list separated by zeros (`mpg123_string`'s `fill`
+ * counts a closing zero, which is left out). Bytes as numbers, so no text
+ * is converted on the way. The file is decoded to its end first, as an
+ * application that plays it does: the tags are those the library has
+ * read by then. */
+#include <mpg123.h>
+#include <stdio.h>
+
+static void bytes(const unsigned char *p, size_t n) {
+  putchar('[');
+  for (size_t i = 0; i < n; ++i)
+    printf(i ? ",%u" : "%u", p[i]);
+  putchar(']');
+}
+
+static void string(const mpg123_string *s) {
+  if (!s) {
+    printf("null");
+    return;
+  }
+  bytes((const unsigned char *)s->p, s->fill ? s->fill - 1 : 0);
+}
+
+static void field(const char *name, const char *p, size_t n, int first) {
+  printf(first ? "\"%s\":" : ",\"%s\":", name);
+  bytes((const unsigned char *)p, n);
+}
+
+int main(int argc, char **argv) {
+  if (mpg123_init() != MPG123_OK)
+    return 1;
+  for (int a = 1; a < argc; ++a) {
+    int err;
+    mpg123_handle *mh = mpg123_new(NULL, &err);
+    if (!mh)
+      return 1;
+    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
+    if (mpg123_open(mh, argv[a]) != MPG123_OK) {
+      fprintf(stderr, "%s: %s\n", argv[a], mpg123_strerror(mh));
+      return 1;
+    }
+    unsigned char buf[16384];
+    size_t done;
+    while (mpg123_read(mh, buf, sizeof buf, &done) == MPG123_OK) {
+    }
+    mpg123_id3v1 *v1;
+    mpg123_id3v2 *v2;
+    if (mpg123_id3(mh, &v1, &v2) != MPG123_OK) {
+      fprintf(stderr, "%s: %s\n", argv[a], mpg123_strerror(mh));
+      return 1;
+    }
+    printf("{\"v1\":");
+    if (v1) {
+      putchar('{');
+      field("title", v1->title, sizeof v1->title, 1);
+      field("artist", v1->artist, sizeof v1->artist, 0);
+      field("album", v1->album, sizeof v1->album, 0);
+      field("year", v1->year, sizeof v1->year, 0);
+      field("comment", v1->comment, sizeof v1->comment, 0);
+      printf(",\"genre\":%u}", v1->genre);
+    } else
+      printf("null");
+    printf(",\"v2\":");
+    if (v2) {
+      printf("{\"title\":");
+      string(v2->title);
+      printf(",\"artist\":");
+      string(v2->artist);
+      printf(",\"album\":");
+      string(v2->album);
+      printf(",\"year\":");
+      string(v2->year);
+      printf(",\"genre\":");
+      string(v2->genre);
+      printf(",\"comment\":");
+      string(v2->comment);
+      printf(",\"text\":[");
+      for (size_t i = 0; i < v2->texts; ++i) {
+        printf(i ? ",{\"id\":" : "{\"id\":");
+        bytes((const unsigned char *)v2->text[i].id, sizeof v2->text[i].id);
+        printf(",\"text\":");
+        string(&v2->text[i].text);
+        putchar('}');
+      }
+      printf("],\"extra\":[");
+      for (size_t i = 0; i < v2->extras; ++i) {
+        printf(i ? ",{\"description\":" : "{\"description\":");
+        string(&v2->extra[i].description);
+        printf(",\"text\":");
+        string(&v2->extra[i].text);
+        putchar('}');
+      }
+      printf("]}");
+    } else
+      printf("null");
+    printf("}\n");
+    mpg123_close(mh);
+    mpg123_delete(mh);
+  }
+  mpg123_exit();
+  return 0;
+}

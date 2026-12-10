@@ -861,58 +861,73 @@ impl Corpus {
     }
   }
 
-  /// The title mpg123 reads of `file`'s tags, as its CLI prints it
-  /// (`--long-tag`): empty where it reads none.
-  pub fn mpg123_title(&self, file: &Path) -> String {
-    let output = Command::new("mpg123")
+  /// The tags libmpg123's API hands an application of `file` — the
+  /// reader the report calls mpg123 — as `mpg123-tags` reads them
+  /// (`ci/mpg123-tags.c`, built by `ci/tools.sh` against mpg123 1.34.1's
+  /// static library), having decoded the file to its end. Not the
+  /// `mpg123` program's display of them, which depends on the locale and
+  /// the terminal.
+  ///
+  /// # Panics
+  ///
+  /// Where `mpg123-tags` is not installed: a law that asks for it never
+  /// passes without running.
+  pub fn mpg123_tags(&self, file: &Path) -> Mpg123Tags {
+    let output = Command::new("mpg123-tags")
       .current_dir(self.dir.path())
-      .args(["-t", "-v", "--long-tag"])
       .arg(file)
       .stdin(Stdio::null())
       .output()
-      .unwrap_or_else(|error| panic!("mpg123 does not run: {error}"));
-    assert!(output.status.success(), "mpg123 fails on {file:?}");
-    String::from_utf8_lossy(&output.stderr)
-      .lines()
-      .find_map(|line| line.trim_start().strip_prefix("Title:"))
-      .map_or_else(String::new, |title| title.trim().to_owned())
-  }
-
-  /// The tags mpg123's CLI prints of `file` (`mpg123 -t -v --long-tag`),
-  /// each as printed: the title, the artist, the album, the year, the
-  /// genre and the comment, in that order — each empty where it prints
-  /// none. Run in a UTF-8 locale, of which mpg123 takes the name alone,
-  /// so it prints its UTF-8 as it holds it (`check_locale`, `utf8outstr`,
-  /// `src/local.c` in mpg123 1.34.1). Each line is a tab, the field's
-  /// name, a colon and the spaces that align the values, which are taken
-  /// off exactly — a value's own spaces kept.
-  pub fn mpg123_tags(&self, file: &Path) -> [String; 6] {
-    let output = Command::new("mpg123")
-      .current_dir(self.dir.path())
-      .env("LC_ALL", "C.UTF-8")
-      .args(["-t", "-v", "--long-tag"])
-      .arg(file)
-      .stdin(Stdio::null())
-      .output()
-      .unwrap_or_else(|error| panic!("mpg123 does not run: {error}"));
-    assert!(output.status.success(), "mpg123 fails on {file:?}");
-    let fields = [
-      "\tTitle:   ",
-      "\tArtist:  ",
-      "\tAlbum:   ",
-      "\tYear:    ",
-      "\tGenre:   ",
-      "\tComment: ",
-    ];
-    fields.map(|field| {
-      output
-        .stderr
-        .split(|&byte| byte == b'\n')
-        .find_map(|line| line.strip_prefix(field.as_bytes()))
-        .map_or_else(String::new, |value| {
-          String::from_utf8(value.to_vec()).expect("mpg123 prints UTF-8")
+      .unwrap_or_else(|error| {
+        panic!("this law requires mpg123-tags (ci/tools.sh), and it does not run: {error}")
+      });
+    assert!(
+      output.status.success(),
+      "mpg123-tags fails on {file:?}: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let read: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let bytes = |value: &serde_json::Value| -> Option<Vec<u8>> {
+      value.as_array().map(|array| {
+        array
+          .iter()
+          .map(|byte| u8::try_from(byte.as_u64().expect("a byte")).expect("a byte"))
+          .collect()
+      })
+    };
+    let v1 = read["v1"].as_object().map(|v1| Mpg123V1 {
+      fields: ["title", "artist", "album", "year", "comment"]
+        .map(|field| bytes(&v1[field]).expect("a field")),
+      genre: u8::try_from(v1["genre"].as_u64().expect("a genre")).expect("a byte"),
+    });
+    let v2 = read["v2"].as_object().map(|v2| Mpg123V2 {
+      fields: ["title", "artist", "album", "year", "genre", "comment"]
+        .map(|field| bytes(&v2[field])),
+      text: v2["text"]
+        .as_array()
+        .expect("texts")
+        .iter()
+        .map(|text| {
+          let id = bytes(&text["id"]).expect("an identifier");
+          (
+            <[u8; 4]>::try_from(id).expect("four bytes"),
+            bytes(&text["text"]).expect("a text"),
+          )
         })
-    })
+        .collect(),
+      extra: v2["extra"]
+        .as_array()
+        .expect("extras")
+        .iter()
+        .map(|extra| {
+          (
+            bytes(&extra["description"]).expect("a description"),
+            bytes(&extra["text"]).expect("a text"),
+          )
+        })
+        .collect(),
+    });
+    Mpg123Tags { v1, v2 }
   }
 
   /// The audio of `file` as mpg123 decodes it, with `args`: 16-bit
@@ -959,6 +974,40 @@ impl Corpus {
       "-",
     ])
   }
+}
+
+/// The tags libmpg123's API hands an application ([`Corpus::mpg123_tags`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123Tags {
+  /// The ID3v1 tag, where the file ends with one.
+  pub v1: Option<Mpg123V1>,
+  /// The ID3v2 tag's text, where the library read an ID3v2 tag.
+  pub v2: Option<Mpg123V2>,
+}
+
+/// An ID3v1 tag as `mpg123_id3` hands it over: its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123V1 {
+  /// The title, the artist, the album, the year and the comment, each of
+  /// its whole width.
+  pub fields: [Vec<u8>; 5],
+  /// The genre's byte.
+  pub genre: u8,
+}
+
+/// An ID3v2 tag as `mpg123_id3` hands it over: UTF-8, a list's values
+/// parted by zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123V2 {
+  /// The title, the artist, the album, the year, the genre and the
+  /// comment: each where a frame gave it.
+  pub fields: [Option<Vec<u8>>; 6],
+  /// Each text frame, its identifier and its text, in the order the
+  /// library holds them: one of each identifier, the last.
+  pub text: Vec<([u8; 4], Vec<u8>)>,
+  /// Each `TXXX`, its description — as the library holds it, with the
+  /// terminator the frame gave it — and its text.
+  pub extra: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// One of the corpus's sources: a signal, and how libmp3lame codes it.
