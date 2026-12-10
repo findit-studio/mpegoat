@@ -56,13 +56,19 @@ fn like(source: &Source, xing: &Xing) -> Options<'static> {
 /// The stream written from `reference`'s own audio frames, with its
 /// encoder string and its delay and padding, under `options`' tags.
 fn rewrite(reference: &Parsed<'_>, options: &Options<'_>) -> Vec<u8> {
+  let (stream, report) = rewrite_reported(reference, options);
+  assert!(report.is_empty(), "{report:?}");
+  stream
+}
+
+/// [`rewrite`]'s stream, and what its report names.
+fn rewrite_reported(reference: &Parsed<'_>, options: &Options<'_>) -> (Vec<u8>, Vec<Uncarried>) {
   let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
   let gapless = Gapless::new(xing.delay, xing.padding).expect("twelve bits each");
   let (stream, finished) = write(options, reference.audio().iter().copied(), |writer| {
     writer.set_gapless(gapless)
   });
-  assert!(finished.report().is_empty(), "{:?}", finished.report());
-  stream
+  (stream, finished.report().uncarried().to_vec())
 }
 
 /// **F1 — FFmpeg's demuxer reads back the frames, the duration and the
@@ -532,7 +538,11 @@ title=End
 /// (`id3v2enc.c` 283, 321), which a reader of the format takes for
 /// another number; this crate writes 28 synchsafe bits, as for every
 /// version 2.4 frame. (And a text frame's last terminator, law F2: a
-/// chapter's own text frames are text frames.)
+/// chapter's own text frames are text frames.) FFmpeg's reader reads a
+/// chapter's own frames' sizes as plain in either version
+/// (`read_chapter`, `id3v2.c` 737), and so misreads a version 2.4
+/// chapter's title of 128 bytes or more, in its own file as in this
+/// crate's: the report names it.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f3_the_pictures_and_chapters_are_ffmpegs() {
@@ -614,9 +624,21 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
       );
       assert!(*data == picture);
 
-      let ours = tag.with(|tag| rewrite(&reference, &like(source, &xing).with_id3v2(tag)));
+      let (ours, report) =
+        tag.with(|tag| rewrite_reported(&reference, &like(source, &xing).with_id3v2(tag)));
       let written = Parsed::read(&ours);
       let what = format!("ID3v2.{version}, long title: {long_title}");
+      let misread = [Uncarried::Id3v2ChapterMisread {
+        at: Place::ChapterText {
+          chapter: 0,
+          frame: 0,
+        },
+      }];
+      assert_eq!(
+        report,
+        &misread[..usize::from(version == "4" && long_title)],
+        "{what}"
+      );
       same_tag(written.id3v2, reference.id3v2, &what);
       // MPEG-1 with two channels: after the tags, the same bytes.
       let found = differences(
@@ -674,16 +696,18 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
 /// the zeros went in; FFmpeg's reader takes each size as the bytes in the
 /// file (`id3v2.c` 955, 1002–1019), so it loses a frame's end to every
 /// zero put in, and the frames after it with it. The same tag written so
-/// is reported ([`Uncarried::Id3v2Unsynchronised`]) — and no other of the
-/// four is — and FFmpeg does not read it back whole: were it ever to,
+/// is reported ([`Uncarried::Id3v2Unsynchronised`], and as mpg123 skips
+/// it whole, [`Uncarried::Id3v2Skipped`]) — and no other of the four is
+/// — and FFmpeg does not read it back whole: were it ever to,
 /// this law fails, and the report's line has had its day. The `id3` crate
 /// reads such a tag as the format says (the laws in `tests/readers.rs`).
 ///
-/// **Not named: a zero after the last frame.** A version 2.3 tag whose
-/// last frame ends on `0xFF`, and has no other byte the scheme changes,
-/// takes a zero after that frame — before the padding, or at the tag's
-/// end — which FFmpeg takes for padding: it reads the tag right, and the
-/// report is empty.
+/// **Not named for FFmpeg: a zero after the last frame.** A version 2.3
+/// tag whose last frame ends on `0xFF`, and has no other byte the scheme
+/// changes, takes a zero after that frame — before the padding, or at
+/// the tag's end — which FFmpeg takes for padding: it reads the tag
+/// right, and the report names the tag for mpg123 alone, which skips it
+/// ([`Uncarried::Id3v2Skipped`]).
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f4_ffmpegs_demuxer_reads_back_the_tags() {
@@ -748,10 +772,11 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     let probed = corpus.probe(&["-show_format", "-show_streams", "-show_chapters"], &ours);
     let tags = &probed["format"]["tags"];
     if matches!(version, Id3v2Version::V3) && unsynchronisation {
-      // Named by the writer, and misread by FFmpeg.
+      // Named by the writer, and misread by FFmpeg — and skipped by
+      // mpg123 (B6).
       assert_eq!(
         finished.report().uncarried(),
-        [Uncarried::Id3v2Unsynchronised],
+        [Uncarried::Id3v2Unsynchronised, Uncarried::Id3v2Skipped],
         "{what}"
       );
       let chapters = probed["chapters"].as_array().map_or(0, Vec::len);
@@ -821,7 +846,8 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     );
   }
 
-  // A zero after the last frame, and none before: read right, not named.
+  // A zero after the last frame, and none before: read right by FFmpeg,
+  // and named for mpg123 alone, which skips it.
   let text = [TextFrame::new(FrameId::TIT2, "Chirp")];
   // A bitmap of one pixel, its row padded to four bytes with `0xFF`: no
   // other `0xFF` in it.
@@ -851,7 +877,11 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
       writer.set_gapless(gapless)
     });
-    assert!(finished.report().is_empty(), "padding {padding}");
+    assert_eq!(
+      finished.report().uncarried(),
+      [Uncarried::Id3v2Skipped],
+      "padding {padding}"
+    );
     corpus.put("ours.mp3", &stream);
     let probed = corpus.probe(&["-show_format"], &corpus.path("ours.mp3"));
     assert_eq!(

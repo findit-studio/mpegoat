@@ -514,6 +514,7 @@ fn r4_an_independent_reader_reads_back_the_tag() {
       let mut expected = Vec::new();
       if matches!(version, Id3v2Version::V3) && unsynchronisation {
         expected.push(Uncarried::Id3v2Unsynchronised);
+        expected.push(Uncarried::Id3v2Skipped);
       }
       expected.push(Uncarried::Id3v2EmptyText { at: Place::Text(4) });
       if matches!(version, Id3v2Version::V4) {

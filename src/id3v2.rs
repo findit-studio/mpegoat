@@ -41,7 +41,7 @@
 //!
 //! | what | FFmpeg 9.0.1 | here | why |
 //! |---|---|---|---|
-//! | a `CHAP` or `CTOC` frame's size in version 2.4 | 32 plain bits (`avio_wb32`, 283, 321) | 28 synchsafe bits, as every version 2.4 frame's | the format's rule; a chapter frame of 128 bytes or more reads back at another size |
+//! | a `CHAP` or `CTOC` frame's size in version 2.4 | 32 plain bits (`avio_wb32`, 283, 321) | 28 synchsafe bits, as every version 2.4 frame's | the format's rule; a chapter frame of 128 bytes or more reads back at another size. FFmpeg's reader reads a chapter's own frames' sizes as plain too (`read_chapter`, `id3v2.c` 737), and misreads such a frame of 128 bytes or more, reported ([`Uncarried::Id3v2ChapterMisread`](crate::Uncarried::Id3v2ChapterMisread)) |
 //! | more than 255 chapters | the count's low byte in the `CTOC`, every chapter listed after it (274–278) | refused at open ([`Id3v2Refusal::ChapterCount`]) | the count is one byte |
 //! | the tag's size | written as zero, patched by a seek back (216–217, 439–442) | counted first, written once | one seek back in a stream, and it is the Xing frame's |
 //! | an allocation's failure | a frame written empty, its size counted (the census's A18, findit-studio/mediaio#96) | no allocation | — |
@@ -134,7 +134,17 @@
 //! a genre that opens with a number it is more than, which FFmpeg reads
 //! as ID3v1's genre of that number
 //! ([`Uncarried::Id3v2GenreRenamed`](crate::Uncarried::Id3v2GenreRenamed));
-//! and a version 2.3 tag unsynchronisation put a zero into (above).
+//! two frames it files under one key of its metadata, and keeps one value
+//! of, or both under the one key
+//! ([`Uncarried::Id3v2KeyShared`](crate::Uncarried::Id3v2KeyShared)); a
+//! version 2.4 chapter's text frame of 128 bytes or more, whose size it
+//! reads as plain, dropping or misreading the chapter
+//! ([`Uncarried::Id3v2ChapterMisread`](crate::Uncarried::Id3v2ChapterMisread));
+//! and a version 2.3 tag unsynchronisation put a zero into (above), of
+//! which it reads the frames before the first zero. Where FFmpeg takes
+//! no text from the tag — of the tag's own frames, not its chapters' — it
+//! reads the ID3v1 tag, and what it reads otherwise there is reported
+//! too ([`Uncarried::Id3v1Misread`](crate::Uncarried::Id3v1Misread)).
 
 use core::fmt;
 
@@ -902,6 +912,15 @@ impl<'a> Id3v2<'a> {
     self.unsynchronisation && matches!(self.version, Id3v2Version::V3)
   }
 
+  /// Whether this is a version 2.3 tag written with unsynchronisation —
+  /// the scheme puts a zero in somewhere, as [`Self::encode`] writes one
+  /// it leaves as it was without — which mpg123 skips whole. Two more
+  /// counts of the tag, made only of a version 2.3 tag that asks for the
+  /// scheme.
+  pub(crate) fn unsync_skipped(&self) -> bool {
+    self.unsync_whole() && self.body_len() != self.with_unsynchronisation(false).body_len()
+  }
+
   /// Whether this is a version 2.3 tag that unsynchronisation puts a zero
   /// into before its last frame's end: the tag FFmpeg's reader misreads
   /// (see [the module](self)). A zero after the last frame's last byte —
@@ -930,9 +949,11 @@ impl<'a> Id3v2<'a> {
 
   /// What FFmpeg reads otherwise than it is written, added to `report`:
   /// a text frame of an empty first value, a list, a genre that opens
-  /// with a number — each kind at its first frame, of the tag's and then
-  /// its chapters', as FFmpeg reads a chapter's frames as it reads the
-  /// tag's (`read_ttag`, `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1).
+  /// with a number, a frame read under another's key, a version 2.4
+  /// chapter's frame of 128 bytes or more — each kind at its first frame,
+  /// of the tag's and then its chapters', as FFmpeg reads a chapter's
+  /// frames as it reads the tag's (`read_ttag`, `libavformat/id3v2.c`
+  /// 338–375 in FFmpeg 9.0.1).
   pub(crate) fn misread(&self, report: &mut Report) {
     let (mut empty, mut unread, mut genre) = (None, None, None);
     let chapters = self
@@ -973,19 +994,155 @@ impl<'a> Id3v2<'a> {
     if let Some(at) = genre {
       report.push(Uncarried::Id3v2GenreRenamed { at });
     }
+    let shared = shared_key(self.text, true)
+      .map(|(at, first)| (Place::Text(at), Place::Text(first)))
+      .or_else(|| {
+        self
+          .chapters
+          .iter()
+          .enumerate()
+          .find_map(|(chapter, entry)| {
+            shared_key(entry.text, false).map(|(at, first)| {
+              (
+                Place::ChapterText { chapter, frame: at },
+                Place::ChapterText {
+                  chapter,
+                  frame: first,
+                },
+              )
+            })
+          })
+      });
+    if let Some((at, first)) = shared {
+      report.push(Uncarried::Id3v2KeyShared { at, first });
+    }
+    if self.version == Id3v2Version::V4 {
+      let long = self
+        .chapters
+        .iter()
+        .enumerate()
+        .find_map(|(chapter, entry)| {
+          entry
+            .text
+            .iter()
+            .position(|frame| text_len(frame, self.version) >= CHAPTER_FRAME_PLAIN)
+            .map(|frame| Place::ChapterText { chapter, frame })
+        });
+      if let Some(at) = long {
+        report.push(Uncarried::Id3v2ChapterMisread { at });
+      }
+    }
   }
 
-  /// Whether FFmpeg takes any text from the tag: a `TXXX`, or a frame of
-  /// a first value — so that it does not read the ID3v1 tag
-  /// (`mp3_read_header`, `libavformat/mp3dec.c` 401–402 in FFmpeg 9.0.1).
-  pub(crate) fn gives_text(&self) -> bool {
+  /// Whether the tag holds a replay gain of its own: a `TXXX` of the
+  /// description `REPLAYGAIN_TRACK_GAIN` or `REPLAYGAIN_ALBUM_GAIN`, case
+  /// aside — which FFmpeg (`ff_replaygain_export`,
+  /// `libavformat/replaygain.c` 91–102 in FFmpeg 9.0.1) and mpg123
+  /// (`process_extra`, `src/libmpg123/id3.c` 767–801 in mpg123 1.34.1)
+  /// take before the Xing frame's.
+  pub(crate) fn holds_replay_gain(&self) -> bool {
     self.text.iter().any(|frame| {
-      frame.description.is_some()
-        || frame
-          .values()
-          .first()
-          .is_some_and(|value| !value.is_empty())
+      frame.description.is_some_and(|description| {
+        description.eq_ignore_ascii_case("REPLAYGAIN_TRACK_GAIN")
+          || description.eq_ignore_ascii_case("REPLAYGAIN_ALBUM_GAIN")
+      })
     })
+  }
+
+  /// Whether FFmpeg takes any text from the tag — so that it does not
+  /// read the ID3v1 tag (`mp3_read_header`, `libavformat/mp3dec.c`
+  /// 401–402 in FFmpeg 9.0.1): from a tag it reads right, a `TXXX`, or a
+  /// frame of a first value; from a version 2.3 tag it misreads, what
+  /// [`Self::misread_gives_text`] finds.
+  pub(crate) fn gives_text(&self) -> bool {
+    if self.unsync_misread() {
+      return self.misread_gives_text();
+    }
+    self.text.iter().any(gives_entry)
+  }
+
+  /// Whether FFmpeg takes any text from a version 2.3 tag that
+  /// unsynchronisation put a zero into before its last frame's end,
+  /// reading it as `id3v2_parse` does (`libavformat/id3v2.c` 906–1101 in
+  /// FFmpeg 9.0.1): each frame's header as its ten bytes lie in the file,
+  /// its content as the count of bytes its size states, with a zero after
+  /// each `0xFF` taken out of those alone. The frames before the first
+  /// zero it reads right; the frame the first zero falls in it reads cut
+  /// short, or from a header of the wrong size; and what follows from
+  /// wherever that leaves it — mostly a size past the tag's, where it
+  /// stops. A text frame (`read_ttag`, 338–375), a `USLT` (`read_uslt`,
+  /// 377–420) or a `COMM` (`read_comment`, 425–462) gives text where its
+  /// strings decode (`decode_str`, 249–331); a picture, a chapter or a
+  /// `PRIV` does not, for FFmpeg files a `PRIV` among the metadata only
+  /// after it has read the ID3v1 tag or not (`avformat_open_input`,
+  /// `libavformat/demux.c` 322–342). A frame its flags call compressed
+  /// FFmpeg inflates, and nothing here is deflated: taken to give no
+  /// text — and FFmpeg as built with zlib, which it is wherever zlib is
+  /// found. Linear in the tag's bytes, and allocates nothing.
+  fn misread_gives_text(&self) -> bool {
+    let mut bytes = Written::new(self);
+    // The tag's size, the bytes after its header as written.
+    let mut len = self.body_len().min(i64::MAX as u64) as i64;
+    while len >= 10 {
+      if bytes.zeros_left() {
+        // Headers of zeros: each of no size, read past to the end.
+        return false;
+      }
+      let mut header = [0u8; 10];
+      for byte in &mut header {
+        match bytes.next() {
+          Some(next) => *byte = next,
+          None => return false,
+        }
+      }
+      let tag = [header[0], header[1], header[2], header[3]];
+      let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+      let flags = u16::from_be_bytes([header[8], header[9]]);
+      if size > 1 << 28 {
+        return false;
+      }
+      len -= 10 + size as i64;
+      if len < 0 {
+        return false;
+      }
+      if size == 0 {
+        continue;
+      }
+      let mut window = size as u64;
+      // A data length indicator, version 2.4's flag, which FFmpeg reads
+      // in version 2.3 too.
+      if flags & 0x0001 != 0 {
+        if size < 4 {
+          return false;
+        }
+        bytes.pass(4);
+        window -= 4;
+      }
+      let encrypted = flags & 0x0004 != 0;
+      let compressed = flags & 0x0008 != 0;
+      let read = !encrypted
+        && (tag[0] == b'T'
+          || matches!(
+            &tag,
+            b"USLT" | b"COMM" | b"GEOB" | b"APIC" | b"CHAP" | b"PRIV"
+          ));
+      if read && !compressed {
+        let content = Content::new(bytes.clone(), window);
+        let gives = match &tag {
+          b"USLT" | b"COMM" => lyrics_give_text(content),
+          [b'T', ..] => text_gives_text(&tag, content),
+          _ => false,
+        };
+        if gives {
+          return true;
+        }
+      } else if !read && !encrypted && tag[0] == 0 {
+        // Taken for the padding.
+        return false;
+      }
+      bytes.pass(window);
+    }
+    false
   }
 
   /// The top-level frames: the text frames, the table of contents where
@@ -1371,6 +1528,493 @@ fn genre_renamed(value: &str) -> bool {
       .and_then(|rest| rest.strip_suffix(b")"))
       .is_some_and(alone);
   read.is_some_and(|number| number <= GENRE_MAX) && !bare
+}
+
+/// The least content of a chapter's text frame whose synchsafe size
+/// FFmpeg, taking it for 32 plain bits, reads as more than it is
+/// (`read_chapter`, `libavformat/id3v2.c` 737–741 in FFmpeg 9.0.1).
+const CHAPTER_FRAME_PLAIN: u64 = 128;
+
+/// Whether FFmpeg files the text frame `frame` among its metadata: a
+/// `TXXX`, or a frame of a first value (`read_ttag`,
+/// `libavformat/id3v2.c` 361–374 in FFmpeg 9.0.1).
+fn gives_entry(frame: &TextFrame<'_>) -> bool {
+  frame.description.is_some()
+    || frame
+      .values()
+      .first()
+      .is_some_and(|value| !value.is_empty())
+}
+
+/// The keys FFmpeg renames a frame's to: `ff_id3v2_34_metadata_conv`,
+/// `id3v2_2_metadata_conv` — of the tag, not of a chapter — and
+/// `ff_id3v2_4_metadata_conv` (`libavformat/id3v2.c` 48–91 in FFmpeg
+/// 9.0.1), each matched with case ignored (`ff_metadata_conv`,
+/// `libavformat/metadata.c` 26–55).
+const RENAMED: [(&str, &str); 33] = [
+  ("TALB", "album"),
+  ("TCOM", "composer"),
+  ("TCON", "genre"),
+  ("TCOP", "copyright"),
+  ("TENC", "encoded_by"),
+  ("TIT2", "title"),
+  ("TLAN", "language"),
+  ("TPE1", "artist"),
+  ("TPE2", "album_artist"),
+  ("TPE3", "performer"),
+  ("TPOS", "disc"),
+  ("TPUB", "publisher"),
+  ("TRCK", "track"),
+  ("TSSE", "encoder"),
+  ("USLT", "lyrics"),
+  ("TCMP", "compilation"),
+  ("TDRC", "date"),
+  ("TDRL", "date"),
+  ("TDEN", "creation_time"),
+  ("TSOA", "album-sort"),
+  ("TSOP", "artist-sort"),
+  ("TSOT", "title-sort"),
+  ("TSST", "disc_subtitle"),
+  ("TIT1", "grouping"),
+  // Version 2.2's, of the tag alone.
+  ("TAL", "album"),
+  ("TCO", "genre"),
+  ("TCP", "compilation"),
+  ("TT2", "title"),
+  ("TEN", "encoded_by"),
+  ("TP1", "artist"),
+  ("TP2", "album_artist"),
+  ("TP3", "performer"),
+  ("TRK", "track"),
+];
+
+/// Where version 2.2's names start in [`RENAMED`].
+const RENAMED_V22: usize = 24;
+
+/// The key FFmpeg files `frame` under: a `TXXX`'s description, any other
+/// frame's identifier (`read_ttag`, `libavformat/id3v2.c` 361–374 in
+/// FFmpeg 9.0.1).
+fn filed_key<'k>(frame: &'k TextFrame<'_>) -> &'k [u8] {
+  match frame.description {
+    Some(description) => description.as_bytes(),
+    None => &frame.id.0,
+  }
+}
+
+/// The key FFmpeg presents `key` under, once renamed — in the tag, by
+/// version 2.2's names too.
+fn presented_key(key: &[u8], tag: bool) -> &[u8] {
+  let names = if tag {
+    &RENAMED[..]
+  } else {
+    &RENAMED[..RENAMED_V22]
+  };
+  names
+    .iter()
+    .find(|(native, _)| native.as_bytes().eq_ignore_ascii_case(key))
+    .map_or(key, |(_, generic)| generic.as_bytes())
+}
+
+/// What `merge_date` does with a frame (`libavformat/id3v2.c` 566–598 in
+/// FFmpeg 9.0.1): the year it makes the date of, a day or time it adds
+/// to it, one it drops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Merged {
+  Year,
+  Part,
+  Dropped(usize),
+}
+
+/// `merge_date`'s date of the frames `frames`, where it makes one: each
+/// of the year, the day and the time, the frame of the first key of its
+/// two FFmpeg finds — `TYER`, `TDAT`, `TIME` or version 2.2's `TYE`,
+/// `TDA`, `TIM`, matched with case, of four digits — the day taken only
+/// beside a year and the time only beside a day; and each frame of either
+/// key, matched with case ignored, that is not the one taken, which it
+/// drops. Only filed frames: those of `filed`.
+fn merge_date(frames: &[TextFrame<'_>], filed: impl Fn(usize) -> bool) -> [Option<usize>; 3] {
+  let find = |key: &[u8]| {
+    (0..frames.len()).find(|&index| {
+      filed(index)
+        && filed_key(&frames[index]) == key
+        && frames[index]
+          .values()
+          .first()
+          .is_some_and(|value| value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+  };
+  let year = find(b"TYER").or_else(|| find(b"TYE"));
+  let day = year.and_then(|_| find(b"TDAT").or_else(|| find(b"TDA")));
+  let time = day.and_then(|_| find(b"TIME").or_else(|| find(b"TIM")));
+  [year, day, time]
+}
+
+/// The two keys of each of `merge_date`'s parts, in [`merge_date`]'s
+/// order.
+const DATE_KEYS: [[&[u8]; 2]; 3] = [[b"TYER", b"TYE"], [b"TDAT", b"TDA"], [b"TIME", b"TIM"]];
+
+/// The first frame of `frames` FFmpeg reads under the key of an earlier
+/// one, and that earlier frame: of a key a filed frame's is, case
+/// ignored, which it drops (`read_ttag`'s `AV_DICT_DONT_OVERWRITE`,
+/// `libavformat/id3v2.c` 342, 374 in FFmpeg 9.0.1); of a key one is
+/// renamed to, where both are kept under it, or one where their values
+/// are equal (`ff_metadata_conv`'s `AV_DICT_MULTIKEY | AV_DICT_DEDUP`,
+/// `libavformat/metadata.c` 52); and in the tag — not a chapter —
+/// `merge_date`'s, which drops a frame of a key it takes another of, and
+/// overwrites a `date` with the date it makes. The year, day and time it
+/// merges are the format's date, and not counted. Each frame held against
+/// those before it: no set kept, nothing allocated.
+fn shared_key(frames: &[TextFrame<'_>], tag: bool) -> Option<(usize, usize)> {
+  let gives = |index: usize| gives_entry(&frames[index]);
+  let filed_before = |index: usize| {
+    let key = filed_key(&frames[index]);
+    (0..index).find(|&other| gives(other) && filed_key(&frames[other]).eq_ignore_ascii_case(key))
+  };
+  let filed = |index: usize| gives(index) && filed_before(index).is_none();
+  let date = if tag {
+    merge_date(frames, filed)
+  } else {
+    [None; 3]
+  };
+  let merged = |index: usize| -> Option<Merged> {
+    if date[0] == Some(index) {
+      return Some(Merged::Year);
+    }
+    if date[1] == Some(index) || date[2] == Some(index) {
+      return Some(Merged::Part);
+    }
+    let key = filed_key(&frames[index]);
+    DATE_KEYS.iter().zip(date).find_map(|(keys, taken)| {
+      let taken = taken?;
+      keys
+        .iter()
+        .any(|other| other.eq_ignore_ascii_case(key))
+        .then_some(Merged::Dropped(taken))
+    })
+  };
+  let key = |index: usize| -> &[u8] {
+    if merged(index) == Some(Merged::Year) {
+      b"date"
+    } else {
+      presented_key(filed_key(&frames[index]), tag)
+    }
+  };
+  // Each frame FFmpeg presents under a key of its own: filed, and neither
+  // merged into the date nor dropped by it.
+  let presented = |index: usize| {
+    filed(index) && !matches!(merged(index), Some(Merged::Part | Merged::Dropped(_)))
+  };
+  (0..frames.len()).find_map(|index| {
+    if !gives(index) {
+      return None;
+    }
+    if let Some(first) = filed_before(index) {
+      return Some((index, first));
+    }
+    if let Some(Merged::Dropped(taken)) = merged(index) {
+      return Some((index.max(taken), index.min(taken)));
+    }
+    if !presented(index) {
+      return None;
+    }
+    (0..index)
+      .find(|&other| presented(other) && key(other).eq_ignore_ascii_case(key(index)))
+      .map(|first| (index, first))
+  })
+}
+
+/// The bytes after a version 2.3 tag's header as they are written, the
+/// zeros of unsynchronisation in them: each run's, and the zero after a
+/// last `0xFF` ([`Unsync::finish`]). The state of a walk, which a reader
+/// of a frame's content clones to read ahead.
+#[derive(Clone)]
+struct Written<'t, 'a> {
+  tag: &'t Id3v2<'a>,
+  next: Cursor,
+  run: RunBytes<'a>,
+  zone: Zone,
+  unsync: Unsync,
+  /// A byte after the zero put before it.
+  held: Option<u8>,
+  ended: bool,
+}
+
+/// A run's bytes not yet walked.
+#[derive(Clone)]
+enum RunBytes<'a> {
+  Made(Made, usize),
+  Raw(&'a [u8]),
+  Utf16(core::str::EncodeUtf16<'a>, Option<u8>),
+  Zeros(u64),
+}
+
+impl<'a> RunBytes<'a> {
+  fn of(run: Run<'a>) -> Self {
+    match run {
+      Run::Made(made) => Self::Made(made, 0),
+      Run::Raw(bytes) => Self::Raw(bytes),
+      Run::Utf16(string) => Self::Utf16(string.encode_utf16(), None),
+      Run::Zeros(count) => Self::Zeros(count),
+    }
+  }
+
+  fn next(&mut self) -> Option<u8> {
+    match self {
+      Self::Made(made, at) => {
+        let byte = made.as_slice().get(*at).copied()?;
+        *at += 1;
+        Some(byte)
+      }
+      Self::Raw(bytes) => {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        Some(byte)
+      }
+      Self::Utf16(units, high) => match high.take() {
+        Some(byte) => Some(byte),
+        None => {
+          let [low, next] = units.next()?.to_le_bytes();
+          *high = Some(next);
+          Some(low)
+        }
+      },
+      Self::Zeros(count) => {
+        *count = count.checked_sub(1)?;
+        Some(0)
+      }
+    }
+  }
+}
+
+impl<'t, 'a> Written<'t, 'a> {
+  fn new(tag: &'t Id3v2<'a>) -> Self {
+    Self {
+      tag,
+      next: Cursor::START,
+      run: RunBytes::Zeros(0),
+      zone: Zone::Header,
+      unsync: Unsync::new(),
+      held: None,
+      ended: false,
+    }
+  }
+
+  /// Whether every byte left is a zero: the walk is in the padding, the
+  /// tag's last part.
+  fn zeros_left(&self) -> bool {
+    self.zone == Zone::Padding
+      && self.held.is_none_or(|byte| byte == 0)
+      && matches!(self.run, RunBytes::Zeros(_))
+  }
+
+  /// Passes `count` bytes.
+  fn pass(&mut self, count: u64) {
+    for _ in 0..count {
+      if self.next().is_none() {
+        return;
+      }
+    }
+  }
+}
+
+impl Iterator for Written<'_, '_> {
+  type Item = u8;
+
+  fn next(&mut self) -> Option<u8> {
+    if let Some(byte) = self.held.take() {
+      return Some(byte);
+    }
+    loop {
+      if let Some(byte) = self.run.next() {
+        let stuffed = self.unsync.stuffs(byte);
+        self.unsync.after_ff = byte == 0xFF;
+        if stuffed {
+          self.held = Some(byte);
+          return Some(0);
+        }
+        return Some(byte);
+      }
+      match self.tag.step(self.next) {
+        Some((run, zone, next)) => {
+          self.run = RunBytes::of(run);
+          self.zone = zone;
+          self.next = next;
+        }
+        None if !self.ended => {
+          self.ended = true;
+          if self.unsync.finish() == 1 {
+            return Some(0);
+          }
+          return None;
+        }
+        None => return None,
+      }
+    }
+  }
+}
+
+/// A frame's content as FFmpeg reads it from a version 2.3 tag
+/// unsynchronisation altered: the count of bytes its size states, as they
+/// lie, a zero after each `0xFF` among them taken out (`id3v2_parse`,
+/// `libavformat/id3v2.c` 1002–1016 in FFmpeg 9.0.1); and how many bytes
+/// are left of it, which `decode_str` counts down.
+struct Content<'t, 'a> {
+  bytes: Written<'t, 'a>,
+  raw: u64,
+  after_ff: bool,
+  left: i64,
+}
+
+impl<'t, 'a> Content<'t, 'a> {
+  fn new(bytes: Written<'t, 'a>, raw: u64) -> Self {
+    let mut content = Self {
+      bytes,
+      raw,
+      after_ff: false,
+      left: 0,
+    };
+    let mut ahead = Self {
+      bytes: content.bytes.clone(),
+      ..content
+    };
+    let mut len = 0i64;
+    while ahead.byte().is_some() {
+      len += 1;
+    }
+    content.left = len;
+    content
+  }
+
+  /// The next byte, without counting it down from `left`.
+  fn byte(&mut self) -> Option<u8> {
+    loop {
+      self.raw = self.raw.checked_sub(1)?;
+      let byte = self.bytes.next()?;
+      if self.after_ff && byte == 0 {
+        self.after_ff = false;
+        continue;
+      }
+      self.after_ff = byte == 0xFF;
+      return Some(byte);
+    }
+  }
+
+  /// The next byte, counted down from `left`; zero past the content.
+  fn read(&mut self) -> u8 {
+    self.left -= 1;
+    self.byte().unwrap_or(0)
+  }
+
+  /// `decode_str` (`libavformat/id3v2.c` 249–331 in FFmpeg 9.0.1): one
+  /// string of the encoding `encoding`. Whether it is not empty, or
+  /// `None` where FFmpeg fails it.
+  fn string(&mut self, encoding: u8) -> Option<bool> {
+    if self.left == 0 {
+      return Some(false);
+    }
+    match encoding {
+      // ISO-8859-1 and UTF-8: to a NUL, or the content's end.
+      0 | 3 => {
+        let mut text = None;
+        loop {
+          let byte = self.read();
+          text.get_or_insert(byte != 0);
+          if self.left == 0 || byte == 0 {
+            break;
+          }
+        }
+        Some(text == Some(true))
+      }
+      1 | 2 => {
+        let mut little = false;
+        if encoding == 1 {
+          if self.left < 2 {
+            return None;
+          }
+          let mark = u16::from_be_bytes([self.read(), self.read()]);
+          match mark {
+            0xFFFE => little = true,
+            0xFEFF => {}
+            // An empty string without a byte order mark.
+            0 => return Some(false),
+            _ => return None,
+          }
+        }
+        let unit = |content: &mut Self| -> u32 {
+          content.left -= 2;
+          if content.left < 0 {
+            return 0;
+          }
+          let pair = [content.read_raw(), content.read_raw()];
+          (if little {
+            u16::from_le_bytes(pair)
+          } else {
+            u16::from_be_bytes(pair)
+          }) as u32
+        };
+        let mut text = None;
+        let mut char = 1u32;
+        while self.left > 1 && char != 0 {
+          char = unit(self);
+          let high = char.wrapping_sub(0xD800);
+          if high < 0x800 {
+            let low = unit(self).wrapping_sub(0xDC00);
+            if low > 0x3FF || high > 0x3FF {
+              break;
+            }
+            char = low + (high << 10) + 0x10000;
+          }
+          text.get_or_insert(char != 0);
+        }
+        if self.left < 0 {
+          self.left += 2;
+        }
+        Some(text == Some(true))
+      }
+      // An encoding FFmpeg does not know: nothing read.
+      _ => Some(false),
+    }
+  }
+
+  /// The next byte, `left` counted by the caller.
+  fn read_raw(&mut self) -> u8 {
+    self.byte().unwrap_or(0)
+  }
+}
+
+/// Whether FFmpeg files a text frame of the identifier `tag` and the
+/// content `content` among its metadata (`read_ttag`,
+/// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1): a `TXXX` whose two
+/// strings decode, any other frame whose string decodes and is not empty.
+/// The identifier is a C string: ended by its first NUL.
+fn text_gives_text(tag: &[u8; 4], mut content: Content<'_, '_>) -> bool {
+  if content.left < 1 {
+    return false;
+  }
+  let encoding = content.read();
+  let Some(text) = content.string(encoding) else {
+    return false;
+  };
+  let key = tag.split(|&byte| byte == 0).next().unwrap_or(&[]);
+  if key == b"TXXX" || key == b"TXX" {
+    return content.string(encoding).is_some();
+  }
+  text
+}
+
+/// Whether FFmpeg files a `USLT` or `COMM` of the content `content` among
+/// its metadata (`read_uslt`, `libavformat/id3v2.c` 377–420, and
+/// `read_comment`, 425–462, in FFmpeg 9.0.1): one of four bytes or more
+/// whose two strings, after the encoding and the language, decode.
+fn lyrics_give_text(mut content: Content<'_, '_>) -> bool {
+  if content.left < 4 {
+    return false;
+  }
+  let encoding = content.read();
+  for _ in 0..3 {
+    content.read();
+  }
+  content.string(encoding).is_some() && content.string(encoding).is_some()
 }
 
 /// Twenty-eight bits as four bytes of seven.
@@ -2400,6 +3044,11 @@ mod tests {
         prop_assert_eq!(stated, plain.len() as u64);
         prop_assert_eq!(&streamed[6..10], &safe(streamed.len() - 10));
         prop_assert!(streamed == plain, "the streamed tag is not the plain encoder's");
+        // The walk FFmpeg's reading of a version 2.3 tag is modelled on
+        // is the tag as written.
+        if tag.unsync_whole() {
+          prop_assert!(Written::new(&tag).eq(streamed[10..].iter().copied()));
+        }
         Ok(())
       })?;
     }
@@ -3078,5 +3727,179 @@ mod tests {
     assert!(!Id3v2::new().with_text(&text[3..4]).gives_text());
     assert!(Id3v2::new().with_text(&text[..1]).gives_text());
     assert!(!Id3v2::new().with_chapters(&chapters).gives_text());
+
+    // Pairs are a list, of which FFmpeg reads the first value.
+    let pairs = ["piano", "Alice"];
+    let musicians = [TextFrame::list(FrameId::new(*b"TMCL"), &pairs)];
+    assert_eq!(
+      report(Id3v2::new().with_text(&musicians)).uncarried(),
+      [Uncarried::Id3v2ValuesUnread { at: Place::Text(0) }]
+    );
+
+    // A key another frame's is read under: by case, by FFmpeg's own
+    // names, by `merge_date` — and the year, day and time it merges,
+    // which are the format's date, not.
+    let shared = |text: &[TextFrame<'_>]| shared_key(text, true);
+    let user = TextFrame::user;
+    fn new<'a>(id: &[u8; 4], text: &'a str) -> TextFrame<'a> {
+      TextFrame::new(FrameId::new(*id), text)
+    }
+    for (text, expected) in [
+      (&[user("Mood", "a"), user("mood", "b")][..], Some((1, 0))),
+      (&[user("Mood", "a"), user("Mood ", "b")], None),
+      (&[new(b"TPE1", "a"), user("artist", "b")], Some((1, 0))),
+      (&[new(b"TPE1", "a"), user("ARTIST", "b")], Some((1, 0))),
+      (&[new(b"TPE1", "a"), user("TPE1", "b")], Some((1, 0))),
+      (&[new(b"TPE1", ""), user("TPE1", "b")], None),
+      (&[new(b"TDRC", "2020"), new(b"TDRL", "2021")], Some((1, 0))),
+      (&[new(b"TDRC", "2020"), new(b"TDRL", "2020")], Some((1, 0))),
+      (&[new(b"TIT2", "a"), user("TT2", "b")], Some((1, 0))),
+      (
+        &[new(b"TIT2", "a"), user("lyrics", "b"), user("USLT", "c")],
+        Some((2, 1)),
+      ),
+      (
+        &[new(b"TIT2", "a"), new(b"TIT3", "b"), new(b"TPE2", "c")],
+        None,
+      ),
+      // `merge_date`.
+      (
+        &[
+          new(b"TYER", "2020"),
+          new(b"TDAT", "0105"),
+          new(b"TIME", "1230"),
+        ],
+        None,
+      ),
+      (
+        &[new(b"TDRC", "2020-05-01"), new(b"TYER", "2020")],
+        Some((1, 0)),
+      ),
+      (&[new(b"TYER", "2020"), user("date", "x")], Some((1, 0))),
+      (&[new(b"TYER", "20201"), new(b"TDRC", "2020")], None),
+      (&[new(b"TYER", "2020"), user("TYE", "2021")], Some((1, 0))),
+      (&[user("TYE", "2021"), new(b"TYER", "2020")], Some((1, 0))),
+      (&[user("tyer", "2021"), user("TYE", "2020")], Some((1, 0))),
+      (&[user("tyer", "2021"), user("TYE", "x")], None),
+      (
+        &[
+          new(b"TYER", "2020"),
+          new(b"TDAT", "15"),
+          user("TDA", "0105"),
+        ],
+        Some((2, 1)),
+      ),
+      (
+        &[
+          new(b"TYER", "2020"),
+          new(b"TDAT", "15"),
+          new(b"TIME", "1230"),
+        ],
+        None,
+      ),
+      (
+        &[
+          new(b"TYER", "2020"),
+          new(b"TDAT", "0105"),
+          user("time", "1230"),
+        ],
+        None,
+      ),
+    ] {
+      assert_eq!(shared(text), expected, "{text:?}");
+    }
+    // In a chapter, neither version 2.2's names nor `merge_date`.
+    assert_eq!(
+      shared_key(&[new(b"TIT2", "a"), user("TT2", "b")], false),
+      None
+    );
+    assert_eq!(
+      shared_key(&[new(b"TDRC", "2020"), new(b"TYER", "2020")], false),
+      None
+    );
+    let chapter_text = [new(b"TIT2", "a"), user("Title", "b")];
+    let chapters = [
+      Chapter::new(0, 1, &genre[..0]),
+      Chapter::new(1, 2, &chapter_text),
+    ];
+    assert_eq!(
+      report(Id3v2::new().with_chapters(&chapters)).uncarried(),
+      [Uncarried::Id3v2KeyShared {
+        at: Place::ChapterText {
+          chapter: 1,
+          frame: 1
+        },
+        first: Place::ChapterText {
+          chapter: 1,
+          frame: 0
+        },
+      }]
+    );
+
+    // A version 2.4 chapter's frame of 128 bytes or more: its encoding
+    // byte and 127 of ASCII, or 43 characters of three bytes.
+    let ascii = |len| "x".repeat(len);
+    for (title, version, misread) in [
+      (ascii(126), Id3v2Version::V4, false),
+      (ascii(127), Id3v2Version::V4, true),
+      ("章".repeat(42), Id3v2Version::V4, false),
+      ("章".repeat(43), Id3v2Version::V4, true),
+      (ascii(127), Id3v2Version::V3, false),
+      (ascii(4000), Id3v2Version::V3, false),
+    ] {
+      let short = [new(b"TIT2", "a")];
+      let long = [new(b"TIT2", &title)];
+      let chapters = [Chapter::new(0, 1, &short), Chapter::new(1, 2, &long)];
+      let tag = Id3v2::new().with_version(version).with_chapters(&chapters);
+      let expected = misread.then_some(Uncarried::Id3v2ChapterMisread {
+        at: Place::ChapterText {
+          chapter: 1,
+          frame: 0,
+        },
+      });
+      assert_eq!(
+        report(tag).uncarried(),
+        expected.as_slice(),
+        "{version:?}, {} bytes",
+        title.len()
+      );
+    }
+  }
+
+  /// **I12 — FFmpeg takes text from a version 2.3 tag it misreads where
+  /// its reading finds some.** Unsynchronisation of the whole tag puts a
+  /// zero into a frame; the frames before it FFmpeg reads right, the one
+  /// it falls in it reads cut short, and after it reads from the wrong
+  /// place. A title before an altered picture gives text; a chapter
+  /// alone gives none; a UTF-16 title of one character, cut short, is
+  /// empty to it, of two is not; a `TXXX` cut short still decodes.
+  #[test]
+  fn i12_text_ffmpeg_takes_from_a_tag_it_misreads() {
+    let picture = [Picture::new("image/png", &[0xFF, 0xE0, 1, 2])];
+    let before = [TextFrame::new(FrameId::TIT2, "before")];
+    let chapter = [TextFrame::new(FrameId::TIT2, "chapter")];
+    let chapters = [Chapter::new(0, 1, &chapter)];
+    let one = [TextFrame::new(FrameId::TIT2, "é")];
+    let two = [TextFrame::new(FrameId::TIT2, "éa")];
+    let user = [TextFrame::user("é", "x")];
+    fn v3(tag: Id3v2<'_>) -> Id3v2<'_> {
+      tag
+        .with_version(Id3v2Version::V3)
+        .with_unsynchronisation(true)
+    }
+    for (tag, gives) in [
+      (
+        v3(Id3v2::new().with_text(&before).with_pictures(&picture)),
+        true,
+      ),
+      (v3(Id3v2::new().with_pictures(&picture)), false),
+      (v3(Id3v2::new().with_chapters(&chapters)), false),
+      (v3(Id3v2::new().with_text(&one)), false),
+      (v3(Id3v2::new().with_text(&two)), true),
+      (v3(Id3v2::new().with_text(&user)), true),
+    ] {
+      assert!(tag.unsync_misread(), "{tag:?}");
+      assert_eq!(tag.gives_text(), gives, "{tag:?}");
+    }
   }
 }

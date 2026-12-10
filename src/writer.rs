@@ -81,13 +81,19 @@
 //!
 //! # What `finish` reports of the stream
 //!
-//! Nor is a stream's length judged: a stream of one frame is written as
-//! any other, and reported ([`Uncarried::ShortStream`]): FFmpeg's demuxer
-//! refuses it, with a Xing frame or without — it looks for two
-//! consecutive frames where the audio starts, after the Xing frame where
-//! there is one (`mp3_read_header`, `libavformat/mp3dec.c` 418–431 in
-//! FFmpeg 9.0.1). mpg123 1.34 decodes the one with a Xing frame, and of
-//! the one without — a sink that cannot seek — nothing.
+//! Nor is a stream's length judged, nor its frames' channel mode,
+//! copyright, original and emphasis bits, which the standard lets change
+//! from frame to frame. FFmpeg's demuxer opens a stream where it finds
+//! two consecutive frames alike in those bits and the stream's own —
+//! within 64 KiB of where the audio starts, after the Xing frame where
+//! there is one (`mp3_read_header`, `libavformat/mp3dec.c` 414–436 in
+//! FFmpeg 9.0.1) — and skips the frames before them as junk. `finish`
+//! reports the frames it skips ([`Uncarried::FramesSkipped`]), and a file
+//! that ends before it finds two, of which it opens no stream at all
+//! ([`Uncarried::ShortStream`]): one of a single frame, with a Xing frame
+//! or without, or of frames each unlike the next. mpg123 1.34 decodes
+//! every frame, but of a single frame without a Xing frame — a sink
+//! that cannot seek — nothing.
 //!
 //! A delay and padding stated ([`Writer::set_gapless`]) are held to the
 //! stream at `finish`: more of them than its frames' samples are written
@@ -98,14 +104,14 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 7.5 KiB, a [`Head`] about 700 bytes, and neither
+//! A [`Writer`] is about 8 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 7.5
+//! are the caller's own, borrowed until the head is written. Of the 8
 //! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — and about 1 KiB the
-//! report, which holds every line it can have. Nothing here allocates, so no
-//! allocation can fail.
+//! stream's may be, twice a stated bit rate's — and about 2 KiB the
+//! report, which holds every line it can have. Nothing here allocates, so
+//! no allocation can fail.
 
 use core::fmt;
 
@@ -296,9 +302,10 @@ pub enum OpenError {
 #[non_exhaustive]
 pub enum FrameRefusal {
   /// Fewer bytes than a frame's header — or, of a stream's first free
-  /// format frame, than its header, its CRC and its side information,
-  /// which its length is all that states.
-  #[error("{len} bytes are fewer than a frame's header and what must follow it")]
+  /// format frame, whose length is all that states the stream's, no more
+  /// than its header, its CRC and its side information, its padding slot
+  /// aside: a frame of no byte of the audio, taken for one cut short.
+  #[error("{len} bytes are too few for a frame's header and what must follow it")]
   Truncated {
     /// The bytes handed in.
     len: usize,
@@ -541,6 +548,33 @@ fn signature(header: FrameHeader, frame: &[u8]) -> Option<[u8; 4]> {
     .or_else(|| at(4 + 32).filter(|found| found == b"VBRI"))
 }
 
+/// The header bits FFmpeg's demuxer holds two consecutive frames to before
+/// it opens a stream: all but the CRC bit, the bit rate, the padding, the
+/// private bit and the mode extension (`MP3_MASK`, `libavformat/mp3dec.c`
+/// in FFmpeg 9.0.1).
+const MP3_MASK: u32 = 0xFFFE_0CCF;
+
+/// The positions FFmpeg's demuxer searches for the stream's first two
+/// frames alike, from where its audio starts (`mp3_read_header`,
+/// `libavformat/mp3dec.c` 414–436 in FFmpeg 9.0.1): 64 KiB. Each look
+/// reads a header's four bytes, so a stream that ends within the search
+/// — of fewer bytes than this and three more — ends it, and FFmpeg opens
+/// no stream; past it, FFmpeg opens the stream where it starts.
+const SEARCHED: u64 = 64 * 1024;
+
+/// Where FFmpeg opens the stream: the stream's first two frames alike in
+/// [`MP3_MASK`] within [`SEARCHED`] — kept frame by frame, in a few words.
+#[derive(Debug, Clone, Copy)]
+struct Opening {
+  /// The last frame's header, under the mask.
+  last: u32,
+  /// Where the last frame starts, from the first.
+  last_at: u64,
+  /// The first frame of the first two alike, where it starts within the
+  /// search.
+  pair: Option<u64>,
+}
+
 /// An MPEG audio elementary stream, being written (see
 /// [the module](self)).
 pub struct Writer {
@@ -563,6 +597,7 @@ pub struct Writer {
   /// The frames' bytes.
   audio_len: u64,
   samples: u64,
+  opening: Opening,
   /// The bytes of each frame of a free format stream but for its padding:
   /// its first frame's; zero in a stream of the table's bit rates.
   free_len: u64,
@@ -577,6 +612,8 @@ pub struct Writer {
   /// where readers will not take it, as any other is.
   gapless: Option<Gapless>,
   replay_gain: ReplayGain,
+  /// Whether the ID3v2 tag holds a replay gain of its own.
+  v2_gain: bool,
 }
 
 impl fmt::Debug for Writer {
@@ -604,6 +641,9 @@ impl Writer {
     // Whether FFmpeg takes text from the ID3v2 tag, and so does not read
     // the ID3v1 tag.
     let mut v2_text = false;
+    // Whether the ID3v2 tag holds a replay gain readers take before the
+    // Xing frame's.
+    let mut v2_gain = false;
     let head = match options.id3v2 {
       Some(tag) if tagged => {
         let head = tag.encode()?;
@@ -612,8 +652,13 @@ impl Writer {
         if misread {
           report.push(Uncarried::Id3v2Unsynchronised);
         }
+        // And skipped whole by mpg123: named.
+        if tag.unsync_skipped() {
+          report.push(Uncarried::Id3v2Skipped);
+        }
         tag.misread(&mut report);
-        v2_text = !misread && tag.gives_text();
+        v2_text = tag.gives_text();
+        v2_gain = tag.holds_replay_gain();
         head
       }
       Some(_) => {
@@ -653,11 +698,17 @@ impl Writer {
       frames: 0,
       audio_len: 0,
       samples: 0,
+      opening: Opening {
+        last: 0,
+        last_at: 0,
+        pair: None,
+      },
       free_len: 0,
       vbr: options.vbr,
       audio_crc: 0,
       gapless: None,
       replay_gain: ReplayGain::new(),
+      v2_gain,
     };
     Ok((writer, head))
   }
@@ -839,6 +890,14 @@ impl Writer {
       .xing
       .as_ref()
       .is_some_and(|xing| xing.header().bit_rate_index() != header.bit_rate_index());
+    // The first two frames alike to FFmpeg, where it searches for them.
+    let masked = header.bits() & MP3_MASK;
+    let opening = &mut self.opening;
+    if !opens && opening.pair.is_none() && opening.last_at < SEARCHED && opening.last == masked {
+      opening.pair = Some(self.frames - 1);
+    }
+    opening.last = masked;
+    opening.last_at = self.audio_len;
     self.frames = self.frames.saturating_add(1);
     self.samples = self.samples.saturating_add(header.samples() as u64);
     self.audio_len = self.audio_len.saturating_add(frame.len() as u64);
@@ -870,13 +929,22 @@ impl Writer {
       frames,
       audio_len,
       samples,
+      opening,
       vbr,
       audio_crc,
       gapless,
       replay_gain,
+      v2_gain,
       ..
     } = self;
     let mut len = head_len.saturating_add(audio_len);
+    // FFmpeg reads the header of no free format frame, its Xing frame's
+    // among them, and so searches from that frame.
+    let free = first.is_some_and(|header| header.bit_rate_index() == 0);
+    let xing_len = match &xing {
+      Some(frame) if free => frame.len() as u64,
+      _ => 0,
+    };
     let patch = match xing {
       Some(mut frame) => {
         // Within 32 bits, both: `frame` refused the frame that would have
@@ -935,6 +1003,13 @@ impl Writer {
         if replay_gain.unheeded_beside(encoder) {
           report.push(Uncarried::ReplayGainUnheeded);
         }
+        // Written, and applied otherwise.
+        if replay_gain.raised_beside(encoder) {
+          report.push(Uncarried::ReplayGainRaised);
+        }
+        if v2_gain && replay_gain.has_gain() {
+          report.push(Uncarried::ReplayGainOverridden);
+        }
         Some(Patch {
           offset: head_len,
           frame,
@@ -961,10 +1036,17 @@ impl Writer {
     if id3v1.is_some() {
       len = len.saturating_add(ID3V1_LEN as u64);
     }
-    // A file FFmpeg opens no stream of, and reads nothing of: of a byte
-    // or more, and fewer than two frames.
-    if frames < 2 && len > 0 {
-      report.push(Uncarried::ShortStream { frames });
+    // Where FFmpeg opens the stream: at the first two frames alike, the
+    // frames before them skipped; at none, where the file ends within its
+    // search, and so of none of it.
+    let searched = xing_len
+      .saturating_add(audio_len)
+      .saturating_add(if id3v1.is_some() { ID3V1_LEN as u64 } else { 0 });
+    match opening.pair {
+      Some(0) if !free => {}
+      Some(skipped) if !free => report.push(Uncarried::FramesSkipped { frames: skipped }),
+      _ if len > 0 && searched < SEARCHED + 3 => report.push(Uncarried::ShortStream { frames }),
+      _ => {}
     }
     Finished {
       tail: id3v1,

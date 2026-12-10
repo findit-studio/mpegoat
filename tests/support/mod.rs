@@ -796,6 +796,25 @@ impl Corpus {
     serde_json::from_slice(&printed).expect("JSON")
   }
 
+  /// The tags FFprobe prints of `file` with `args` — `-show_format` or
+  /// `-show_chapters` — each `TAG:` line's key and value, in its order:
+  /// a key FFmpeg holds twice printed twice, which JSON keeps one of.
+  pub fn tag_lines(&self, args: &[&str], file: &Path) -> Vec<(String, String)> {
+    let mut all = args.to_vec();
+    let file = file.to_str().expect("a path");
+    all.extend_from_slice(&["-of", "default=noprint_wrappers=1", file]);
+    let printed = self.run("ffprobe", &["-v", "error"], &all);
+    String::from_utf8(printed)
+      .expect("UTF-8")
+      .lines()
+      .filter_map(|line| line.strip_prefix("TAG:"))
+      .map(|line| {
+        let (key, value) = line.split_once('=').expect("key=value");
+        (key.to_owned(), value.to_owned())
+      })
+      .collect()
+  }
+
   /// What FFprobe warns of as it opens `file`.
   pub fn warnings(&self, file: &Path) -> String {
     let output = Command::new("ffprobe")
@@ -840,6 +859,23 @@ impl Corpus {
       true => Ok(()),
       false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
     }
+  }
+
+  /// The title mpg123 reads of `file`'s tags, as its CLI prints it
+  /// (`--long-tag`): empty where it reads none.
+  pub fn mpg123_title(&self, file: &Path) -> String {
+    let output = Command::new("mpg123")
+      .current_dir(self.dir.path())
+      .args(["-t", "-v", "--long-tag"])
+      .arg(file)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| panic!("mpg123 does not run: {error}"));
+    assert!(output.status.success(), "mpg123 fails on {file:?}");
+    String::from_utf8_lossy(&output.stderr)
+      .lines()
+      .find_map(|line| line.trim_start().strip_prefix("Title:"))
+      .map_or_else(String::new, |title| title.trim().to_owned())
   }
 
   /// The audio of `file` as mpg123 decodes it, with `args`: 16-bit

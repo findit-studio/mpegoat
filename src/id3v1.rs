@@ -33,12 +33,20 @@
 //! field ends with (`get_string`, `libavformat/id3v1.c` 221–248). It
 //! reads the ID3v1 tag only where the ID3v2 tag gives it no text
 //! (`mp3dec.c` 401–402), and there a field it reads otherwise is
-//! reported by name ([`Uncarried::Id3v1Misread`]). The bytes stay the
-//! format's: ExifTool reads them as written.
+//! reported by name ([`Uncarried::Id3v1Misread`]). So is a genre past
+//! the last of its list, 191, which it reads as none (`parse_tag`,
+//! `libavformat/id3v1.c` 272–274): the byte is the format's, and a
+//! reader with a longer list reads it. The bytes stay the format's:
+//! ExifTool reads them as written.
 
 use core::num::NonZeroU8;
 
 use crate::report::{Id3v1Field, Report, Uncarried};
+
+/// The last genre of FFmpeg's list, and of Winamp's (`ID3v1_GENRE_MAX`,
+/// `libavformat/id3v1.h` in FFmpeg 9.0.1): FFmpeg reads a genre past it
+/// as none.
+pub const GENRE_MAX: u8 = 191;
 
 /// The bytes of an ID3v1 tag.
 pub const ID3V1_LEN: usize = 128;
@@ -147,7 +155,10 @@ impl<'a> Id3v1<'a> {
     self
   }
 
-  /// Sets the genre's index in ID3v1's list (consuming builder).
+  /// Sets the genre's index in ID3v1's list (consuming builder): 255
+  /// for none. FFmpeg's list ends at 191 ([`GENRE_MAX`]); a genre past it
+  /// FFmpeg reads as none, and is reported where FFmpeg reads the tag
+  /// ([`Uncarried::Id3v1Misread`]).
   #[must_use]
   pub const fn with_genre(mut self, genre: u8) -> Self {
     self.genre = Some(genre);
@@ -186,6 +197,11 @@ impl<'a> Id3v1<'a> {
       tag[126] = track.get();
     }
     tag[127] = self.genre.unwrap_or(0xFF);
+    if ffmpeg_reads && (GENRE_MAX + 1..0xFF).contains(&tag[127]) {
+      report.push(Uncarried::Id3v1Misread {
+        field: Id3v1Field::Genre,
+      });
+    }
     tag
   }
 }
@@ -263,7 +279,8 @@ mod tests {
     /// text had more characters than its place, and as respelled exactly
     /// where one of those written was not ISO-8859-1's — in the fields'
     /// order; and, where FFmpeg reads the tag, as misread exactly where
-    /// a byte written is past ASCII or the last is a space.
+    /// a byte written is past ASCII or the last is a space, and the genre
+    /// exactly where it is 192 to 254, past FFmpeg's list and not none.
     #[test]
     fn t3_every_tag_is_its_fields_and_its_losses(
       texts in proptest::array::uniform5(text()),
@@ -317,6 +334,9 @@ mod tests {
         if ffmpeg_reads && (expected.iter().any(|&byte| byte >= 0x80) || expected.last() == Some(&b' ')) {
           losses.push(Uncarried::Id3v1Misread { field });
         }
+      }
+      if ffmpeg_reads && genre.is_some_and(|genre| (192..=254).contains(&genre)) {
+        losses.push(Uncarried::Id3v1Misread { field: Id3v1Field::Genre });
       }
       prop_assert_eq!(report.uncarried(), &losses[..]);
       match track {

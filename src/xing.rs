@@ -233,6 +233,33 @@ impl Encoder {
     true
   }
 
+  /// Whether mpg123 takes this string for a LAME before 3.95, whose
+  /// replay gain was of an 83 dB reference: `LAME`, then a version
+  /// `sscanf("%u.%u%s")` reads two numbers of, below 3.95 (`check_lame_tag`,
+  /// `src/libmpg123/parse.c` 288–305 in mpg123 1.34.1) — `LAME3.90.`,
+  /// `LAME3.9`, but not `LAME3.100` nor `LAME3.95`. The string ends at
+  /// its first zero, as C's does.
+  pub const fn is_old_lame(&self) -> bool {
+    if !matches!(&[self.0[0], self.0[1], self.0[2], self.0[3]], b"LAME") {
+      return false;
+    }
+    // The rest, to the first zero.
+    let mut end = 4;
+    while end < 9 && self.0[end] != 0 {
+      end += 1;
+    }
+    let Some((major, at)) = scan_unsigned(&self.0, 4, end) else {
+      return false;
+    };
+    if at >= end || self.0[at] != b'.' {
+      return false;
+    }
+    let Some((minor, _)) = scan_unsigned(&self.0, at + 1, end) else {
+      return false;
+    };
+    major < 3 || (major == 3 && minor < 95)
+  }
+
   /// Whether readers heed the delay and padding stated beside this
   /// string: whether it opens with `LAME`, `Lavf` or `Lavc`, which is
   /// FFmpeg's rule (`mp3dec.c` 255–258) and symphonia's, the narrowest of
@@ -249,6 +276,37 @@ impl Default for Encoder {
   fn default() -> Self {
     Self::NONE
   }
+}
+
+/// C's `%u` over `bytes[at..end]`: white space, a sign, and one digit or
+/// more, as `strtoul` reads them — a value and where the reading stopped,
+/// or `None` where there is no digit. Below zero it wraps, as C's
+/// unsigned does: anything but zero is then past every version.
+const fn scan_unsigned(bytes: &[u8; 9], mut at: usize, end: usize) -> Option<(u64, usize)> {
+  while at < end && matches!(bytes[at], b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
+    at += 1;
+  }
+  let negative = at < end && bytes[at] == b'-';
+  if at < end && (bytes[at] == b'+' || bytes[at] == b'-') {
+    at += 1;
+  }
+  let start = at;
+  let mut value = 0u64;
+  while at < end && bytes[at].is_ascii_digit() {
+    value = value * 10 + (bytes[at] - b'0') as u64;
+    at += 1;
+  }
+  if at == start {
+    return None;
+  }
+  Some((
+    if negative && value > 0 {
+      u64::MAX
+    } else {
+      value
+    },
+    at,
+  ))
 }
 
 /// The encoder delay and padding: the samples an encoder put before the
@@ -546,6 +604,24 @@ impl ReplayGain {
     } else {
       gains.any(|gain| gain.originator == Originator::Unset)
     }
+  }
+
+  /// Whether mpg123 raises a gain of it by 6 dB, written beside
+  /// `encoder`: a gain of the automatic originator beside a string it
+  /// takes for a LAME before 3.95 ([`Encoder::is_old_lame`];
+  /// `check_lame_tag`, `src/libmpg123/parse.c` 368–373 in mpg123 1.34.1).
+  pub(crate) fn raised_beside(&self, encoder: Encoder) -> bool {
+    encoder.is_old_lame()
+      && self
+        .track
+        .into_iter()
+        .chain(self.album)
+        .any(|gain| gain.originator == Originator::Automatic)
+  }
+
+  /// Whether it states a gain: the track's or the album's.
+  pub(crate) const fn has_gain(&self) -> bool {
+    self.track.is_some() || self.album.is_some()
   }
 }
 

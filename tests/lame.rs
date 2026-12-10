@@ -429,6 +429,48 @@ fn e1_lames_own_xing_frame_field_by_field() {
   assert_eq!(own.frames as usize, theirs.frames.len());
   assert_eq!(own.music_crc, crc16(&made));
   assert!(written[216..] == made[..] && finished.report().is_empty());
+
+  // LAME's `-p`, a CRC after every header: its tag frame holds the tag
+  // where it is without one, and is refused as LAME's own; its audio
+  // frames are taken.
+  for (what, sample_rate, channels, args) in [
+    (
+      "crc-stereo",
+      44_100,
+      2,
+      &["-p", "-b", "128", "--resample", "44.1"][..],
+    ),
+    (
+      "crc-mono",
+      44_100,
+      1,
+      &["-p", "-m", "m", "-b", "64", "--resample", "44.1"],
+    ),
+    (
+      "crc-lsf",
+      22_050,
+      2,
+      &["-p", "-b", "64", "--resample", "22.05"],
+    ),
+  ] {
+    let made = lame.encode(what, &wave(sample_rate, channels, 2), args);
+    let theirs = Parsed::read(&made);
+    let first = FrameHeader::parse(*theirs.frames[0].first_chunk().unwrap()).unwrap();
+    assert!(first.is_protected(), "{what}");
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    assert_eq!(
+      writer.frame(theirs.frames[0]).map(|_| ()),
+      Err(FrameRefusal::XingFrame {
+        signature: *b"Info"
+      }),
+      "{what}"
+    );
+    for frame in &theirs.frames[1..] {
+      writer
+        .frame(frame)
+        .unwrap_or_else(|refusal| panic!("{what}: {refusal}"));
+    }
+  }
 }
 
 /// **E2 — LAME's ID3v1 tag and this crate's, byte for byte.** The same
