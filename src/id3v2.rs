@@ -3930,9 +3930,8 @@ mod tests {
   fn landing<const N: usize>(tail: &[u8]) -> [u8; N] {
     assert_eq!(N, 3 * tail.len());
     let mut data = [0u8; N];
-    for pair in data[..2 * tail.len()].chunks_exact_mut(2) {
-      pair.copy_from_slice(&[0xFF, 0xE0]);
-    }
+    let (pairs, _) = data[..2 * tail.len()].as_chunks_mut::<2>();
+    pairs.fill([0xFF, 0xE0]);
     data[2 * tail.len()..].copy_from_slice(tail);
     data
   }
