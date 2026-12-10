@@ -4426,8 +4426,9 @@ mod tests {
   /// case aside, of a value it reads, an empty one and a list's first
   /// among them — not its last — of a tag it reads or the frames before a
   /// misread one's first zero, past a first of the other kind it reads no
-  /// value of; not a peak alone, nor a `TXXX` it lands on whose value it
-  /// cannot decode. mpg123: a gain or a peak of each kind, of a value not
+  /// value of, or of another key; not a peak alone, nor a `TXXX` of
+  /// another key, nor one it lands on whose value it cannot decode.
+  /// mpg123: a gain or a peak of each kind, of a value not
   /// empty, of a tag it does not skip.
   #[test]
   fn i15_the_gain_each_reader_takes_from_the_tag_is_found() {
@@ -4547,12 +4548,16 @@ mod tests {
     // it takes, the one after not; mpg123 neither, as it skips the tag.
     // Past a first `TXXX` of one kind of a value FFmpeg reads none of, the
     // other kind's it takes — the walk stops once both kinds are filed,
-    // not one (review 5's 40a).
+    // not one (review 5's 40a). A `TXXX` of another key it files under
+    // that key, whether it reads a value of it or not: no gain, and none
+    // in the gain's way.
     let gain = user("REPLAYGAIN_TRACK_GAIN", "-3");
     let zero = TextFrame::new(FrameId::TIT2, "ÿà");
     let track_past = user("REPLAYGAIN_TRACK_GAIN", "21475");
     let album = user("REPLAYGAIN_ALBUM_GAIN", "-3");
     let album_past = user("REPLAYGAIN_ALBUM_GAIN", "21475");
+    let other = user("mood", "-3");
+    let other_past = user("mood", "21475");
     for (text, ffmpeg) in [
       (&[gain, zero][..], true),
       (&[zero, gain], false),
@@ -4561,6 +4566,8 @@ mod tests {
       (&[gain, album_past, zero], true),
       (&[track_past, album_past, zero], false),
       (&[track_past, gain, zero], false),
+      (&[other, zero], false),
+      (&[other_past, gain, zero], true),
     ] {
       let tag = Id3v2::new()
         .with_version(v3)

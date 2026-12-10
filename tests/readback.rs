@@ -814,7 +814,9 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
   // The `TXXX` FFmpeg takes a gain of (review 5's 40): of a misread
   // version 2.3 tag, past a first of one kind of a value it reads none
   // of, the other kind's — the track's, or, of no track gain it reads,
-  // the album's, which its filter applies then; of a version 2.4 list,
+  // the album's, which its filter applies then — and none of another
+  // key, of a value it reads or not, past which it takes the gain's;
+  // of a version 2.4 list,
   // the first value, not the last; of a UTF-16 `TXXX` it lands on at a
   // picture's tail, read short by the zeros its byte order marks take,
   // none where it decodes no value — a byte order mark of neither order,
@@ -829,6 +831,8 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     past("REPLAYGAIN_ALBUM_GAIN"),
     zeroed,
   ];
+  let other = [TextFrame::user("MOOD", "-12.00 dB"), zeroed];
+  let past_other = [past("MOOD"), gain, zeroed];
   let first = ["-12.00 dB", "-21474.83648"];
   let first = [TextFrame::user_list("REPLAYGAIN_TRACK_GAIN", &first)];
   let last = ["-21474.83648", "-12.00 dB"];
@@ -877,6 +881,18 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       "past both",
       v3.with_text(&past_both),
       Heard::Six,
+      Heard::Six,
+    ),
+    (
+      "another key's",
+      v3.with_text(&other),
+      Heard::Six,
+      Heard::Six,
+    ),
+    (
+      "past another key's",
+      v3.with_text(&past_other),
+      Heard::Twelve,
       Heard::Six,
     ),
     (
