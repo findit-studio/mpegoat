@@ -348,8 +348,12 @@ fn ffmpeg_gained(corpus: &Corpus, file: &Path) -> Vec<u8> {
 /// track's gain both, and nothing raised, an album's FFmpeg, and the
 /// Xing frame's track gain raised. Of an unsynchronised version 2.3 tag
 /// mpg123 takes none, as it skips the tag, and FFmpeg the one before the
-/// first zero, not after; of version 2.4, both. The tag's gain with none
-/// in the Xing frame both apply, and nothing is reported. The peak beside
+/// first zero, not after; of version 2.4, both. FFmpeg's, of a misread
+/// tag, past a first of one kind of a value it reads none of, the other
+/// kind's; of a list, the first value, not the last; of a UTF-16 `TXXX`
+/// it lands on at a picture's tail, none of a value it cannot decode. The
+/// tag's gain with none in the Xing frame both apply, and nothing is
+/// reported. The peak beside
 /// a gain FFmpeg reads, and keeps +10 dB to +6 by a peak of one half, and
 /// mpg123 does not: reported to mpg123. Of a peak beside no gain FFmpeg
 /// reads no replay gain at all — its filter's 10 dB more not applied, as
@@ -807,6 +811,136 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       "{what}: mpg123"
     );
   }
+  // The `TXXX` FFmpeg takes a gain of (review 5's 40): of a misread
+  // version 2.3 tag, past a first of one kind of a value it reads none
+  // of, the other kind's — the track's, or, of no track gain it reads,
+  // the album's, which its filter applies then; of a version 2.4 list,
+  // the first value, not the last; of a UTF-16 `TXXX` it lands on at a
+  // picture's tail, read short by the zeros its byte order marks take,
+  // none where it decodes no value — a byte order mark of neither order,
+  // or too short for one — and the value where it does. mpg123 skips each
+  // version 2.3 tag, and of a list takes the first value.
+  let past = |key| TextFrame::user(key, "21475");
+  let album = TextFrame::user("REPLAYGAIN_ALBUM_GAIN", "-12.00 dB");
+  let past_track = [past("REPLAYGAIN_TRACK_GAIN"), album, zeroed];
+  let past_album = [past("REPLAYGAIN_ALBUM_GAIN"), gain, zeroed];
+  let past_both = [
+    past("REPLAYGAIN_TRACK_GAIN"),
+    past("REPLAYGAIN_ALBUM_GAIN"),
+    zeroed,
+  ];
+  let first = ["-12.00 dB", "-21474.83648"];
+  let first = [TextFrame::user_list("REPLAYGAIN_TRACK_GAIN", &first)];
+  let last = ["-21474.83648", "-12.00 dB"];
+  let last = [TextFrame::user_list("REPLAYGAIN_TRACK_GAIN", &last)];
+  // A UTF-16 `TXXX` of `REPLAYGAIN_TRACK_GAIN`, of the value's bytes as
+  // they are, at the tail of a picture of as many `FF E0` pairs as it has
+  // bytes, where FFmpeg lands.
+  let landing = |value: &[u8]| {
+    let mut content = vec![1, 0xFF, 0xFE];
+    for unit in "REPLAYGAIN_TRACK_GAIN".encode_utf16() {
+      content.extend_from_slice(&unit.to_le_bytes());
+    }
+    content.extend_from_slice(&[0, 0]);
+    content.extend_from_slice(value);
+    let mut tail = b"TXXX".to_vec();
+    tail.extend_from_slice(&u32::try_from(content.len()).unwrap().to_be_bytes());
+    tail.extend_from_slice(&[0, 0]);
+    tail.extend_from_slice(&content);
+    let mut data = [0xFF, 0xE0].repeat(tail.len());
+    data.extend_from_slice(&tail);
+    data
+  };
+  let unknown = landing(&[0xAA, 0xAA, b'-', 0, b'1', 0, b'2', 0]);
+  let unknown = [Picture::new("image/png", &unknown)];
+  let short = landing(b"AA");
+  let short = [Picture::new("image/png", &short)];
+  let decoded = landing(&[0xFF, 0xFE, b'-', 0, b'1', 0, b'2', 0, b' ', 0]);
+  let decoded = [Picture::new("image/png", &decoded)];
+  let v3 = Id3v2::new()
+    .with_version(Id3v2Version::V3)
+    .with_unsynchronisation(true);
+  for (what, tag, by_ffmpeg, by_mpg123) in [
+    (
+      "past the track's",
+      v3.with_text(&past_track),
+      Heard::Twelve,
+      Heard::Six,
+    ),
+    (
+      "past the album's",
+      v3.with_text(&past_album),
+      Heard::Twelve,
+      Heard::Six,
+    ),
+    (
+      "past both",
+      v3.with_text(&past_both),
+      Heard::Six,
+      Heard::Six,
+    ),
+    (
+      "a list's first",
+      Id3v2::new().with_text(&first),
+      Heard::Twelve,
+      Heard::Twelve,
+    ),
+    (
+      "a list's last",
+      Id3v2::new().with_text(&last),
+      Heard::Six,
+      Heard::Silent,
+    ),
+    (
+      "of no known order",
+      v3.with_pictures(&unknown),
+      Heard::Six,
+      Heard::Six,
+    ),
+    (
+      "too short",
+      v3.with_pictures(&short),
+      Heard::Six,
+      Heard::Six,
+    ),
+    (
+      "decoded",
+      v3.with_pictures(&decoded),
+      Heard::Twelve,
+      Heard::Six,
+    ),
+  ] {
+    let (file, report) = gained(
+      &corpus,
+      &frames,
+      "filed.mp3",
+      &lamed.with_id3v2(tag),
+      track(Originator::Automatic),
+    );
+    assert_eq!(
+      report.contains(&overridden(ffmpeg)),
+      by_ffmpeg != Heard::Six,
+      "{what}: {report:?}"
+    );
+    assert_eq!(
+      report.contains(&overridden(mpg123)),
+      by_mpg123 != Heard::Six,
+      "{what}: {report:?}"
+    );
+    let pcm = ffmpeg_gained(&corpus, &file);
+    assert_eq!(
+      heard(&pcm, &twelve.0, &six.0, &zero, what),
+      by_ffmpeg,
+      "{what}: FFmpeg"
+    );
+    let pcm = corpus.mpg123(&["--rva-mix"], &file);
+    assert_eq!(
+      heard(&pcm, &twelve.1, &six.1, &plain, what),
+      by_mpg123,
+      "{what}: mpg123"
+    );
+  }
+
   // The tag's gain and none in the Xing frame: nothing in its place, and
   // both readers apply the tag's.
   let alone = [gain];

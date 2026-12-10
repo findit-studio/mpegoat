@@ -4272,7 +4272,11 @@ mod tests {
   /// of a picture whose last bytes FFmpeg reads as frames, a header of
   /// no size — which it passes — and a title gives the title, and a
   /// header that opens with a zero — taken for the padding, where it
-  /// stops — and a title gives none.
+  /// stops — and a title gives none. A first frame whose size the scheme
+  /// puts zeros into, `00 FF FF EC` or `EB`, below 16 MiB: FFmpeg reads
+  /// the size's last byte as flags, encrypted and compressed or
+  /// compressed with a data length indicator, and passes the frame — no
+  /// text, so it reads the ID3v1 tag (review 5's 38).
   #[test]
   fn i12_text_ffmpeg_takes_from_a_tag_it_misreads() {
     let picture = [Picture::new("image/png", &[0xFF, 0xE0, 1, 2])];
@@ -4323,6 +4327,20 @@ mod tests {
       let tag = v3(Id3v2::new().with_pictures(&landed));
       assert!(tag.unsync_misread(), "{}", tail.escape_ascii());
       assert_eq!(tag.gives_text(), gives, "{}", tail.escape_ascii());
+    }
+    // A title of the size `00 FF FF EC`, and one of `00 FF FF EB`, both
+    // below 16 MiB: written `00 FF 00 FF 00 EC`, which FFmpeg reads as the
+    // size `0x00FF00FF` and the flags `0x00EC`, and passes the frame, to
+    // land in its text at a size past the tag's. 16 MiB a frame: too slow
+    // under Miri, where the walk is the one the rows above take.
+    if !cfg!(miri) {
+      let text = "x".repeat(0x00FF_FFEC - 1);
+      for len in [text.len(), text.len() - 1] {
+        let title = [TextFrame::new(FrameId::TIT2, &text[..len])];
+        let tag = v3(Id3v2::new().with_text(&title));
+        assert!(tag.unsync_misread(), "{len}");
+        assert!(!tag.gives_text(), "{len}");
+      }
     }
   }
 
@@ -4406,14 +4424,20 @@ mod tests {
   /// **I15 — the replay gain each reader takes from the tag is found.**
   /// FFmpeg: the first `TXXX` of `REPLAYGAIN_TRACK_GAIN` or `_ALBUM_GAIN`,
   /// case aside, of a value it reads, an empty one and a list's first
-  /// among them, of a tag it reads or the frames before a misread one's
-  /// first zero; not a peak alone. mpg123: a gain or a peak of each kind,
-  /// of a value not empty, of a tag it does not skip.
+  /// among them — not its last — of a tag it reads or the frames before a
+  /// misread one's first zero, past a first of the other kind it reads no
+  /// value of; not a peak alone, nor a `TXXX` it lands on whose value it
+  /// cannot decode. mpg123: a gain or a peak of each kind, of a value not
+  /// empty, of a tag it does not skip.
   #[test]
   fn i15_the_gain_each_reader_takes_from_the_tag_is_found() {
     let user = TextFrame::user;
     let (v3, v4) = (Id3v2Version::V3, Id3v2Version::V4);
     let late = ["", "-3"];
+    // FFmpeg reads a list's first value alone: of these, the gain, and no
+    // gain (review 5's 40b).
+    let first = ["-3", "21475"];
+    let last = ["21475", "-3"];
     for (version, text, ffmpeg, mpg123) in [
       (v4, &[user("mood", "-3")][..], false, [false; 2]),
       (
@@ -4486,6 +4510,18 @@ mod tests {
         true,
         [true, false],
       ),
+      (
+        v4,
+        &[TextFrame::user_list("REPLAYGAIN_TRACK_GAIN", &first)],
+        true,
+        [true, false],
+      ),
+      (
+        v4,
+        &[TextFrame::user_list("REPLAYGAIN_TRACK_GAIN", &last)],
+        false,
+        [true, false],
+      ),
     ] {
       let tag = Id3v2::new().with_version(version).with_text(text);
       assert_eq!(
@@ -4509,9 +4545,23 @@ mod tests {
     }
     // A version 2.3 tag FFmpeg misreads: the gain before the first zero
     // it takes, the one after not; mpg123 neither, as it skips the tag.
+    // Past a first `TXXX` of one kind of a value FFmpeg reads none of, the
+    // other kind's it takes — the walk stops once both kinds are filed,
+    // not one (review 5's 40a).
     let gain = user("REPLAYGAIN_TRACK_GAIN", "-3");
     let zero = TextFrame::new(FrameId::TIT2, "ÿà");
-    for (text, ffmpeg) in [(&[gain, zero], true), (&[zero, gain], false)] {
+    let track_past = user("REPLAYGAIN_TRACK_GAIN", "21475");
+    let album = user("REPLAYGAIN_ALBUM_GAIN", "-3");
+    let album_past = user("REPLAYGAIN_ALBUM_GAIN", "21475");
+    for (text, ffmpeg) in [
+      (&[gain, zero][..], true),
+      (&[zero, gain], false),
+      (&[album_past, gain, zero], true),
+      (&[track_past, album, zero], true),
+      (&[gain, album_past, zero], true),
+      (&[track_past, album_past, zero], false),
+      (&[track_past, gain, zero], false),
+    ] {
       let tag = Id3v2::new()
         .with_version(v3)
         .with_unsynchronisation(true)
@@ -4559,6 +4609,43 @@ mod tests {
         landed.escape_ascii()
       );
     }
+    // A UTF-16 `TXXX` it lands on, read short by the zeros its byte order
+    // marks take: of a value of no byte order mark FFmpeg knows, or too
+    // short for one, it decodes no value, skips the frame, and takes no
+    // gain; of one it decodes, it takes it (review 5's 40c).
+    for (value, ffmpeg) in [
+      (&[0xAA, 0xAA, b'-', 0, b'3', 0][..], false),
+      (b"AA", false),
+      (&[0xFF, 0xFE, b'-', 0, b'3', 0, b' ', 0], true),
+    ] {
+      let tail = utf16_gain(value);
+      let mut data: Vec<u8> = [0xFF, 0xE0].repeat(tail.len());
+      data.extend_from_slice(&tail);
+      let pictures = [Picture::new("image/png", &data)];
+      let tag = Id3v2::new()
+        .with_version(v3)
+        .with_unsynchronisation(true)
+        .with_pictures(&pictures);
+      assert!(tag.unsync_misread());
+      assert_eq!(tag.replay_gain().ffmpeg, ffmpeg, "{}", value.escape_ascii());
+    }
+  }
+
+  /// A `TXXX` of UTF-16, its description `REPLAYGAIN_TRACK_GAIN` of a
+  /// little-endian byte order mark, and its value `value`'s bytes as they
+  /// are.
+  fn utf16_gain(value: &[u8]) -> Vec<u8> {
+    let mut content = vec![1, 0xFF, 0xFE];
+    for unit in "REPLAYGAIN_TRACK_GAIN".encode_utf16() {
+      content.extend_from_slice(&unit.to_le_bytes());
+    }
+    content.extend_from_slice(&[0, 0]);
+    content.extend_from_slice(value);
+    let mut frame = b"TXXX".to_vec();
+    frame.extend_from_slice(&(content.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&content);
+    frame
   }
 
   /// **I16 — the first chapter FFmpeg titles with its element identifier
