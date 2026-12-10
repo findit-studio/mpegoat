@@ -351,7 +351,12 @@ fn ffmpeg_gained(corpus: &Corpus, file: &Path) -> Vec<u8> {
 /// first zero, not after; of version 2.4, both. FFmpeg's, of a misread
 /// tag, past a first of one kind of a value it reads none of, the other
 /// kind's; of a list, the first value, not the last; of a UTF-16 `TXXX`
-/// it lands on at a picture's tail, none of a value it cannot decode. The
+/// it lands on at a picture's tail, none of a value it cannot decode.
+/// mpg123's, of a version 2.3 string that opens with U+FEFF or U+FFFE,
+/// without the character, which it takes for a byte order mark: a key
+/// of U+FEFF first, and one written byte-swapped behind U+FFFE, it
+/// takes, and FFmpeg not; a peak of U+FEFF alone neither; a value of
+/// U+FEFF first both, FFmpeg at 0 dB. The
 /// tag's gain with none in the Xing frame both apply, and nothing is
 /// reported. The peak beside
 /// a gain FFmpeg reads, and keeps +10 dB to +6 by a peak of one half, and
@@ -864,6 +869,36 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
   let v3 = Id3v2::new()
     .with_version(Id3v2Version::V3)
     .with_unsynchronisation(true);
+  // Of a version 2.3 tag mpg123 reads, a string of UTF-16 that opens with
+  // U+FEFF or U+FFFE, which libmpg123 takes for a byte order mark (review
+  // 6's 41): it judges the gain without it — a key of U+FEFF first it
+  // takes, a peak of U+FEFF alone not, and after U+FFFE it reads the rest
+  // with its bytes swapped, so a key written swapped it takes too. FFmpeg
+  // reads the character as written: no key, and of a value it opens no
+  // number, 0 dB.
+  let v3_read = Id3v2::new().with_version(Id3v2Version::V3);
+  let marked_key = [TextFrame::user(
+    "\u{FEFF}REPLAYGAIN_TRACK_GAIN",
+    "-12.00 dB",
+  )];
+  let marked_peak = [TextFrame::user("REPLAYGAIN_TRACK_PEAK", "\u{FEFF}")];
+  let marked_gain = [TextFrame::user(
+    "REPLAYGAIN_TRACK_GAIN",
+    "\u{FEFF}-12.00 dB",
+  )];
+  let swapped: String = core::iter::once('\u{FFFE}')
+    .chain(
+      "REPLAYGAIN_TRACK_GAIN"
+        .chars()
+        .map(|char| char::from_u32(u32::from(char) << 8).expect("a character")),
+    )
+    .collect();
+  let swapped_key = [TextFrame::user(&swapped, "-12.00 dB")];
+  // Past ASCII elsewhere: UTF-16 all the same, and read as written.
+  let snow = [TextFrame::user(
+    "REPLAYGAIN_TRACK_GAIN",
+    "-12.00 dB \u{2603}",
+  )];
   for (what, tag, by_ffmpeg, by_mpg123) in [
     (
       "past the track's",
@@ -924,6 +959,36 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       v3.with_pictures(&decoded),
       Heard::Twelve,
       Heard::Six,
+    ),
+    (
+      "a key of U+FEFF first",
+      v3_read.with_text(&marked_key),
+      Heard::Six,
+      Heard::Twelve,
+    ),
+    (
+      "a peak of U+FEFF alone",
+      v3_read.with_text(&marked_peak),
+      Heard::Six,
+      Heard::Six,
+    ),
+    (
+      "a gain of U+FEFF first",
+      v3_read.with_text(&marked_gain),
+      Heard::Zero,
+      Heard::Twelve,
+    ),
+    (
+      "a key swapped behind U+FFFE",
+      v3_read.with_text(&swapped_key),
+      Heard::Six,
+      Heard::Twelve,
+    ),
+    (
+      "a gain past ASCII after it",
+      v3_read.with_text(&snow),
+      Heard::Twelve,
+      Heard::Twelve,
     ),
   ] {
     let (file, report) = gained(
@@ -1971,7 +2036,12 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
 /// skips, of version 2.3 and written unsynchronised, it hands over no
 /// text, and the tag is named skipped; of version 2.4 written so, the
 /// text given. Text past ASCII — UTF-8 of version 2.4, UTF-16 of 2.3, a
-/// `TXXX`'s too — it hands over as given, of a list every value.
+/// `TXXX`'s too — it hands over as given, of a list every value. A string
+/// of version 2.3 that opens with U+FEFF or U+FFFE — a value, a `TXXX`'s
+/// description, a picture's description — it hands over without the
+/// character, which it takes for a byte order mark, and the report names
+/// the first frame of one: exactly the first it hands over otherwise,
+/// and of a tag it skips none; of version 2.4 each as given.
 #[test]
 #[ignore = "requires mpg123-tags (ci/tools.sh)"]
 fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
@@ -2255,6 +2325,148 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
       "{title}"
     );
   }
+
+  // Strings that open with U+FEFF or U+FFFE (review 6's 41). Of version
+  // 2.3, UTF-16 behind the writer's byte order mark, the library takes
+  // each such character a string opens with for a byte order mark: it
+  // hands the string over without it, and after U+FFFE the rest read
+  // with its bytes swapped; the report names the first frame — of the
+  // text frames, then of the pictures — of a string not handed over as
+  // given, and nothing else. Of version 2.4, UTF-8, every string as
+  // given, and the report names none. A text frame's value, a `TXXX`'s
+  // description and its value, a picture's description; the character
+  // later in the string, or another past ASCII first, as given.
+  let data: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+    .iter()
+    .copied()
+    .chain(0..=0xFF)
+    .collect();
+  // What an application reads of a string the library holds with the
+  // terminator the frame gave it: a C string.
+  let c_string = |bytes: &[u8]| {
+    let end = bytes.iter().position(|&byte| byte == 0);
+    bytes[..end.unwrap_or(bytes.len())].to_vec()
+  };
+  type Frame = (&'static [u8; 4], Option<&'static str>, &'static str);
+  let cases: [(&[Frame], &[&str], Option<&str>); 14] = [
+    (&[(b"TIT2", None, "\u{FEFF}abc")], &[], Some("abc")),
+    (&[(b"TIT2", None, "\u{FEFF}")], &[], Some("")),
+    (&[(b"TIT2", None, "\u{FEFF}\u{FEFF}x")], &[], Some("x")),
+    (&[(b"TIT2", None, "\u{FFFE}abc")], &[], Some("愀戀挀")),
+    (&[(b"TIT2", None, "\u{FFFE}\u{FEFF}x")], &[], Some("x")),
+    (
+      &[(b"TIT2", None, "\u{FFFE}\u{D8}\u{DC}")],
+      &[],
+      Some("\u{10000}"),
+    ),
+    (&[(b"TIT2", None, "a\u{FEFF}bc")], &[], None),
+    (&[(b"TIT2", None, "☃abc")], &[], None),
+    (&[(b"TXXX", Some("\u{FEFF}Stimmung"), "x")], &[], None),
+    (&[(b"TXXX", Some("Stimmung"), "\u{FEFF}x")], &[], None),
+    (&[(b"TIT2", None, "☃")], &["\u{FEFF}cover"], None),
+    (&[(b"TIT2", None, "☃")], &["cover ☃", "\u{FEFF}back"], None),
+    (
+      &[
+        (b"TIT2", None, "☃"),
+        (b"TPE1", None, "\u{FEFF}b"),
+        (b"TALB", None, "\u{FFFE}c"),
+      ],
+      &["\u{FEFF}cover"],
+      None,
+    ),
+    (&[(b"TIT2", None, "x")], &["cover ☃"], None),
+  ];
+  for (given, descriptions, title) in cases {
+    let text: Vec<TextFrame<'_>> = given
+      .iter()
+      .map(|&(id, description, value)| match description {
+        Some(description) => TextFrame::user(description, value),
+        None => new(id, value),
+      })
+      .collect();
+    let pictures: Vec<Picture<'_>> = descriptions
+      .iter()
+      .map(|description| Picture::new("image/png", &data).with_description(description))
+      .collect();
+    for version in [v3, v4] {
+      let what = format!("{version:?} {given:?} {descriptions:?}");
+      let tag = Id3v2::new()
+        .with_version(version)
+        .with_text(&text)
+        .with_pictures(&pictures);
+      let (stream, finished) = write(
+        &Options::new(Layer::III).with_id3v2(tag),
+        frames.iter().map(Vec::as_slice),
+        |_| {},
+      );
+      let read = corpus.mpg123_tags(&corpus.put("b9-mark.mp3", &stream));
+      let v2 = read.v2.as_ref().expect("the tag");
+      // The first frame of a string not handed over as given.
+      let mut differs = None;
+      let mut extras = v2.extra.iter();
+      for (index, &(id, description, value)) in given.iter().enumerate() {
+        let as_given = match description {
+          Some(description) => {
+            let (held, text) = extras.next().expect("the TXXX");
+            c_string(held) == description.as_bytes() && text == value.as_bytes()
+          }
+          None => held(&read, id).as_deref() == Some(value.as_bytes()),
+        };
+        if !as_given {
+          differs = differs.or(Some(Place::Text(index)));
+        }
+      }
+      assert_eq!(v2.pictures.len(), descriptions.len(), "{what}");
+      for (index, (held, description)) in v2.pictures.iter().zip(descriptions).enumerate() {
+        assert_eq!(held.kind, 0, "{what}");
+        assert_eq!(c_string(&held.mime_type), b"image/png", "{what}");
+        assert_eq!(held.data, data, "{what}");
+        if c_string(&held.description) != description.as_bytes() {
+          differs = differs.or(Some(Place::Picture(index)));
+        }
+      }
+      if version == v4 {
+        assert_eq!(differs, None, "{what}");
+      } else if let Some(title) = title {
+        // What the library hands over in its place.
+        assert_eq!(
+          held(&read, b"TIT2").as_deref(),
+          Some(title.as_bytes()),
+          "{what}"
+        );
+      }
+      let report = finished.report().uncarried();
+      assert_eq!(
+        report,
+        differs
+          .map(|at| Uncarried::Id3v2ByteOrderMark { at })
+          .as_slice(),
+        "{what}"
+      );
+    }
+  }
+  // A version 2.3 tag the library skips: none of it handed over, and only
+  // the skipping named, not the string it would have misread.
+  let text = [new(b"TIT2", "\u{FEFF}ÿà")];
+  let tag = Id3v2::new()
+    .with_version(v3)
+    .with_unsynchronisation(true)
+    .with_text(&text);
+  let (stream, finished) = write(
+    &Options::new(Layer::III).with_id3v2(tag),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
+  let read = corpus.mpg123_tags(&corpus.put("b9-mark-skipped.mp3", &stream));
+  assert!(none(&read), "{read:?}");
+  let report = finished.report().uncarried();
+  assert!(report.contains(&Uncarried::Id3v2Skipped), "{report:?}");
+  assert!(
+    !report
+      .iter()
+      .any(|line| matches!(line, Uncarried::Id3v2ByteOrderMark { .. })),
+    "{report:?}"
+  );
 }
 
 /// **B8 — beside a version 2.3 tag FFmpeg misreads, the ID3v1 tag is

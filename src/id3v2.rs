@@ -145,6 +145,14 @@
 //! no text from the tag — of the tag's own frames, not its chapters' — it
 //! reads the ID3v1 tag, and what it reads otherwise there is reported
 //! too ([`Uncarried::Id3v1Misread`](crate::Uncarried::Id3v1Misread)).
+//!
+//! libmpg123 hands an application the tag's strings as written, but a
+//! version 2.3 tag written with unsynchronisation, which it skips
+//! ([`Uncarried::Id3v2Skipped`](crate::Uncarried::Id3v2Skipped)), and a
+//! version 2.3 string that opens with U+FEFF or U+FFFE: written as the
+//! format has it, behind the UTF-16 byte order mark, the character's
+//! bytes are a byte order mark's too, and libmpg123 drops them
+//! ([`Uncarried::Id3v2ByteOrderMark`](crate::Uncarried::Id3v2ByteOrderMark)).
 
 use core::fmt;
 
@@ -157,7 +165,10 @@ pub enum Id3v2Version {
   ///
   /// Its unsynchronisation is of the whole tag, which FFmpeg's reader
   /// misreads wherever it put a zero into a frame
-  /// ([`Id3v2::with_unsynchronisation`]).
+  /// ([`Id3v2::with_unsynchronisation`]). A string that opens with
+  /// U+FEFF or U+FFFE libmpg123 takes that character of for a byte order
+  /// mark, and hands over without it
+  /// ([`Uncarried::Id3v2ByteOrderMark`](crate::Uncarried::Id3v2ByteOrderMark)).
   V3,
   /// ID3v2.4: synchsafe frame sizes, UTF-8 text. FFmpeg's default
   /// (`id3v2_version`, `mp3enc.c` 511–512).
@@ -962,7 +973,9 @@ impl<'a> Id3v2<'a> {
   /// chapter's frame of 128 bytes or more, a chapter of no title — each
   /// kind at its first frame, of the tag's and then its chapters', as
   /// FFmpeg reads a chapter's frames as it reads the tag's (`read_ttag`,
-  /// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1).
+  /// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1). And what libmpg123
+  /// hands over otherwise: a version 2.3 string opening with a character
+  /// it takes for a byte order mark ([`Self::byte_order_mark`]).
   pub(crate) fn misread(&self, report: &mut Report) {
     let (mut empty, mut unread, mut genre) = (None, None, None);
     let chapters = self
@@ -1044,6 +1057,40 @@ impl<'a> Id3v2<'a> {
     if let Some(chapter) = self.untitled_chapter() {
       report.push(Uncarried::Id3v2ChapterUntitled { chapter });
     }
+    if let Some(at) = self.byte_order_mark() {
+      report.push(Uncarried::Id3v2ByteOrderMark { at });
+    }
+  }
+
+  /// The first frame of a string libmpg123 hands over otherwise than
+  /// written, as it takes the character the string opens with for a byte
+  /// order mark: of a version 2.3 tag it reads ([`Self::unsync_skipped`]),
+  /// a text frame of a value or a `TXXX` description that opens with
+  /// U+FEFF or U+FFFE, or else a picture of such a description. Version
+  /// 2.3 holds ISO-8859-1, which has neither character, and UTF-16 behind
+  /// a byte order mark: the writer's is little-endian, `FF FE`, and the
+  /// character after it is written `FF FE` or `FE FF`, a byte order mark's
+  /// bytes again. libmpg123 skips each such pair a string opens with
+  /// ([`mpg123_text`]), so hands over the string without the character,
+  /// and every other string as written. It reads no chapter. Version 2.4
+  /// is written in UTF-8, which it hands over as written.
+  fn byte_order_mark(&self) -> Option<Place> {
+    if self.version != Id3v2Version::V3 || self.unsync_skipped() {
+      return None;
+    }
+    let marked = |string: &str| string.starts_with(['\u{FEFF}', '\u{FFFE}']);
+    self
+      .text
+      .iter()
+      .position(|frame| frame.strings().any(marked))
+      .map(Place::Text)
+      .or_else(|| {
+        self
+          .pictures
+          .iter()
+          .position(|picture| marked(picture.description))
+          .map(Place::Picture)
+      })
   }
 
   /// The first chapter FFmpeg titles with its element identifier, of
@@ -1145,7 +1192,10 @@ impl<'a> Id3v2<'a> {
   /// value not empty (`process_extra`, `src/libmpg123/id3.c` 750–801 in
   /// mpg123 1.34.1): of a list, of a value not empty, as mpg123 reads past
   /// the empty ones a list opens with (`INT123_id3_to_utf8`, 395–408).
-  /// None of a tag mpg123 skips ([`Self::unsync_skipped`]).
+  /// The description and the value as libmpg123 converts them
+  /// ([`mpg123_text`]): of version 2.3's UTF-16, without the characters
+  /// it takes for byte order marks ([`Self::byte_order_mark`]). None of a
+  /// tag mpg123 skips ([`Self::unsync_skipped`]).
   fn mpg123_takes_gain(&self) -> [bool; 2] {
     if self.unsync_skipped() {
       return [false; 2];
@@ -1156,10 +1206,15 @@ impl<'a> Id3v2<'a> {
     ]
     .map(|keys| {
       self.text.iter().any(|frame| {
-        frame
-          .description
-          .is_some_and(|description| keys.iter().any(|key| description.eq_ignore_ascii_case(key)))
-          && frame.values().iter().any(|value| !value.is_empty())
+        let utf16 = Encoding::of(self.version, frame.strings()) == Encoding::Utf16;
+        frame.description.is_some_and(|description| {
+          keys
+            .iter()
+            .any(|key| mpg123_names(mpg123_text(description, utf16), key))
+        }) && frame
+          .values()
+          .iter()
+          .any(|value| mpg123_text(value, utf16).next().is_some())
       })
     })
   }
@@ -1893,6 +1948,61 @@ impl GainText {
 /// FFmpeg, taking it for 32 plain bits, reads as more than it is
 /// (`read_chapter`, `libavformat/id3v2.c` 737–741 in FFmpeg 9.0.1).
 const CHAPTER_FRAME_PLAIN: u64 = 128;
+
+/// The code points libmpg123 hands an application of `string`, written
+/// in UTF-16 behind the writer's little-endian byte order mark where
+/// `utf16`, else as its own bytes — ISO-8859-1 within ASCII, or UTF-8 —
+/// which it hands over as they are. Of UTF-16 (`convert_utf16bom`,
+/// `src/libmpg123/id3.c` 1532–1615 in mpg123 1.34.1), as it converts the
+/// text to UTF-8 unless the application asks for it plain
+/// (`MPG123_PLAIN_ID3TEXT`), and always where it judges a replay gain:
+/// - It takes every unit the string opens with that reads as a byte
+///   order mark — U+FEFF, the writer's own `FF FE`, and U+FFFE, `FE FF` —
+///   for one, the last setting the byte order (`check_bom`, 1508–1529).
+/// - It reads the rest in that order: after U+FFFE, each unit's bytes
+///   swapped.
+/// - A lead surrogate and the trail after it make a character; a lead
+///   surrogate of no trail ends the text, and a lone trail it hands over
+///   as a code point of its own.
+///
+/// Allocates nothing.
+fn mpg123_text(string: &str, utf16: bool) -> impl Iterator<Item = u32> + '_ {
+  let mut units = string.encode_utf16().peekable();
+  let mut swapped = false;
+  while let Some(&unit) = units.peek().filter(|_| utf16) {
+    match unit {
+      0xFEFF => swapped = false,
+      0xFFFE => swapped = true,
+      _ => break,
+    }
+    units.next();
+  }
+  let mut units = units.map(move |unit| if swapped { unit.swap_bytes() } else { unit });
+  core::iter::from_fn(move || {
+    let unit = units.next()?;
+    if unit & 0xFC00 != 0xD800 {
+      return Some(u32::from(unit));
+    }
+    units
+      .next()
+      .filter(|trail| trail & 0xFC00 == 0xDC00)
+      .map(|trail| 0x10000 + ((u32::from(unit) & 0x3FF) << 10) + (u32::from(trail) & 0x3FF))
+  })
+  .fuse()
+}
+
+/// Whether libmpg123 takes the description `description`, as
+/// [`mpg123_text`] hands it over, for the key `key`: the same, ASCII's
+/// case aside (`strcasecmp` of its UTF-8, `process_extra`,
+/// `src/libmpg123/id3.c` 750–801 in mpg123 1.34.1). A character past
+/// ASCII is bytes past it, which match no key's.
+fn mpg123_names(mut description: impl Iterator<Item = u32>, key: &str) -> bool {
+  key.bytes().all(|byte| {
+    description
+      .next()
+      .is_some_and(|point| u8::try_from(point).is_ok_and(|point| point.eq_ignore_ascii_case(&byte)))
+  }) && description.next().is_none()
+}
 
 /// Whether FFmpeg files the text frame `frame` among its metadata: a
 /// `TXXX`, or a frame of a first value (`read_ttag`,
@@ -4429,7 +4539,10 @@ mod tests {
   /// value of, or of another key; not a peak alone, nor a `TXXX` of
   /// another key, nor one it lands on whose value it cannot decode.
   /// mpg123: a gain or a peak of each kind, of a value not
-  /// empty, of a tag it does not skip.
+  /// empty, of a tag it does not skip — the description and the value as
+  /// libmpg123 converts them, of version 2.3's UTF-16 without the
+  /// characters a string opens with that it takes for byte order marks,
+  /// the rest swapped after U+FFFE.
   #[test]
   fn i15_the_gain_each_reader_takes_from_the_tag_is_found() {
     let user = TextFrame::user;
@@ -4542,6 +4655,83 @@ mod tests {
           mpg123: if skipped { [false; 2] } else { mpg123 },
         },
         "{version:?} {text:?}, unsynchronised"
+      );
+    }
+    // Of version 2.3's UTF-16, mpg123 judges a description and a value as
+    // libmpg123 converts them, without the characters a string opens with
+    // that it takes for byte order marks, the rest swapped after U+FFFE
+    // (review 6's 41); FFmpeg reads them as written. Version 2.4's UTF-8
+    // both read as written.
+    let swapped: String = core::iter::once('\u{FFFE}')
+      .chain(
+        "REPLAYGAIN_TRACK_GAIN"
+          .chars()
+          .map(|char| char::from_u32(u32::from(char) << 8).unwrap()),
+      )
+      .collect();
+    for (version, text, ffmpeg, mpg123) in [
+      (
+        v3,
+        user("\u{FEFF}REPLAYGAIN_TRACK_GAIN", "-3"),
+        false,
+        [true, false],
+      ),
+      (
+        v4,
+        user("\u{FEFF}REPLAYGAIN_TRACK_GAIN", "-3"),
+        false,
+        [false; 2],
+      ),
+      (
+        v3,
+        user("\u{FEFF}\u{FEFF}replaygain_album_peak", "0.5"),
+        false,
+        [false, true],
+      ),
+      (v3, user(&swapped, "-3"), false, [true, false]),
+      (
+        v3,
+        user("\u{FFFE}REPLAYGAIN_TRACK_GAIN", "-3"),
+        false,
+        [false; 2],
+      ),
+      (
+        v3,
+        user("REPLAYGAIN_TRACK_GAIN\u{FEFF}", "-3"),
+        false,
+        [false; 2],
+      ),
+      (
+        v3,
+        user("REPLAYGAIN_TRACK_PEAK", "\u{FEFF}"),
+        false,
+        [false; 2],
+      ),
+      (
+        v4,
+        user("REPLAYGAIN_TRACK_PEAK", "\u{FEFF}"),
+        false,
+        [true, false],
+      ),
+      (
+        v3,
+        user("REPLAYGAIN_TRACK_GAIN", "\u{FEFF}\u{FFFE}"),
+        true,
+        [false; 2],
+      ),
+      (
+        v3,
+        user("REPLAYGAIN_TRACK_GAIN", "\u{FEFF}-3"),
+        true,
+        [true, false],
+      ),
+    ] {
+      let text = [text];
+      let tag = Id3v2::new().with_version(version).with_text(&text);
+      assert_eq!(
+        tag.replay_gain(),
+        TagGain { ffmpeg, mpg123 },
+        "{version:?} {text:?}"
       );
     }
     // A version 2.3 tag FFmpeg misreads: the gain before the first zero
@@ -4710,6 +4900,120 @@ mod tests {
       assert_eq!(tag.first_zero(), Some(1), "{tag:?}");
       assert_eq!(tag.untitled_chapter(), None, "{tag:?}");
     }
+  }
+
+  /// **I18 — the strings libmpg123 takes a byte order mark from are
+  /// found, and read as it reads them.** Of UTF-16, the units a string
+  /// opens with that read as byte order marks — U+FEFF, U+FFFE — dropped,
+  /// the last setting the order, the rest swapped after U+FFFE, a lead
+  /// surrogate of no trail ending the text and a lone trail kept; of
+  /// ISO-8859-1 and UTF-8, the string as it is. A description names a key
+  /// whole, ASCII's case aside. Of a version 2.3 tag mpg123 reads, the
+  /// first text frame of a value or a description that opens with either
+  /// character, then the first such picture; the character later in a
+  /// string, none; none of version 2.4, of a tag mpg123 skips, nor of a
+  /// chapter, which it does not read (law B9).
+  #[test]
+  fn i18_the_strings_libmpg123_takes_a_byte_order_mark_from_are_found() {
+    let points = |string: &str| string.chars().map(u32::from).collect::<Vec<u32>>();
+    for (string, read) in [
+      ("\u{FEFF}abc", points("abc")),
+      ("\u{FEFF}", vec![]),
+      ("\u{FEFF}\u{FEFF}x", points("x")),
+      ("\u{FFFE}abc", points("愀戀挀")),
+      ("\u{FFFE}\u{FEFF}x", points("x")),
+      ("\u{FEFF}\u{FFFE}x", points("砀")),
+      ("\u{FFFE}\u{D8}\u{DC}", points("\u{10000}")),
+      ("\u{FFFE}\u{D8}x", vec![]),
+      ("\u{FFFE}a\u{D8}", vec![0x6100]),
+      ("\u{FFFE}\u{DC}x", vec![0xDC00, 0x7800]),
+      ("a\u{FEFF}b", points("a\u{FEFF}b")),
+      ("☃abc", points("☃abc")),
+      ("🦀\u{FEFF}", points("🦀\u{FEFF}")),
+    ] {
+      assert_eq!(
+        mpg123_text(string, true).collect::<Vec<u32>>(),
+        read,
+        "{string:?}"
+      );
+    }
+    for string in ["\u{FEFF}abc", "\u{FFFE}abc", "🦀"] {
+      assert_eq!(
+        mpg123_text(string, false).collect::<Vec<u32>>(),
+        points(string),
+        "{string:?}"
+      );
+    }
+    for (description, names) in [
+      ("REPLAYGAIN_TRACK_GAIN", true),
+      ("replaygain_Track_gain", true),
+      ("REPLAYGAIN_TRACK_GAINS", false),
+      ("REPLAYGAIN_TRACK_GAI", false),
+      ("REPLAYGAIN_TRACK_GA\u{130}N", false),
+      ("REPLAYGAIN_TRACK_GA\u{149}N", false),
+      ("", false),
+    ] {
+      assert_eq!(
+        mpg123_names(mpg123_text(description, false), "REPLAYGAIN_TRACK_GAIN"),
+        names,
+        "{description:?}"
+      );
+    }
+
+    let title = |text| TextFrame::new(FrameId::TIT2, text);
+    let user = TextFrame::user;
+    let cover = |description| Picture::new("image/png", b"png").with_description(description);
+    let (v3, v4) = (Id3v2Version::V3, Id3v2Version::V4);
+    for (text, pictures, at) in [
+      (&[title("abc")][..], &[][..], None),
+      (&[title("\u{FEFF}abc")], &[], Some(Place::Text(0))),
+      (&[title("\u{FFFE}abc")], &[], Some(Place::Text(0))),
+      (&[title("a\u{FEFF}")], &[], None),
+      (
+        &[title("☃"), user("\u{FEFF}key", "value")],
+        &[],
+        Some(Place::Text(1)),
+      ),
+      (&[user("key", "\u{FFFE}value")], &[], Some(Place::Text(0))),
+      (
+        &[title("☃")],
+        &[cover("x"), cover("\u{FEFF}y")],
+        Some(Place::Picture(1)),
+      ),
+      (
+        &[title("x"), title("\u{FEFF}")],
+        &[cover("\u{FEFF}y")],
+        Some(Place::Text(1)),
+      ),
+      (&[title("x")], &[cover("☃\u{FEFF}")], None),
+    ] {
+      let tag = Id3v2::new()
+        .with_version(v3)
+        .with_text(text)
+        .with_pictures(pictures);
+      assert_eq!(tag.byte_order_mark(), at, "{text:?} {pictures:?}");
+      assert_eq!(
+        tag.with_version(v4).byte_order_mark(),
+        None,
+        "{text:?} {pictures:?}"
+      );
+    }
+    // Of a tag mpg123 skips, none: it reads none of it.
+    let text = [title("\u{FEFF}ÿà")];
+    let tag = Id3v2::new().with_version(v3).with_text(&text);
+    assert_eq!(tag.byte_order_mark(), Some(Place::Text(0)));
+    let skipped = tag.with_unsynchronisation(true);
+    assert!(skipped.unsync_skipped());
+    assert_eq!(skipped.byte_order_mark(), None);
+    // Of a chapter's frame, none: it reads no chapter.
+    let own = [title("\u{FEFF}chapter")];
+    let chapters = [Chapter::new(0, 1000, &own)];
+    let text = [title("x")];
+    let tag = Id3v2::new()
+      .with_version(v3)
+      .with_text(&text)
+      .with_chapters(&chapters);
+    assert_eq!(tag.byte_order_mark(), None);
   }
 
   /// A header of no size, and a title.

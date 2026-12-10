@@ -17,6 +17,7 @@
 //! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
 //! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that opens with a number, a key another frame's is read under, a version 2.4 chapter's frame of 128 bytes or more, a chapter of no title |
+//! | [`Uncarried::Id3v2ByteOrderMark`] | at open | a version 2.3 string opening with U+FEFF or U+FFFE, written as the format has it, which libmpg123 takes for a byte order mark |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Id3v1Misread`] | at open | an ID3v1 field past ASCII, or ending in a space, or a genre past FFmpeg's list, which FFmpeg reads otherwise where the ID3v2 tag gives it no text |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
@@ -41,8 +42,11 @@ use crate::id3v2::Place;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Reader {
-  /// FFmpeg 9.0.1: its MP3 demuxer and ID3 readers, as FFprobe prints
-  /// what they read, and the replay gain its `volume` filter applies.
+  /// FFmpeg 9.0.1: libavformat's MP3 demuxer and ID3 readers, as the
+  /// metadata, chapters and stream they hand an application, and the
+  /// replay gain its `volume` filter applies. Not FFprobe's printing of
+  /// them, which writes a noncharacter such as U+FFFE as U+FFFD where the
+  /// metadata holds it as written, and of which nothing is reported.
   Ffmpeg,
   /// mpg123 1.34.1: libmpg123, as its API hands an application the
   /// tags, the decoded samples, the replay gain and the gapless trim. Not
@@ -422,6 +426,29 @@ pub enum Uncarried {
     /// The chapter.
     chapter: usize,
   },
+  /// A string, to mpg123: of a version 2.3 tag it reads, a text frame's
+  /// value or a `TXXX`'s description, or a picture's description, that
+  /// opens with U+FEFF or U+FFFE. Version 2.3 holds ISO-8859-1, which has
+  /// neither, and UTF-16 behind a byte order mark, so it is written as
+  /// the format has it — the writer's mark, `FF FE`, then the character,
+  /// `FF FE` or `FE FF` — and there is no other way to write it.
+  /// libmpg123 takes each such pair a string opens with for a byte order
+  /// mark, the last setting the byte order (`check_bom`,
+  /// `src/libmpg123/id3.c` 1508–1529 in mpg123 1.34.1): it hands an
+  /// application the string without the character, and after U+FFFE the
+  /// rest read with its bytes swapped — `愀戀挀` of U+FFFE `abc` — and
+  /// judges a replay gain by what it hands over
+  /// ([`Self::ReplayGainOverridden`]): it applies the gain of a `TXXX`
+  /// described U+FEFF then `REPLAYGAIN_TRACK_GAIN`, and takes no peak of
+  /// one whose value is U+FEFF alone. FFmpeg reads one byte order mark,
+  /// and the character after it as written; version 2.4's UTF-8
+  /// libmpg123 hands over as written; it reads no chapter. The first such
+  /// frame: of the text frames, then of the pictures, which libmpg123
+  /// hands an application that asks for them (`MPG123_PICTURE`).
+  Id3v2ByteOrderMark {
+    /// The frame.
+    at: Place,
+  },
   /// The ID3v1 tag the options held: a layer I or II stream is frames
   /// alone.
   Id3v1,
@@ -564,6 +591,11 @@ impl fmt::Display for Uncarried {
         "chapter {chapter} of the ID3v2 tag, to FFmpeg: of no title, and titled with its \
          element identifier, ch{chapter}"
       ),
+      Self::Id3v2ByteOrderMark { at } => write!(
+        f,
+        "{at} of the ID3v2 tag, to mpg123: a string opening with U+FEFF or U+FFFE, which it \
+         takes for a byte order mark"
+      ),
       Self::Id3v1 => f.write_str("the ID3v1 tag"),
       Self::Id3v1Cut { field } => write!(f, "the end of the ID3v1 {field}"),
       Self::Id3v1Respelled { field } => {
@@ -601,13 +633,14 @@ impl Report {
   /// not heeded and raised, overridden and its peak unread to each of the
   /// two readers, the short stream, the frames skipped, free format —
   /// nineteen; the ID3v2 tag not carried, misread, skipped, its empty
-  /// text, its list, its genre, its shared key, its misread chapter and
-  /// its untitled one — nine; the ID3v1 tag, each of ID3v1's five fields
+  /// text, its list, its genre, its shared key, its misread chapter, its
+  /// untitled one and its string opening with a byte order mark's
+  /// character — ten; the ID3v1 tag, each of ID3v1's five fields
   /// cut and respelled, and each of its six misread — seventeen. A line
   /// of the ID3v2 tag's frames names the first frame of its kind alone,
   /// so each is held once. No stream has them all at once: some exclude
   /// others.
-  const LINES: usize = 45;
+  const LINES: usize = 46;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

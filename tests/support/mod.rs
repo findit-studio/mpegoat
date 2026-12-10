@@ -926,6 +926,17 @@ impl Corpus {
           )
         })
         .collect(),
+      pictures: v2["picture"]
+        .as_array()
+        .expect("pictures")
+        .iter()
+        .map(|picture| Mpg123Picture {
+          kind: u8::try_from(picture["type"].as_u64().expect("a type")).expect("a byte"),
+          description: bytes(&picture["description"]).expect("a description"),
+          mime_type: bytes(&picture["mime"]).expect("a MIME type"),
+          data: bytes(&picture["data"]).expect("the data"),
+        })
+        .collect(),
     });
     Mpg123Tags { v1, v2 }
   }
@@ -1008,6 +1019,22 @@ pub struct Mpg123V2 {
   /// Each `TXXX`, its description — as the library holds it, with the
   /// terminator the frame gave it — and its text.
   pub extra: Vec<(Vec<u8>, Vec<u8>)>,
+  /// Each picture, as the library holds it where asked to
+  /// (`MPG123_PICTURE`).
+  pub pictures: Vec<Mpg123Picture>,
+}
+
+/// A picture as `mpg123_id3` hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123Picture {
+  /// Its type's byte.
+  pub kind: u8,
+  /// Its description, as UTF-8, with the terminator the frame gave it.
+  pub description: Vec<u8>,
+  /// Its MIME type, with its terminator.
+  pub mime_type: Vec<u8>,
+  /// Its data.
+  pub data: Vec<u8>,
 }
 
 /// One of the corpus's sources: a signal, and how libmp3lame codes it.

@@ -12,16 +12,19 @@
  *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
  *                  "genre", "comment": likewise,
  *                  "text": [{"id": [bytes], "text": [bytes]}],
- *                  "extra": [{"description": [bytes], "text": [bytes]}]}}
+ *                  "extra": [{"description": [bytes], "text": [bytes]}],
+ *                  "picture": [{"type": n, "description": [bytes],
+ *                               "mime": [bytes], "data": [bytes]}]}}
  *
  * The ID3v1 fields are the tag's bytes as the library holds them, each
  * of its whole width; the ID3v2 ones — the six it links, each text frame
  * by its identifier, and each `TXXX` — are the UTF-8 it converts the text
  * to, the values of a list separated by zeros (`mpg123_string`'s `fill`
- * counts a closing zero, which is left out). Bytes as numbers, so no text
- * is converted on the way. The file is decoded to its end first, as an
- * application that plays it does: the tags are those the library has
- * read by then. */
+ * counts a closing zero, which is left out). The pictures it holds where
+ * asked to (`MPG123_PICTURE`): each one's type, its description as UTF-8,
+ * its MIME type and its data. Bytes as numbers, so no text is converted
+ * on the way. The file is decoded to its end first, as an application
+ * that plays it does: the tags are those the library has read by then. */
 #include <mpg123.h>
 #include <stdio.h>
 
@@ -53,7 +56,7 @@ int main(int argc, char **argv) {
     mpg123_handle *mh = mpg123_new(NULL, &err);
     if (!mh)
       return 1;
-    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
+    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET | MPG123_PICTURE, 0);
     if (mpg123_open(mh, argv[a]) != MPG123_OK) {
       fprintf(stderr, "%s: %s\n", argv[a], mpg123_strerror(mh));
       return 1;
@@ -107,6 +110,18 @@ int main(int argc, char **argv) {
         string(&v2->extra[i].description);
         printf(",\"text\":");
         string(&v2->extra[i].text);
+        putchar('}');
+      }
+      printf("],\"picture\":[");
+      for (size_t i = 0; i < v2->pictures; ++i) {
+        const mpg123_picture *pic = &v2->picture[i];
+        printf(i ? ",{\"type\":%u,\"description\":" : "{\"type\":%u,\"description\":",
+               (unsigned)(unsigned char)pic->type);
+        string(&pic->description);
+        printf(",\"mime\":");
+        string(&pic->mime_type);
+        printf(",\"data\":");
+        bytes(pic->data, pic->size);
         putchar('}');
       }
       printf("]}");
