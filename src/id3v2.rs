@@ -4394,7 +4394,7 @@ mod tests {
   /// Chapters, where there are any. A picture of a MIME type outside
   /// FFmpeg's list, case aside; of those it reads, a description ending
   /// in a space — not one of a space within, nor an empty one. Of two
-  /// frames of a kind, the first is named.
+  /// frames or pictures of a kind, the first is named.
   #[test]
   fn i20_what_mpg123_drops_and_the_pictures_ffmpeg_skips_are_reported() {
     let report = |tag: Id3v2<'_>| {
@@ -4567,6 +4567,25 @@ mod tests {
         "{description:?}"
       );
     }
+    // Of two pictures of a kind, the first is named.
+    let pictures = [
+      picture("image/png", "a"),
+      picture("image/svg+xml", "b"),
+      picture("-->", "c"),
+    ];
+    assert_eq!(
+      report(Id3v2::new().with_pictures(&pictures)).uncarried(),
+      [Uncarried::Id3v2PictureUnread { picture: 1 }]
+    );
+    let pictures = [
+      picture("image/png", "a"),
+      picture("image/png", "b "),
+      picture("image/jpeg", "c  "),
+    ];
+    assert_eq!(
+      report(Id3v2::new().with_pictures(&pictures)).uncarried(),
+      [Uncarried::Id3v2DescriptionTrimmed { picture: 1 }]
+    );
     // A picture FFmpeg skips is named so, and not trimmed as well.
     let pictures = [
       picture("image/svg+xml", "skipped "),
