@@ -29,12 +29,21 @@
 //! A stream is written from wherever the sink stands at open: the patch
 //! goes that far in, plus [`Patch::offset`](crate::Patch::offset).
 //! Before `finish` writes a byte of a stream that owes a patch, it asks
-//! where the sink stands. A sink moved or written by another hand since
-//! open — a file is a sink through a shared handle too — does not stand
+//! where the sink stands. A sink moved since open — sent elsewhere, or
+//! written to through a handle that shares its place, as a file's cloned
+//! or duplicated handle does (`File::try_clone`, `dup`) — does not stand
 //! where the frames end, and would take the patch and the tail in the
 //! wrong place: it gets neither ([`SinkFault::is_moved`]). Otherwise the
 //! patch is written at its place, the sink is sent back to where the
 //! frames end, and the tail is written there.
+//!
+//! That place is all `finish` asks of. A handle opened on the same file
+//! by itself keeps a place of its own, and what it writes is not seen:
+//! `finish` answers `Ok`, and the bytes stay where that handle wrote them
+//! — after the stream, unless the tail is written over them. Nor does
+//! `finish` ask where the file ends, for a stream may be written inside a
+//! larger one; and no writer guards against a hand that writes after it
+//! has finished.
 //!
 //! A sink may take the seek and write elsewhere all the same. **A file
 //! opened to append is one**: it seeks wherever it is sent and writes at
@@ -49,7 +58,10 @@
 //! fault; the reserved frame is as it was reserved. Should the tail's
 //! write or the flush then fail, `finish` answers that fault all the
 //! same, for it is the one to act on, and the tail may be missing or
-//! partial. Any other sink gets nothing more. Open such a sink with
+//! partial. Read by its path, the file's tag is found by libmpg123 and
+//! FFmpeg; libmpg123 reading it as a stream — over a pipe, or fed — does
+//! not find it, for the stray byte before the tag sends it looking for a
+//! frame, past the tag. Any other sink gets nothing more. Open such a sink with
 //! [`SinkWriter::open_unseekable`]: it is written to, and never back.
 
 use std::io::{self, Seek, SeekFrom, Write};
