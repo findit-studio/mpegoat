@@ -18,8 +18,11 @@
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
 //! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that opens with a number, a key another frame's is read under, a version 2.4 chapter's frame of 128 bytes or more, a chapter of no title |
 //! | [`Uncarried::Id3v2ByteOrderMark`] | at open | a version 2.3 string opening with U+FEFF or U+FFFE, written as the format has it, which libmpg123 takes for a byte order mark |
+//! | [`Uncarried::Id3v2EmptyValuesDropped`], [`Uncarried::Id3v2ChaptersUnread`] | at open | a version 2.4 list opening with an empty value, of which libmpg123 drops it; chapters, which libmpg123's API has no place for |
+//! | [`Uncarried::Id3v2PictureUnread`], [`Uncarried::Id3v2DescriptionTrimmed`] | at open | a picture of a MIME type outside FFmpeg's list, which FFmpeg skips; a picture's description ending in a space, which FFmpeg drops |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Id3v1Misread`] | at open | an ID3v1 field past ASCII, or ending in a space, or a genre past FFmpeg's list, which FFmpeg reads otherwise where the ID3v2 tag gives it no text |
+//! | [`Uncarried::Id3v1Unread`] | at open | an ID3v1 tag of anything FFmpeg reads, beside an ID3v2 tag that gives FFmpeg text, of which it reads none |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
 //! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
 //! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a stream of fewer than 1984 bytes before an ID3v1 tag, which FFmpeg takes for a concatenated file |
@@ -28,10 +31,12 @@
 //! | [`Uncarried::ReplayGainUnheeded`] | at `finish` | a gain written where mpg123 does not apply it: beside no encoder string, or of no originator |
 //! | [`Uncarried::ReplayGainRaised`] | at `finish` | an automatic gain beside a LAME before 3.95, which mpg123 applies 6 dB louder |
 //! | [`Uncarried::ReplayGainOverridden`] | at `finish` | a gain written beside an ID3v2 `TXXX` replay gain, which FFmpeg or mpg123 takes in its place |
-//! | [`Uncarried::ReplayGainPeakUnread`] | at `finish` | a peak written, which mpg123 does not read, nor FFmpeg beside no gain |
+//! | [`Uncarried::ReplayGainPeakUnread`] | at `finish` | a peak written, which mpg123 does not read, nor FFmpeg beside no gain, nor below 42 of 2²³, which FFmpeg reads as 0, unknown |
+//! | [`Uncarried::ReplayGainCut`] | at `finish` | a gain stated in hundred-thousandths of a decibel past its tenth, written cut to the tenth |
 //! | [`Uncarried::ShortStream`] | at `finish` | a file that ends before FFmpeg finds two consecutive frames alike — of fewer than two frames, of frames each unlike the next, or of free format — of which FFmpeg opens no stream |
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
+//! | [`Uncarried::Unsynced`] | at the first two frames; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, or of a free format first frame whose header it finds alike before the next frame |
 
 use core::fmt;
 
@@ -241,9 +246,28 @@ pub enum Uncarried {
   /// `libavformat/mp3dec.c` 294), and its filter keeps the album's gain
   /// below clipping by the album's peak, of which there is none: read as
   /// written, and not reported.
+  ///
+  /// FFmpeg hands the peak over in hundred-thousandths of full scale
+  /// (`AVReplayGain`'s `track_peak`), rounded to the nearest
+  /// (`av_rescale(v, 100000, 1 << 23)`, `mp3dec.c` 224–225) — that API's
+  /// precision, and not reported — of which zero states the peak
+  /// unknown: so a peak below 42 of 2⁻²³, which rounds to zero, it reads
+  /// as none beside a gain too, and that is reported.
   ReplayGainPeakUnread {
     /// The reader.
     reader: Reader,
+  },
+  /// The replay gain the caller stated in hundred-thousandths of a
+  /// decibel, past its tenth: written cut to the tenth toward zero, as
+  /// the LAME extension holds tenths and FFmpeg's muxer cuts it so
+  /// (`mp3enc.c` 437, 444 in FFmpeg 9.0.1) — the hundred-thousandths cut
+  /// of the track's gain and of the album's, of their sign, zero of one
+  /// stated in tenths or not stated ([`Gain::cut`](crate::Gain::cut)).
+  ReplayGainCut {
+    /// The hundred-thousandths of a decibel cut of the track's gain.
+    track: i16,
+    /// Of the album's.
+    album: i16,
   },
   /// The file, to FFmpeg: one its demuxer opens no stream of, and reads
   /// nothing of, its tags with it. It looks for two consecutive frames
@@ -297,8 +321,41 @@ pub enum Uncarried {
   /// its duration by the Xing frame where there is one; of a shorter one
   /// it opens no stream at all, which is reported too
   /// ([`Self::ShortStream`]). symphonia 0.6.1 refuses to open it. mpg123
-  /// decodes it, from a file or any input it can read ahead of.
+  /// decodes it, from a file or any input it can read ahead of — where
+  /// it finds the frames' spacing ([`Self::Unsynced`]).
   FreeFormat,
+  /// The stream, to mpg123: of frames libmpg123 finds no spacing of from
+  /// its first, and decodes none or a part of. Before it decodes, it
+  /// looks for the next frame from the first it reads — the Xing frame
+  /// where there is one — and of a free format stream it takes the
+  /// frames' length from that search: the first four bytes after the
+  /// first frame's header alike it in the sync bits, version, layer, bit
+  /// rate index, sample rate and channel mode (`guess_freeformat_framesize`
+  /// and `HDR_SAMEMASK`, `src/libmpg123/parse.c` 737–766 and
+  /// `mpeghead.h` 81 in mpg123 1.34.1), searched to 3460 bytes, and then
+  /// every frame after it of that length, a slot more where padded. So:
+  ///
+  /// - a stream of one frame and no Xing frame, of which it finds no
+  ///   frame after the first and decodes nothing (`do_readahead`, "a
+  ///   one-frame stream", 1089–1135) — of the table's bit rates as of
+  ///   free format;
+  /// - a free format frame of more than 3460 bytes, past the 3456 after
+  ///   its header libmpg123 holds a frame to (`MAXFRAMESIZE`,
+  ///   `frame.h` 31), of which it decodes nothing;
+  /// - a free format stream whose first frame's header libmpg123 finds
+  ///   alike elsewhere before the next frame — the next of another
+  ///   channel mode (a stream of stereo then joint stereo), or four bytes
+  ///   within the frame that read so — and takes its length wrong.
+  ///
+  /// The standard lets the channel mode change from frame to frame, and
+  /// FFmpeg decodes no free format stream at all ([`Self::FreeFormat`]).
+  /// The Xing frame the writer reserves of a free format stream keeps the
+  /// first frame's channel mode ([`FrameRefusal::XingFrame`] aside), so
+  /// libmpg123 finds the spacing from it where no four bytes within it
+  /// read as the header.
+  ///
+  /// [`FrameRefusal::XingFrame`]: crate::FrameRefusal::XingFrame
+  Unsynced,
   /// The ID3v2 tag the options held: a layer I or II stream is frames
   /// alone.
   Id3v2,
@@ -326,11 +383,10 @@ pub enum Uncarried {
   /// it holds no other value, as the format has it, and read as no frame
   /// at all (`read_ttag`, `libavformat/id3v2.c` 368–369 in FFmpeg 9.0.1).
   /// ExifTool and the `id3` crate read the empty string back, and so
-  /// does libmpg123 of a frame of no other value; of a list, it hands
-  /// over the values from the first not empty, the empty ones before it
-  /// dropped (`INT123_id3_to_utf8`, `src/libmpg123/id3.c` 395–408 in
-  /// mpg123 1.34.1). The first such frame, of the tag's and then its
-  /// chapters'.
+  /// does libmpg123 of a frame of no other value; what it makes of a
+  /// list that opens with empty values is its own line
+  /// ([`Self::Id3v2EmptyValuesDropped`]). The first such frame, of the
+  /// tag's and then its chapters'.
   Id3v2EmptyText {
     /// The frame.
     at: Place,
@@ -340,8 +396,9 @@ pub enum Uncarried {
   /// value alone (`read_ttag`, `libavformat/id3v2.c` 351–374 in FFmpeg
   /// 9.0.1). mutagen and the `id3` crate read every value, and libmpg123
   /// hands each over, parted by zeros (`INT123_id3_to_utf8`,
-  /// `src/libmpg123/id3.c` 395–408 in mpg123 1.34.1). The first such
-  /// frame.
+  /// `src/libmpg123/id3.c` 395–408 in mpg123 1.34.1) — but the empty
+  /// values a list opens with ([`Self::Id3v2EmptyValuesDropped`]). The
+  /// first such frame.
   Id3v2ValuesUnread {
     /// The frame.
     at: Place,
@@ -352,7 +409,12 @@ pub enum Uncarried {
   /// index in its place, the rest dropped: `Folk`, `Disco` (`read_ttag`,
   /// `libavformat/id3v2.c` 356–360 in FFmpeg 9.0.1). A value that is a
   /// number alone, as `17` or `(17)`, is the format's way to name ID3v1's
-  /// genre (ID3v2.4 §4.2.3; ID3v2.3 §4.2.1), and FFmpeg reads it so.
+  /// genre (ID3v2.4 §4.2.3; ID3v2.3 §4.2.1), and FFmpeg reads it so. A
+  /// value that opens with a number past C's `int`, alone or not, is
+  /// named too: FFmpeg reads the number with `%d`, which C leaves
+  /// undefined there, so what it presents is the platform's to make —
+  /// FFmpeg on macOS presents `Rock` of `4294967313foo`, of
+  /// `-4294967279tail` and of `(4294967313)`.
   /// libmpg123 hands the `TCON` over as written (`process_text`,
   /// `src/libmpg123/id3.c` 465–509 in mpg123 1.34.1): its genre is the
   /// application's to read. The first such frame.
@@ -455,6 +517,60 @@ pub enum Uncarried {
     /// The frame.
     at: Place,
   },
+  /// A text frame's list, to mpg123: of a version 2.4 tag, a list — a
+  /// text frame's values, or a `TXXX`'s — that opens with an empty value
+  /// and holds a byte after it, written as the format has it, its values
+  /// parted by zeros. libmpg123 drops the zeros a string's bytes open
+  /// with while more than one is left (`INT123_id3_to_utf8`,
+  /// `src/libmpg123/id3.c` 399–405 in mpg123 1.34.1), so hands over the
+  /// list without the empty values it opens with: `second` of the list of
+  /// an empty value and `second`, and one empty value of three. FFmpeg
+  /// reads a list's first value alone, which its own lines name
+  /// ([`Self::Id3v2EmptyText`], [`Self::Id3v2ValuesUnread`]); version
+  /// 2.3 holds no list. The first such frame of the tag's: libmpg123
+  /// reads no chapter ([`Self::Id3v2ChaptersUnread`]).
+  Id3v2EmptyValuesDropped {
+    /// The frame.
+    at: Place,
+  },
+  /// The chapters, to mpg123: written — each `CHAP` frame, its times and
+  /// its frames, and the `CTOC` frame — and handed over by none of
+  /// libmpg123's API, whose ID3v2 structure has no place for a chapter
+  /// (`mpg123_id3v2`, `mpg123.h` in mpg123 1.34.1): an application would
+  /// read them from the tag's bytes with a parser of its own. FFmpeg
+  /// reads them ([`Self::Id3v2ChapterMisread`] and
+  /// [`Self::Id3v2ChapterUntitled`] aside). Reported of a tag of
+  /// chapters libmpg123 reads; a tag it skips whole is
+  /// [`Self::Id3v2Skipped`].
+  Id3v2ChaptersUnread,
+  /// A picture, to FFmpeg: one of a MIME type outside the list FFmpeg's
+  /// reader knows — `image/gif`, `image/jpeg`, `image/jpg`, `image/jxl`,
+  /// `image/png`, `image/tiff`, `image/bmp`, `image/webp`, and version
+  /// 2.2's `JPG` and `PNG`, matched with ASCII case ignored
+  /// (`ff_id3v2_mime_tags`, `libavformat/id3v2.c` 136–148 in FFmpeg
+  /// 9.0.1) — which it skips ("Unknown attached picture mimetype",
+  /// `read_apic`, 646–660), presenting no attached picture of it:
+  /// `image/svg+xml`, the format's `-->` of a picture linked to by its
+  /// URL, an empty MIME type. Each is written as the format has it, and
+  /// libmpg123 hands each over (`MPG123_PICTURE`). The first such
+  /// picture.
+  Id3v2PictureUnread {
+    /// The picture.
+    picture: usize,
+  },
+  /// A picture's description, to FFmpeg: one that ends in a space, which
+  /// FFmpeg drops the spaces of before it presents the description as
+  /// the attached picture's `title` (`rstrip_spaces`, `read_apic`,
+  /// `libavformat/id3v2.c` 605–610, 689 in FFmpeg 9.0.1) — `Cover` of
+  /// `Cover  `, and of a description of spaces alone no `title` at all
+  /// (`ff_id3v2_parse_apic`, 1216). libmpg123 hands the description over
+  /// as written. Of an empty description FFmpeg presents no `title`, the
+  /// way its API states an empty one, and that is not reported. The first
+  /// such picture of those FFmpeg reads ([`Self::Id3v2PictureUnread`]).
+  Id3v2DescriptionTrimmed {
+    /// The picture.
+    picture: usize,
+  },
   /// The ID3v1 tag the options held: a layer I or II stream is frames
   /// alone.
   Id3v1,
@@ -485,6 +601,17 @@ pub enum Uncarried {
     /// The field.
     field: Id3v1Field,
   },
+  /// The ID3v1 tag, to FFmpeg: written, and none of it read, as the
+  /// ID3v2 tag gives FFmpeg text. FFmpeg reads the ID3v1 tag only where
+  /// the metadata the ID3v2 tag gave it is empty (`mp3_read_header`'s
+  /// `av_dict_count`, `libavformat/mp3dec.c` 401–402 in FFmpeg 9.0.1),
+  /// so beside a `TPE1` an ID3v1 title is in no key of its metadata.
+  /// Reported where the ID3v1 tag holds anything FFmpeg would have read
+  /// of it (`parse_tag`, `libavformat/id3v1.c` 256–277): a field of a
+  /// byte other than a space before its first zero, a track number, or a
+  /// genre within its list. libmpg123 hands the ID3v1 tag over beside any
+  /// ID3v2 tag (`mpg123_id3`).
+  Id3v1Unread,
 }
 
 impl fmt::Display for Uncarried {
@@ -547,6 +674,11 @@ impl fmt::Display for Uncarried {
           "the replay gain's peak, to {reader}: written, and not read"
         )
       }
+      Self::ReplayGainCut { track, album } => write!(
+        f,
+        "the replay gain's hundred-thousandths of a decibel past its tenth: {track} of the \
+         track's, {album} of the album's, written cut toward zero"
+      ),
       Self::ShortStream { frames } => write!(
         f,
         "the stream, to FFmpeg: {frames} frames, ending before two consecutive frames alike, \
@@ -560,6 +692,10 @@ impl fmt::Display for Uncarried {
       Self::FreeFormat => {
         f.write_str("the stream, to FFmpeg and symphonia: free format, which neither decodes")
       }
+      Self::Unsynced => f.write_str(
+        "the stream, to mpg123: of frames it finds no spacing of from its first, and decodes \
+         none or a part of",
+      ),
       Self::Id3v2 => f.write_str("the ID3v2 tag"),
       Self::Id3v2Unsynchronised => f.write_str(
         "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \
@@ -571,7 +707,7 @@ impl fmt::Display for Uncarried {
       Self::Id3v2EmptyText { at } => write!(
         f,
         "{at} of the ID3v2 tag, to FFmpeg and mutagen: its first value is empty, and read as \
-         no frame; to mpg123, of a list, the empty values it opens with dropped"
+         no frame"
       ),
       Self::Id3v2ValuesUnread { at } => write!(
         f,
@@ -602,6 +738,23 @@ impl fmt::Display for Uncarried {
         "{at} of the ID3v2 tag, to mpg123: a string opening with U+FEFF or U+FFFE, which it \
          takes for a byte order mark"
       ),
+      Self::Id3v2EmptyValuesDropped { at } => write!(
+        f,
+        "the empty values {at} of the ID3v2 tag opens with, to mpg123, which drops them"
+      ),
+      Self::Id3v2ChaptersUnread => f.write_str(
+        "the chapters of the ID3v2 tag, to mpg123: written, and handed over by none of its API",
+      ),
+      Self::Id3v2PictureUnread { picture } => write!(
+        f,
+        "picture {picture} of the ID3v2 tag, to FFmpeg: of a MIME type outside its list, and \
+         skipped"
+      ),
+      Self::Id3v2DescriptionTrimmed { picture } => write!(
+        f,
+        "the description of picture {picture} of the ID3v2 tag, to FFmpeg: ending in a space, \
+         which it drops"
+      ),
       Self::Id3v1 => f.write_str("the ID3v1 tag"),
       Self::Id3v1Cut { field } => write!(f, "the end of the ID3v1 {field}"),
       Self::Id3v1Respelled { field } => {
@@ -613,6 +766,9 @@ impl fmt::Display for Uncarried {
       Self::Id3v1Misread { field } => write!(
         f,
         "the ID3v1 {field}, to FFmpeg: its characters past ASCII, or the spaces it ends with"
+      ),
+      Self::Id3v1Unread => f.write_str(
+        "the ID3v1 tag, to FFmpeg: written, and none of it read, as the ID3v2 tag gives it text",
       ),
     }
   }
@@ -637,16 +793,18 @@ impl Report {
   /// carried, not heeded and past the stream, the padding below the
   /// decoder's delay, the count not heeded, the replay gain not carried,
   /// not heeded and raised, overridden and its peak unread to each of the
-  /// two readers, the short stream, the frames skipped, free format —
-  /// nineteen; the ID3v2 tag not carried, misread, skipped, its empty
-  /// text, its list, its genre, its shared key, its misread chapter, its
-  /// untitled one and its string opening with a byte order mark's
-  /// character — ten; the ID3v1 tag, each of ID3v1's five fields
-  /// cut and respelled, and each of its six misread — seventeen. A line
-  /// of the ID3v2 tag's frames names the first frame of its kind alone,
-  /// so each is held once. No stream has them all at once: some exclude
-  /// others.
-  const LINES: usize = 46;
+  /// two readers, and cut; the short stream, the frames skipped, free
+  /// format, unsynced — twenty-one; the ID3v2 tag not carried, misread,
+  /// skipped, its empty text, its list, its genre, its shared key, its
+  /// misread chapter, its untitled one, its string opening with a byte
+  /// order mark's character, its list's empty values dropped, its
+  /// chapters unread, its picture unread and its description trimmed —
+  /// fourteen; the ID3v1 tag, each of ID3v1's five fields cut and
+  /// respelled, each of its six misread, and the tag unread — eighteen.
+  /// A line of the ID3v2 tag's frames names the first frame of its kind
+  /// alone, and the replay gain's cut is made once, so each is held
+  /// once. No stream has them all at once: some exclude others.
+  const LINES: usize = 53;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

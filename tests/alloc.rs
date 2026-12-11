@@ -13,7 +13,7 @@ use std::{
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameId, Gain, Gapless, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, ReplayGain, Sink, TextFrame, Version, Writer,
+  Options, Picture, PictureType, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use support::{filled, header};
 
@@ -199,12 +199,18 @@ fn m1_the_writer_allocates_nothing() {
           let patched = finished
             .patch()
             .map(|patch| fold(patch.offset(), patch.bytes()));
-          // Nothing to report but a sink that cannot seek, and the
-          // version 2.3 tag that unsynchronisation changed.
+          // Nothing to report but a sink that cannot seek, the version
+          // 2.3 tag that unsynchronisation changed, and what a reader is
+          // known to drop of every such tag: the chapters, to mpg123, and
+          // the ID3v1 tag beside ID3v2 text, to FFmpeg.
           let misread = matches!(version, Id3v2Version::V3) && unsynchronisation;
+          let dropped = [Uncarried::Id3v2ChaptersUnread, Uncarried::Id3v1Unread];
+          let report = finished.report().uncarried();
+          assert!(report.contains(&Uncarried::Id3v1Unread), "{report:?}");
           assert_eq!(
-            finished.report().is_empty(),
-            sink_kind == Sink::Seekable && !misread
+            report.iter().all(|line| dropped.contains(line)),
+            sink_kind == Sink::Seekable && !misread,
+            "{report:?}"
           );
           (sum, finished.len(), patched)
         });

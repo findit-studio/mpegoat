@@ -243,7 +243,8 @@ fn a1_the_adapters_stream_is_the_writers() {
 /// [`Sink::Unseekable`]: the tags and the frames, each written once and
 /// never returned to; and the report names the count, the seek table and
 /// the checksum at open, and the encoder and the gapless figures at the
-/// end.
+/// end — after the ID3v1 title, which FFmpeg reads none of beside the
+/// ID3v2 one, known at open whatever the sink.
 #[test]
 fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
   let text = [TextFrame::new(FrameId::TIT2, "A2")];
@@ -264,6 +265,7 @@ fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
   assert_eq!(
     writer.report().uncarried(),
     [
+      Uncarried::Id3v1Unread,
       Uncarried::FrameCount,
       Uncarried::SeekTable,
       Uncarried::AudioChecksum,
@@ -283,6 +285,7 @@ fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
   assert_eq!(
     finished.report().uncarried(),
     [
+      Uncarried::Id3v1Unread,
       Uncarried::FrameCount,
       Uncarried::SeekTable,
       Uncarried::AudioChecksum,

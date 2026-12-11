@@ -80,7 +80,9 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
   }
 
   let finished = writer.finish();
-  assert!(finished.report().is_empty());
+  // All carried, but the ID3v1 title, which FFmpeg reads none of beside
+  // the ID3v2 one.
+  assert_eq!(finished.report().uncarried(), [Uncarried::Id3v1Unread]);
   assert_eq!(finished.tail().len(), 128);
   assert_eq!(&finished.tail()[..5], b"TAGW1");
   stream.extend_from_slice(finished.tail());
@@ -521,19 +523,15 @@ proptest! {
 }
 
 /// **W4 — a stream of a hundred thousand frames is written in the memory
-/// of one.** The writer and the head are of a fixed size, under 9.5 KiB
+/// of one.** The writer and the head are of a fixed size, under 10 KiB
 /// together, whatever the stream's length; and a long stream's table of
 /// contents is still FFmpeg's, the bag halved eight times over.
 #[test]
 fn w4_a_long_stream_is_written_in_constant_memory() {
-  assert!(
-    size_of::<Writer>() <= 8 * 1024 + 512,
-    "{}",
-    size_of::<Writer>()
-  );
+  assert!(size_of::<Writer>() <= 9 * 1024, "{}", size_of::<Writer>());
   assert!(size_of::<Head<'_>>() <= 1024, "{}", size_of::<Head<'_>>());
   assert!(
-    size_of::<mpegoat::Finished>() <= 5 * 1024 + 512,
+    size_of::<mpegoat::Finished>() <= 6 * 1024,
     "{}",
     size_of::<mpegoat::Finished>()
   );
@@ -621,12 +619,15 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   assert_eq!(parsed.frames.len(), 10);
   assert_eq!(finished.len(), (parsed.id3v2.len() + 10 * 417) as u64);
 
-  // A stream of no frame: the tags, and no Xing frame to hold the rest.
+  // A stream of no frame: the tags, and no Xing frame to hold the rest
+  // — and the ID3v1 title, which FFmpeg reads none of beside the ID3v2
+  // one.
   let with_tail = options.with_id3v1(Id3v1::new().with_title("W5"));
   let (stream, finished) = write(&with_tail, [], settle);
   assert_eq!(
     finished.report().uncarried(),
     [
+      Uncarried::Id3v1Unread,
       Uncarried::Encoder,
       lost,
       Uncarried::ReplayGain,
@@ -1015,18 +1016,22 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// **W10 — the fullest report a stream can have holds every line of it.**
 /// No stream has all the report's lines: a Xing frame's absence, which
 /// leaves out five things, is what the lines of what a Xing frame holds
-/// and readers drop cannot be beside; a free format stream is searched
-/// by FFmpeg from no header, so skips no frame; a text frame FFmpeg takes
-/// at the tag's top level, where it would read the frame otherwise, keeps
-/// it from reading the ID3v1 tag — a `TXXX` of a replay gain among them;
-/// and a layer I or II stream, which leaves out both tags, judges
-/// neither. The most is 30 — a sink that cannot seek under a named
-/// encoder, a delay and a replay gain, one free format frame; a version
-/// 2.4 tag whose only text of its own is empty, a chapter of a genre that
-/// opens with a number, a list, a key two frames share and a frame of 128
-/// bytes, and a chapter of no title; and every ID3v1 field cut,
-/// respelled and misread, and a genre past FFmpeg's list — and the report
-/// holds every one of them, in the order they were found, none dropped.
+/// and readers drop — and a gain it cuts — cannot be beside; a free
+/// format stream is searched by FFmpeg from no header, so skips no frame;
+/// a text frame FFmpeg takes at the tag's top level, where it would read
+/// the frame otherwise, keeps it from reading the ID3v1 tag — a `TXXX`
+/// of a replay gain among them — so the tag it does not read is named
+/// one line, where six fields it misreads are six; and a layer I or II
+/// stream, which leaves out both tags, judges neither. The most is 35 —
+/// a sink that cannot seek under a named encoder, a delay and a replay
+/// gain, one free format frame, which mpg123 finds no frame after; a
+/// version 2.4 tag whose text of its own is an empty value and a list
+/// that opens with one, a chapter of a genre that opens with a number, a
+/// list, a key two frames share and a frame of 128 bytes, and a chapter
+/// of no title, a picture of a MIME type FFmpeg skips and one whose
+/// description ends in a space; and every ID3v1 field cut, respelled and
+/// misread, and a genre past FFmpeg's list — and the report holds every
+/// one of them, in the order they were found, none dropped.
 #[test]
 fn w10_the_fullest_report_holds_every_line() {
   use mpegoat::{Chapter, Id3v1Field, Id3v2Version, Place};
@@ -1034,8 +1039,17 @@ fn w10_the_fullest_report_holds_every_line() {
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
   let frame = free_frame(first, 500, false, 1);
   // An empty first value, which FFmpeg does not take: FFmpeg takes no
-  // text from the tag, and reads the ID3v1 tag.
-  let text = [TextFrame::new(FrameId::TALB, "")];
+  // text from the tag, and reads the ID3v1 tag. And a list opening with
+  // one, which libmpg123 drops.
+  let dropped = ["", "x"];
+  let text = [
+    TextFrame::new(FrameId::TALB, ""),
+    TextFrame::list(FrameId::TIT2, &dropped),
+  ];
+  let pictures = [
+    Picture::new("image/svg+xml", b"<svg/>").with_description("skipped"),
+    Picture::new("image/png", &[1]).with_description("trimmed "),
+  ];
   let artists = ["Ana", "Bo"];
   let note = "w".repeat(130);
   let chapter = [
@@ -1056,6 +1070,7 @@ fn w10_the_fullest_report_holds_every_line() {
       Id3v2::new()
         .with_version(Id3v2Version::V4)
         .with_text(&text)
+        .with_pictures(&pictures)
         .with_chapters(&chapters),
     )
     .with_id3v1(
@@ -1074,7 +1089,7 @@ fn w10_the_fullest_report_holds_every_line() {
   let chapter = |frame| Place::ChapterText { chapter: 0, frame };
   let mut every = vec![
     Uncarried::Id3v2EmptyText { at: Place::Text(0) },
-    Uncarried::Id3v2ValuesUnread { at: chapter(1) },
+    Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
     Uncarried::Id3v2GenreRenamed { at: chapter(0) },
     Uncarried::Id3v2KeyShared {
       at: chapter(3),
@@ -1082,6 +1097,10 @@ fn w10_the_fullest_report_holds_every_line() {
     },
     Uncarried::Id3v2ChapterMisread { at: chapter(4) },
     Uncarried::Id3v2ChapterUntitled { chapter: 1 },
+    Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(1) },
+    Uncarried::Id3v2ChaptersUnread,
+    Uncarried::Id3v2PictureUnread { picture: 0 },
+    Uncarried::Id3v2DescriptionTrimmed { picture: 1 },
   ];
   for field in [
     Id3v1Field::Title,
@@ -1108,9 +1127,10 @@ fn w10_the_fullest_report_holds_every_line() {
       padding: 1000,
     },
     Uncarried::ReplayGain,
+    Uncarried::Unsynced,
     Uncarried::ShortStream { frames: 1 },
   ]);
-  assert_eq!(every.len(), 30);
+  assert_eq!(every.len(), 35);
   assert_eq!(finished.report().uncarried(), every);
 }
 
@@ -1234,7 +1254,9 @@ fn free_frame(header: FrameHeader, unpadded: usize, padding: bool, seed: u64) ->
 /// FFmpeg and symphonia do not decode, and a stream within FFmpeg's
 /// search, which FFmpeg does not open. Where no Xing frame of that length
 /// holds the tag, or the frames are longer than 2880 bytes, there is
-/// none, and its fields are reported.
+/// none, and its fields are reported. A layer I frame is of four-byte
+/// slots: a first free format frame of layer I of any other length is
+/// refused by name ([`FrameRefusal::Slots`]).
 #[test]
 fn w12_a_free_format_stream_is_taken_whole() {
   let joint = header(
@@ -1404,19 +1426,48 @@ fn w12_a_free_format_stream_is_taken_whole() {
     finished.report().uncarried(),
     [Uncarried::FreeFormat, short(6)]
   );
+
+  // And of no other length: a first frame of a part of a slot more is
+  // refused by name, padded or not, and nothing is taken — the review's
+  // header, `FF FF 00 C0`, at 217 bytes among them.
+  let mono = header(Version::Mpeg1, Layer::I, 9, 0, false, ChannelMode::Mono);
+  for padding in [false, true] {
+    for residue in 0..4 {
+      let frame = free_frame(mono, 216 + residue, padding, 0);
+      assert_eq!(frame[..4], [0xFF, 0xFF, (padding as u8) << 1, 0xC0]);
+      assert_eq!(frame.len(), 216 + 4 * padding as usize + residue);
+      let (mut writer, _) = Writer::open(&Options::new(Layer::I)).unwrap();
+      let taken = writer.frame(&frame).map(|_| ());
+      if residue == 0 {
+        taken.unwrap_or_else(|refusal| panic!("{padding}: {refusal}"));
+      } else {
+        assert_eq!(
+          taken,
+          Err(FrameRefusal::Slots { len: frame.len() }),
+          "{padding} {residue}"
+        );
+        assert_eq!(writer.len(), 0);
+        assert_eq!(writer.finish().frames(), 0);
+      }
+    }
+  }
 }
 
 /// **W13 — an encoder's Xing, Info or VBRI frame is refused as a stream's
 /// first, by name; after the first, a frame is audio whatever it holds.**
 /// Where FFmpeg and mpg123 look for an encoder's frame of counts — `Xing`
 /// or `Info` after a layer III frame's side information, `VBRI` 32 bytes
-/// after its header — a first frame that holds one is refused, naming
-/// the four letters, and opens nothing — after a frame's CRC as without
-/// one, for LAME (`-p`) writes the tag, and FFmpeg's `xing_offtbl` and
-/// mpg123's `lame_offset` look for it, at the side information's length
-/// from the header's end, the CRC not counted. The same frame after the
-/// first is taken, as readers decode it; and a layer II frame is no such
-/// frame.
+/// after its header, of version 1 and a count of bytes or frames — a
+/// first frame that holds one is refused, naming the four letters, and
+/// opens nothing — after a frame's CRC as without one, for LAME (`-p`)
+/// writes the tag, and FFmpeg's `xing_offtbl` and mpg123's `lame_offset`
+/// look for it, at the side information's length from the header's end,
+/// the CRC not counted. The same frame after the first is taken, as
+/// readers decode it; and a layer II frame is no such frame. `VBRI` of
+/// another version, or of counts of zero, FFmpeg does not take for one
+/// (`mp3_parse_vbri_tag`), and the frame is taken; where its version or
+/// counts lie past the frame — a short free format frame — FFmpeg reads
+/// them from what follows, and it is refused.
 #[test]
 fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
   for (version, mode, protected, at, signature) in [
@@ -1456,6 +1507,11 @@ fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
     assert_eq!(plain.is_protected(), protected);
     let mut tagged = silent(plain);
     tagged[at..at + 4].copy_from_slice(&signature);
+    if &signature == b"VBRI" {
+      // Version 1, and a count of frames.
+      tagged[at + 4..at + 6].copy_from_slice(&[0, 1]);
+      tagged[at + 17] = 20;
+    }
     let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
     assert_eq!(
       writer.frame(&tagged).map(|_| ()),
@@ -1481,6 +1537,72 @@ fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
   frame[36..40].copy_from_slice(b"Xing");
   let (mut writer, _) = Writer::open(&Options::new(Layer::II)).unwrap();
   assert!(writer.frame(&frame).is_ok());
+
+  // `VBRI` as FFmpeg takes it: version 1 at 40, then past the delay and
+  // the quality a count of bytes at 46 and of frames at 50, either not
+  // zero.
+  let stereo = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let vbri = |version: [u8; 2], bytes: u32, frames: u32| {
+    let mut frame = silent(stereo);
+    frame[36..40].copy_from_slice(b"VBRI");
+    frame[40..42].copy_from_slice(&version);
+    frame[46..50].copy_from_slice(&bytes.to_be_bytes());
+    frame[50..54].copy_from_slice(&frames.to_be_bytes());
+    frame
+  };
+  for (frame, taken) in [
+    // Review 2's 57: version zero, ancillary bytes.
+    (vbri([0, 0], 0, 0), true),
+    (vbri([0, 0], 4096, 20), true),
+    (vbri([0, 2], 4096, 20), true),
+    (vbri([1, 1], 4096, 20), true),
+    (vbri([0, 1], 0, 0), true),
+    (vbri([0, 1], 4096, 0), false),
+    (vbri([0, 1], 0, 20), false),
+    (vbri([0, 1], 1, 0), false),
+    (vbri([0, 1], 0, 1 << 24), false),
+  ] {
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    let judged = writer.frame(&frame).map(|_| ());
+    if taken {
+      assert_eq!(judged, Ok(()), "{:x?}", &frame[36..54]);
+    } else {
+      assert_eq!(
+        judged,
+        Err(FrameRefusal::XingFrame {
+          signature: *b"VBRI"
+        }),
+        "{:x?}",
+        &frame[36..54]
+      );
+    }
+  }
+  // A free format frame that ends before the version, or the counts:
+  // read by FFmpeg from what follows, so refused — but of a version it
+  // holds that is not 1.
+  let short = header(Version::Mpeg2, Layer::III, 9, 0, false, ChannelMode::Mono);
+  for (len, version, taken) in [
+    (40, None, false),
+    (41, None, false),
+    (42, Some([0, 1]), false),
+    (53, Some([0, 1]), false),
+    (42, Some([0, 0]), true),
+    (53, Some([0, 2]), true),
+    (54, Some([0, 1]), true),
+  ] {
+    let mut frame = free_frame(short, len, false, 1);
+    frame[4..].fill(0);
+    frame[36..40].copy_from_slice(b"VBRI");
+    if let Some(version) = version {
+      frame[40..42].copy_from_slice(&version);
+    }
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    assert_eq!(
+      writer.frame(&frame).map(|_| ()).is_ok(),
+      taken,
+      "{len} bytes, version {version:?}"
+    );
+  }
 }
 
 /// **W14 — where FFmpeg opens a stream is reported: the frames it skips,

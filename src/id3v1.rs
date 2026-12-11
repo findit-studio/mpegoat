@@ -169,7 +169,8 @@ impl<'a> Id3v1<'a> {
 
   /// The tag's 128 bytes, each field's loss added to `report` — and,
   /// where `ffmpeg_reads` it, as FFmpeg does where the ID3v2 tag gives it
-  /// no text, what FFmpeg reads otherwise.
+  /// no text, what FFmpeg reads otherwise; where it does not, that FFmpeg
+  /// reads none of what it would have.
   pub(crate) fn encode(&self, report: &mut Report, ffmpeg_reads: bool) -> [u8; ID3V1_LEN] {
     let mut tag = [0u8; ID3V1_LEN];
     tag[..3].copy_from_slice(b"TAG");
@@ -204,8 +205,27 @@ impl<'a> Id3v1<'a> {
         field: Id3v1Field::Genre,
       });
     }
+    if !ffmpeg_reads && ffmpeg_takes_any(&tag) {
+      report.push(Uncarried::Id3v1Unread);
+    }
     tag
   }
+}
+
+/// Whether FFmpeg takes anything of the tag `tag` where it reads it
+/// (`parse_tag`, `libavformat/id3v1.c` 256–277 in FFmpeg 9.0.1): a field
+/// of a byte other than a space before its first zero, a track number —
+/// ID3v1.1's zero, then a byte that is not — or a genre within its list.
+fn ffmpeg_takes_any(tag: &[u8; ID3V1_LEN]) -> bool {
+  let text = [(3, 30), (33, 30), (63, 30), (93, 4), (97, 30)]
+    .into_iter()
+    .any(|(at, len)| {
+      tag[at..at + len]
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .any(|&byte| byte != b' ')
+    });
+  text || (tag[125] == 0 && tag[126] != 0) || tag[127] <= GENRE_MAX
 }
 
 /// Writes `text` into `field` as ISO-8859-1: whether it was cut at the
@@ -282,7 +302,10 @@ mod tests {
     /// where one of those written was not ISO-8859-1's — in the fields'
     /// order; and, where FFmpeg reads the tag, as misread exactly where
     /// a byte written is past ASCII or the last is a space, and the genre
-    /// exactly where it is 192 to 254, past FFmpeg's list and not none.
+    /// exactly where it is 192 to 254, past FFmpeg's list and not none;
+    /// where it does not, the tag as unread exactly where a field holds a
+    /// byte other than a space, or there is a track, or a genre within
+    /// the list.
     #[test]
     fn t3_every_tag_is_its_fields_and_its_losses(
       texts in proptest::array::uniform5(text()),
@@ -314,6 +337,7 @@ mod tests {
         (Id3v1Field::Comment, 97, if track.is_some() { 28 } else { 30 }),
       ];
       let mut losses = Vec::new();
+      let mut held = track.is_some() || genre.is_some_and(|genre| genre <= 191);
       for ((field, at, width), text) in places.into_iter().zip(&texts) {
         let written: Vec<char> = text.chars().take(width).collect();
         let expected: Vec<u8> = written
@@ -336,9 +360,13 @@ mod tests {
         if ffmpeg_reads && (expected.iter().any(|&byte| byte >= 0x80) || expected.last() == Some(&b' ')) {
           losses.push(Uncarried::Id3v1Misread { field });
         }
+        held |= expected.iter().any(|&byte| byte != b' ');
       }
       if ffmpeg_reads && genre.is_some_and(|genre| (192..=254).contains(&genre)) {
         losses.push(Uncarried::Id3v1Misread { field: Id3v1Field::Genre });
+      }
+      if !ffmpeg_reads && held {
+        losses.push(Uncarried::Id3v1Unread);
       }
       prop_assert_eq!(report.uncarried(), &losses[..]);
       match track {
@@ -364,7 +392,8 @@ mod tests {
       .with_comment("Comment")
       .with_genre(17)
       .encode(&mut report, false);
-    assert!(report.is_empty(), "{report:?}");
+    // Beside ID3v2 text, FFmpeg reads none of it: that alone is reported.
+    assert_eq!(report.uncarried(), [Uncarried::Id3v1Unread]);
     assert_eq!(&tag[..3], b"TAG");
     assert_eq!(&tag[3..8], b"Title");
     assert!(tag[8..33].iter().all(|&byte| byte == 0));
@@ -465,6 +494,44 @@ mod tests {
     );
     let mut report = Report::new();
     assert_eq!(tag.encode(&mut report, false), bytes);
-    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(report.uncarried(), [Uncarried::Id3v1Unread]);
+  }
+
+  /// **T5 — an ID3v1 tag FFmpeg reads none of, beside ID3v2 text, is
+  /// reported where it holds anything FFmpeg would have read.** A field
+  /// of a byte other than a space, a track, a genre within FFmpeg's list
+  /// — each alone; not a tag of empty fields, of fields of spaces, and of
+  /// no genre or one past the list; and nothing of it where FFmpeg reads
+  /// the tag.
+  #[test]
+  fn t5_a_tag_ffmpeg_reads_none_of_is_reported() {
+    let unread = |tag: Id3v1<'_>, ffmpeg_reads: bool| {
+      let mut report = Report::new();
+      tag.encode(&mut report, ffmpeg_reads);
+      report.uncarried().contains(&Uncarried::Id3v1Unread)
+    };
+    let held = [
+      Id3v1::new().with_title("Only in v1"),
+      Id3v1::new().with_artist(" x"),
+      Id3v1::new().with_album("x "),
+      Id3v1::new().with_year("1999"),
+      Id3v1::new().with_comment("c"),
+      Id3v1::new().with_track(NonZeroU8::new(1).unwrap()),
+      Id3v1::new().with_genre(0),
+      Id3v1::new().with_genre(GENRE_MAX),
+    ];
+    for tag in held {
+      assert!(unread(tag, false), "{tag:?}");
+      assert!(!unread(tag, true), "{tag:?}");
+    }
+    let empty = [
+      Id3v1::new(),
+      Id3v1::new().with_title("   ").with_year("    "),
+      Id3v1::new().with_genre(GENRE_MAX + 1),
+      Id3v1::new().with_genre(0xFF),
+    ];
+    for tag in empty {
+      assert!(!unread(tag, false), "{tag:?}");
+    }
   }
 }

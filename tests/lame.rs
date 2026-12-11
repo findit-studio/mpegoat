@@ -833,3 +833,133 @@ fn e5_the_signature_is_by_the_rates_or_the_callers_word() {
     assert_eq!(&ours.xing().unwrap().id, signature);
   }
 }
+
+/// **E6 — libmpg123 decodes every frame, or the report names the stream
+/// as one it finds no spacing of.** libmpg123 looks for the next frame
+/// from the first it reads before it decodes, and of a free format
+/// stream takes the frames' length from where it finds the first's
+/// header alike (`HDR_SAMEMASK`: the channel mode among it), to 3460
+/// bytes. Written into either sink, from LAME's own frames — of free
+/// format at 400 kbit/s, and of 128 — and from frames of silence of
+/// free format at 1440 and at 4000 bytes: libmpg123's API decodes every
+/// sample the frames code, less the 529 of its decoder's delay where a
+/// Xing frame states the trim (law B2) — or the report names
+/// [`Uncarried::Unsynced`], and it decodes fewer. So the review's own: a
+/// single frame without a Xing frame decodes to nothing, of either bit
+/// rate; a stream of stereo then joint stereo, or of the two by turns,
+/// decodes short of its frames without one, and whole with one; and one
+/// of a mode throughout decodes whole.
+#[test]
+#[ignore = "requires the lame CLI and mpg123-tags"]
+fn e6_libmpg123_finds_the_spacing_or_the_report_says_it_does_not() {
+  let lame = Lame::new();
+  let corpus = Corpus::new();
+  let audio = |made: &[u8]| -> Vec<Vec<u8>> {
+    Parsed::read(made)
+      .audio()
+      .iter()
+      .map(|frame| frame.to_vec())
+      .collect()
+  };
+  let free = audio(&lame.encode(
+    "free",
+    &wave(44_100, 2, 4),
+    &["--freeformat", "-b", "400", "--resample", "44.1"],
+  ));
+  assert_eq!(free[0][2] >> 4, 0, "free format");
+  let stated = audio(&lame.encode(
+    "stated",
+    &wave(44_100, 2, 2),
+    &["-b", "128", "--resample", "44.1"],
+  ));
+  // The review's channel modes: stereo (0) and joint stereo (1), each
+  // frame's header's two bits.
+  let moded = |mode: fn(usize) -> u8| -> Vec<Vec<u8>> {
+    free[..32]
+      .iter()
+      .enumerate()
+      .map(|(index, frame)| {
+        let mut frame = frame.clone();
+        frame[3] = (frame[3] & 0x3F) | mode(index) << 6;
+        frame
+      })
+      .collect()
+  };
+  // Free format frames of silence: MPEG-1 layer III, one channel.
+  let silent = |len: usize| -> Vec<Vec<u8>> {
+    let mut frame = vec![0; len];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x00, 0xC0]);
+    vec![frame; 64]
+  };
+  let cases: [(&str, Vec<Vec<u8>>); 10] = [
+    ("one free format frame", free[..1].to_vec()),
+    ("two free format frames", free[..2].to_vec()),
+    ("eight free format frames", free[..8].to_vec()),
+    ("one frame of 128 kbit/s", stated[..1].to_vec()),
+    ("two frames of 128 kbit/s", stated[..2].to_vec()),
+    ("32 frames of stereo", moded(|_| 0)),
+    (
+      "32 frames, stereo then joint",
+      moded(|index| (index > 0) as u8),
+    ),
+    (
+      "32 frames, stereo and joint by turns",
+      moded(|index| (index % 2) as u8),
+    ),
+    ("64 free format frames of 1440 bytes", silent(1440)),
+    ("64 free format frames of 4000 bytes", silent(4000)),
+  ];
+  let mut decoded_of = Vec::new();
+  for (name, frames) in &cases {
+    for sink in [Sink::Seekable, Sink::Unseekable] {
+      let what = format!("{name}, {sink:?}");
+      let options = Options::new(Layer::III).with_sink(sink);
+      let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      let channels = if frames[0][3] >> 6 == 3 { 1 } else { 2 };
+      let trim = if finished.patch().is_some() { 529 } else { 0 };
+      let whole = (frames.len() * 1152 - trim) * channels * 2;
+      let decoded = corpus.mpg123_decoded(&corpus.put("e6.mp3", &stream));
+      let unsynced = finished.report().uncarried().contains(&Uncarried::Unsynced);
+      if unsynced {
+        assert!(decoded.pcm < whole, "{what}: {decoded:?} of {whole}");
+      } else {
+        assert_eq!(
+          (decoded.end, decoded.pcm),
+          (support::MPG123_DONE, whole),
+          "{what}: {:?}",
+          finished.report()
+        );
+      }
+      decoded_of.push((what, unsynced, decoded.pcm));
+    }
+  }
+  let held = |what: &str| {
+    decoded_of
+      .iter()
+      .find(|(name, ..)| name == what)
+      .map(|(_, unsynced, pcm)| (*unsynced, *pcm))
+      .unwrap()
+  };
+  // The review's: a single frame without a Xing frame, of either bit
+  // rate, decodes to nothing; a stream of one mode decodes whole; one
+  // that changes it does not — how much it loses is of the frames' bytes
+  // — and frames past libmpg123's hold decode to nothing.
+  assert_eq!(held("one free format frame, Unseekable"), (true, 0));
+  assert_eq!(held("one frame of 128 kbit/s, Unseekable"), (true, 0));
+  assert_eq!(held("two free format frames, Unseekable"), (false, 9_216));
+  assert_eq!(held("32 frames of stereo, Unseekable"), (false, 147_456));
+  assert!(held("32 frames, stereo then joint, Unseekable").0);
+  assert!(held("32 frames, stereo and joint by turns, Unseekable").0);
+  assert_eq!(
+    held("64 free format frames of 4000 bytes, Seekable"),
+    (true, 0)
+  );
+  // A Xing frame of the first frame's mode gives libmpg123 the spacing.
+  for name in [
+    "one free format frame",
+    "32 frames, stereo then joint",
+    "32 frames, stereo and joint by turns",
+  ] {
+    assert!(!held(&format!("{name}, Seekable")).0, "{name}");
+  }
+}

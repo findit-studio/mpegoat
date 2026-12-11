@@ -110,14 +110,18 @@
 //!
 //! A repeated frame is found by holding each text frame against those
 //! before it, and each picture against those before it: the judging
-//! allocates nothing, so it keeps no set of what it has seen. Its time
-//! grows by the square of a list's frames — 0.13 ms for 400 `TXXX`
-//! frames, 18 ms for 5,000 and 80 ms for 10,000 at open (a release build,
-//! the best of five, on an Apple M4 Pro) — which no tag made by hand
-//! comes near, and which a caller that writes tags from input it does not
-//! trust bounds by their count. Writing is linear: each frame is counted
-//! in one walk, and a string yielded in many runs is found, and its
-//! frame's encoding chosen, once.
+//! allocates nothing, so it keeps no set of what it has seen — nor does
+//! the search for a key FFmpeg reads two frames under
+//! ([`Uncarried::Id3v2KeyShared`]), which holds each frame against those
+//! before it once. Their time grows by the square of a list's frames:
+//! `Writer::open` of a tag of distinct `TXXX` frames takes about 0.7 ms
+//! for 256 of them, 2.6 ms for 512, 10 ms for 1,024 and 0.68 s for
+//! 10,000 (a release build, the best of twenty runs — of five for
+//! 10,000 — on an Apple M4 Pro) — which no tag made by hand comes near,
+//! and which a caller that writes tags from input it does not trust
+//! bounds by their count. Writing is linear: each
+//! frame is counted in one walk, and a string yielded in many runs is
+//! found, and its frame's encoding chosen, once.
 //!
 //! What is not judged: whether a frame's identifier belongs to the tag's
 //! version (`TDRC` is 2.4's, `TYER` 2.3's — a muxer's key table decides).
@@ -397,7 +401,8 @@ pub enum PictureType {
   /// Other.
   #[default]
   Other = 0,
-  /// A 32×32 PNG file icon.
+  /// A 32×32 PNG file icon: a picture of any other data is refused
+  /// ([`Id3v2Refusal::FileIcon`]).
   FileIcon = 1,
   /// Another file icon.
   OtherFileIcon = 2,
@@ -673,6 +678,27 @@ pub enum Id3v2Refusal {
     /// The picture.
     picture: usize,
   },
+  /// A picture of no byte: the frame's picture data is the picture, or
+  /// the URL a picture of the MIME type `-->` links to (ID3v2.3 §4.15,
+  /// ID3v2.4 §4.14), and FFmpeg drops a frame of none (`read_apic`,
+  /// `libavformat/id3v2.c` 684 in FFmpeg 9.0.1), as libmpg123 does.
+  #[error("picture {picture} holds no byte")]
+  EmptyPicture {
+    /// The picture.
+    picture: usize,
+  },
+  /// A picture of the type [`PictureType::FileIcon`] that is no 32×32
+  /// PNG: the type is "32x32 pixels 'file icon' (PNG only)" (ID3v2.3
+  /// §4.15, ID3v2.4 §4.14), and readers name it so whatever it holds —
+  /// FFmpeg presents a 16×16 picture of it as `32x32 pixels 'file icon'`.
+  /// Judged by the PNG's signature and its first chunk, an `IHDR` of
+  /// width and height 32 ([`PictureType::FileIcon`]);
+  /// [`PictureType::OtherFileIcon`] holds any other icon.
+  #[error("picture {picture} is a 32x32 file icon, and holds no 32x32 PNG")]
+  FileIcon {
+    /// The picture.
+    picture: usize,
+  },
   /// A second text frame of one identifier, or a second `TXXX` of one
   /// description; a second picture of one description, or a second of
   /// the file icons' two types ([`PictureType::FileIcon`],
@@ -895,6 +921,12 @@ impl<'a> Id3v2<'a> {
           return Err(Id3v2Refusal::DescriptionLen { picture, chars });
         }
       }
+      if entry.data.is_empty() {
+        return Err(Id3v2Refusal::EmptyPicture { picture });
+      }
+      if entry.kind == PictureType::FileIcon && !is_png_32(entry.data) {
+        return Err(Id3v2Refusal::FileIcon { picture });
+      }
       let icon = matches!(
         entry.kind,
         PictureType::FileIcon | PictureType::OtherFileIcon
@@ -1059,6 +1091,34 @@ impl<'a> Id3v2<'a> {
     }
     if let Some(at) = self.byte_order_mark() {
       report.push(Uncarried::Id3v2ByteOrderMark { at });
+    }
+    // What libmpg123 hands over otherwise, of a tag it reads.
+    if !self.unsync_skipped() {
+      if let Some(at) = self.text.iter().position(empty_values_dropped) {
+        report.push(Uncarried::Id3v2EmptyValuesDropped {
+          at: Place::Text(at),
+        });
+      }
+      if !self.chapters.is_empty() {
+        report.push(Uncarried::Id3v2ChaptersUnread);
+      }
+    }
+    // FFmpeg's pictures: one it skips, and of those it reads, a
+    // description it trims.
+    let read = |picture: &Picture<'_>| {
+      FFMPEG_PICTURE_TYPES
+        .iter()
+        .any(|known| picture.mime_type.eq_ignore_ascii_case(known))
+    };
+    if let Some(picture) = self.pictures.iter().position(|entry| !read(entry)) {
+      report.push(Uncarried::Id3v2PictureUnread { picture });
+    }
+    if let Some(picture) = self
+      .pictures
+      .iter()
+      .position(|entry| read(entry) && entry.description.ends_with(' '))
+    {
+      report.push(Uncarried::Id3v2DescriptionTrimmed { picture });
     }
   }
 
@@ -1664,18 +1724,72 @@ fn judge_string(string: &str, version: Id3v2Version, at: Place) -> Result<(), Id
   Ok(())
 }
 
+/// The MIME types of the pictures FFmpeg's reader presents, matched with
+/// ASCII case ignored: the rest it skips (`ff_id3v2_mime_tags` and
+/// `read_apic`, `libavformat/id3v2.c` 136–148, 646–660 in FFmpeg 9.0.1).
+const FFMPEG_PICTURE_TYPES: [&str; 10] = [
+  "image/gif",
+  "image/jpeg",
+  "image/jpg",
+  "image/jxl",
+  "image/png",
+  "image/tiff",
+  "image/bmp",
+  "image/webp",
+  "JPG",
+  "PNG",
+];
+
+/// Whether `data` is a PNG of 32×32 pixels: its eight-byte signature,
+/// then its first chunk, the `IHDR` of thirteen bytes, whose width and
+/// height are 32 (ISO/IEC 15948 5.2, 11.2.2) — what the file icon is
+/// (ID3v2.4 §4.14).
+fn is_png_32(data: &[u8]) -> bool {
+  const OPENING: [u8; 16] = *b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+  const SIZE: [u8; 8] = [0, 0, 0, 32, 0, 0, 0, 32];
+  data.get(..16) == Some(&OPENING[..]) && data.get(16..24) == Some(&SIZE[..])
+}
+
+/// Whether libmpg123 drops values of the text frame `frame`: a list —
+/// of a version 2.4 tag, which writes it in UTF-8, its values parted by a
+/// zero — that opens with an empty value and holds a byte after it.
+/// libmpg123 drops the zeros a string's bytes open with while more than
+/// one is left (`INT123_id3_to_utf8`, `src/libmpg123/id3.c` 399–405 in
+/// mpg123 1.34.1), the value's of a `TXXX` as of any text frame.
+fn empty_values_dropped(frame: &TextFrame<'_>) -> bool {
+  match frame.values() {
+    ["", rest @ ..] => {
+      // The bytes after the first value: a zero before each.
+      let after = rest
+        .iter()
+        .fold(0usize, |len, value| len.saturating_add(1 + value.len()));
+      after > 1
+    }
+    _ => false,
+  }
+}
+
 /// ID3v1's last genre in FFmpeg's list (`ID3v1_GENRE_MAX`,
 /// `libavformat/id3v1.h` in FFmpeg 9.0.1).
 const GENRE_MAX: u64 = 191;
 
-/// Whether FFmpeg reads the genre `value` as ID3v1's genre of a number it
-/// opens with — `sscanf(dst, "(%d)")`, else `sscanf(dst, "%d")`, of at
-/// most [`GENRE_MAX`] (`read_ttag`, `libavformat/id3v2.c` 356–360 in
-/// FFmpeg 9.0.1) — where the value is more than that number: not the
-/// number alone, nor within parentheses.
+/// Whether FFmpeg reads the genre `value` otherwise than written: as
+/// ID3v1's genre of a number it opens with — `sscanf(dst, "(%d)")`, else
+/// `sscanf(dst, "%d")`, of at most [`GENRE_MAX`] (`read_ttag`,
+/// `libavformat/id3v2.c` 356–360 in FFmpeg 9.0.1) — where the value is
+/// more than that number: not the number alone, nor within parentheses.
+/// And conservatively wherever the number is past C's `int`, which `%d`
+/// converts to: C leaves that conversion undefined, so the genre FFmpeg
+/// presents is the platform's to make — FFmpeg on macOS presents `Rock`,
+/// index 17, of `4294967313foo`, of `-4294967279tail` and of
+/// `(4294967313)` alike — and no value past it is the number alone the
+/// format names a genre by.
 fn genre_renamed(value: &str) -> bool {
-  // `%d`: white space, a sign, and one digit or more.
-  let number = |bytes: &[u8]| -> Option<(u64, usize)> {
+  /// What `%d` reads: white space, a sign, and one digit or more — the
+  /// number as FFmpeg's `unsigned` holds it, one below zero past every
+  /// genre; `None` within, where it is past `int`; `None` without, where
+  /// there is no number.
+  fn number(bytes: &[u8]) -> Option<Option<u64>> {
     let mut at = bytes
       .iter()
       .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))?;
@@ -1693,27 +1807,34 @@ fn genre_renamed(value: &str) -> bool {
     let magnitude = bytes[at..at + digits].iter().fold(0u64, |sum, digit| {
       sum.saturating_mul(10).saturating_add((digit - b'0') as u64)
     });
-    // Below zero, the number is past every genre as FFmpeg's unsigned.
-    let number = if negative && magnitude > 0 {
+    // `int`'s range: to 2³¹ − 1, and below zero to −2³¹.
+    let limit = if negative { 1 << 31 } else { (1 << 31) - 1 };
+    if magnitude > limit {
+      return Some(None);
+    }
+    Some(Some(if negative && magnitude > 0 {
       u64::MAX
     } else {
       magnitude
-    };
-    Some((number, at + digits))
-  };
+    }))
+  }
   let bytes = value.as_bytes();
   let read = match bytes.split_first() {
-    Some((b'(', rest)) => number(rest).map(|(number, _)| number),
+    Some((b'(', rest)) => number(rest),
     _ => None,
   }
-  .or_else(|| number(bytes).map(|(number, _)| number));
+  .or_else(|| number(bytes));
   let alone = |digits: &[u8]| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
   let bare = alone(bytes)
     || bytes
       .strip_prefix(b"(")
       .and_then(|rest| rest.strip_suffix(b")"))
       .is_some_and(alone);
-  read.is_some_and(|number| number <= GENRE_MAX) && !bare
+  match read {
+    None => false,
+    Some(None) => true,
+    Some(Some(number)) => number <= GENRE_MAX && !bare,
+  }
 }
 
 /// The keys FFmpeg takes a replay gain under from the metadata it read
@@ -2076,6 +2197,11 @@ fn filed_key<'k>(frame: &'k TextFrame<'_>) -> &'k [u8] {
 /// The key FFmpeg presents `key` under, once renamed — in the tag, by
 /// version 2.2's names too.
 fn presented_key(key: &[u8], tag: bool) -> &[u8] {
+  // Every name FFmpeg renames is a frame's identifier, of three or four
+  // bytes: a longer key, a `TXXX`'s description, is its own.
+  if key.len() > 4 {
+    return key;
+  }
   let names = if tag {
     &RENAMED[..]
   } else {
@@ -2105,14 +2231,16 @@ enum Merged {
 /// key, matched with case ignored, that is not the one taken, which it
 /// drops. Only filed frames: those of `filed`.
 fn merge_date(frames: &[TextFrame<'_>], filed: impl Fn(usize) -> bool) -> [Option<usize>; 3] {
+  // The key first: whether a frame is filed takes a walk of the frames
+  // before it, and few frames are of these keys.
   let find = |key: &[u8]| {
     (0..frames.len()).find(|&index| {
-      filed(index)
-        && filed_key(&frames[index]) == key
+      filed_key(&frames[index]) == key
         && frames[index]
           .values()
           .first()
           .is_some_and(|value| value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        && filed(index)
     })
   };
   let year = find(b"TYER").or_else(|| find(b"TYE"));
@@ -2135,7 +2263,8 @@ const DATE_KEYS: [[&[u8]; 2]; 3] = [[b"TYER", b"TYE"], [b"TDAT", b"TDA"], [b"TIM
 /// `merge_date`'s, which drops a frame of a key it takes another of, and
 /// overwrites a `date` with the date it makes. The year, day and time it
 /// merges are the format's date, and not counted. Each frame held against
-/// those before it: no set kept, nothing allocated.
+/// those before it: no set kept, nothing allocated, and the time the
+/// square of the frames'.
 fn shared_key(frames: &[TextFrame<'_>], tag: bool) -> Option<(usize, usize)> {
   let gives = |index: usize| gives_entry(&frames[index]);
   let filed_before = |index: usize| {
@@ -2156,6 +2285,10 @@ fn shared_key(frames: &[TextFrame<'_>], tag: bool) -> Option<(usize, usize)> {
       return Some(Merged::Part);
     }
     let key = filed_key(&frames[index]);
+    // The date's keys are of three or four bytes.
+    if key.len() > 4 {
+      return None;
+    }
     DATE_KEYS.iter().zip(date).find_map(|(keys, taken)| {
       let taken = taken?;
       keys
@@ -2172,9 +2305,12 @@ fn shared_key(frames: &[TextFrame<'_>], tag: bool) -> Option<(usize, usize)> {
     }
   };
   // Each frame FFmpeg presents under a key of its own: filed, and neither
-  // merged into the date nor dropped by it.
-  let presented = |index: usize| {
-    filed(index) && !matches!(merged(index), Some(Merged::Part | Merged::Dropped(_)))
+  // merged into the date nor dropped by it. Of the frames before the one
+  // the walk below holds, each that gives an entry is filed — the walk
+  // stops at the first that is not — so `gives` stands for `filed` there,
+  // and no frame's walk is walked again.
+  let presented_before = |other: usize| {
+    gives(other) && !matches!(merged(other), Some(Merged::Part | Merged::Dropped(_)))
   };
   (0..frames.len()).find_map(|index| {
     if !gives(index) {
@@ -2183,14 +2319,15 @@ fn shared_key(frames: &[TextFrame<'_>], tag: bool) -> Option<(usize, usize)> {
     if let Some(first) = filed_before(index) {
       return Some((index, first));
     }
-    if let Some(Merged::Dropped(taken)) = merged(index) {
-      return Some((index.max(taken), index.min(taken)));
+    // Filed.
+    match merged(index) {
+      Some(Merged::Dropped(taken)) => return Some((index.max(taken), index.min(taken))),
+      Some(Merged::Part) => return None,
+      Some(Merged::Year) | None => {}
     }
-    if !presented(index) {
-      return None;
-    }
+    let held = key(index);
     (0..index)
-      .find(|&other| presented(other) && key(other).eq_ignore_ascii_case(key(index)))
+      .find(|&other| presented_before(other) && key(other).eq_ignore_ascii_case(held))
       .map(|first| (index, first))
   })
 }
@@ -3479,8 +3616,12 @@ mod tests {
             description.iter_mut().for_each(ucs2);
             values.iter_mut().for_each(ucs2);
           }
-          for (_, description, _) in &mut pictures {
+          // A picture holds a byte.
+          for (_, description, data) in &mut pictures {
             ucs2(description);
+            if data.is_empty() {
+              data.push(0);
+            }
           }
           for (_, _, texts) in &mut chapters {
             texts.iter_mut().for_each(ucs2);
@@ -3730,7 +3871,7 @@ mod tests {
     );
 
     let picture =
-      |picture| refused(Id3v2::new().with_pictures(&[Picture::new("image/png", &[]), picture]));
+      |picture| refused(Id3v2::new().with_pictures(&[Picture::new("image/png", &[1]), picture]));
     for mime_type in ["image/p\0ng", "image/pn\u{e9}", "image\n"] {
       assert_eq!(
         picture(Picture::new(mime_type, &[])),
@@ -3742,6 +3883,19 @@ mod tests {
       Id3v2Refusal::Nul {
         at: Place::Picture(1)
       }
+    );
+    // A picture of no byte; a file icon that is no 32×32 PNG.
+    assert_eq!(
+      picture(Picture::new("image/png", &[]).with_description("b")),
+      Id3v2Refusal::EmptyPicture { picture: 1 }
+    );
+    assert_eq!(
+      picture(
+        Picture::new("image/png", b"\x89PNG")
+          .with_kind(PictureType::FileIcon)
+          .with_description("b")
+      ),
+      Id3v2Refusal::FileIcon { picture: 1 }
     );
 
     let none = [];
@@ -4029,9 +4183,14 @@ mod tests {
     let chapters = [Chapter::new(0, 1, &musicians)];
     taken(Id3v2::new().with_chapters(&chapters));
 
-    // Pictures.
+    // Pictures: the 32×32 file icon of a PNG's opening of that size.
     let picture = |kind, description| {
-      Picture::new("image/png", &[1, 2, 3])
+      let data: &[u8] = if kind == PictureType::FileIcon {
+        ICON
+      } else {
+        &[1, 2, 3]
+      };
+      Picture::new("image/png", data)
         .with_kind(kind)
         .with_description(description)
     };
@@ -4142,12 +4301,214 @@ mod tests {
     }
   }
 
+  /// A PNG's opening, of 32×32 pixels: its signature and its `IHDR`'s
+  /// length, name, width and height.
+  const ICON: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x20\0\0\0\x20";
+
+  /// **I19 — a file icon is a PNG of 32×32 pixels, and a picture holds a
+  /// byte, or the tag is refused by name.** The PNG's signature, then its
+  /// first chunk, an `IHDR` of thirteen bytes, of width and height 32 —
+  /// judged of the type alone, in both versions; any other picture type
+  /// holds any bytes. A picture of none is refused, of any type.
+  #[test]
+  fn i19_a_file_icon_is_a_32_by_32_png() {
+    let icon = |data: &[u8], kind: PictureType, version: Id3v2Version| {
+      let pictures = [Picture::new("image/png", data).with_kind(kind)];
+      Id3v2::new()
+        .with_version(version)
+        .with_pictures(&pictures)
+        .encode()
+        .map(|_| ())
+    };
+    let sized = |width: u8, height: u8| {
+      let mut data = ICON.to_vec();
+      data[19] = width;
+      data[23] = height;
+      data
+    };
+    let mut renamed = ICON.to_vec();
+    renamed[12] = b'i';
+    let mut long = ICON.to_vec();
+    long[11] = 14;
+    let mut unsigned = ICON.to_vec();
+    unsigned[1] = b'p';
+    let mut wide = sized(32, 32);
+    wide[18] = 1;
+    for version in [Id3v2Version::V3, Id3v2Version::V4] {
+      assert_eq!(icon(ICON, PictureType::FileIcon, version), Ok(()));
+      let mut whole = ICON.to_vec();
+      whole.extend_from_slice(&[0; 100]);
+      assert_eq!(icon(&whole, PictureType::FileIcon, version), Ok(()));
+      for data in [
+        sized(16, 16),
+        sized(32, 16),
+        sized(16, 32),
+        sized(33, 32),
+        wide.clone(),
+        renamed.clone(),
+        long.clone(),
+        unsigned.clone(),
+        ICON[..23].to_vec(),
+        b"GIF89a".to_vec(),
+      ] {
+        assert_eq!(
+          icon(&data, PictureType::FileIcon, version),
+          Err(Id3v2Refusal::FileIcon { picture: 0 }),
+          "{data:x?}"
+        );
+        for kind in [PictureType::OtherFileIcon, PictureType::Other] {
+          assert_eq!(icon(&data, kind, version), Ok(()), "{kind:?}");
+        }
+      }
+      for byte in 0..=20 {
+        let kind = PictureType::from_byte(byte).unwrap();
+        assert_eq!(
+          icon(&[], kind, version),
+          Err(Id3v2Refusal::EmptyPicture { picture: 0 }),
+          "{kind:?}"
+        );
+      }
+    }
+  }
+
+  /// **I20 — what libmpg123 hands over otherwise, and the pictures FFmpeg
+  /// skips or trims, are reported, each kind at its first.** A version
+  /// 2.4 list — a text frame's values or a `TXXX`'s — that opens with an
+  /// empty value and holds a byte after it; not one of an empty value
+  /// alone, nor one of an empty value later, nor any of a chapter's.
+  /// Chapters, where there are any. A picture of a MIME type outside
+  /// FFmpeg's list, case aside; of those it reads, a description ending
+  /// in a space — not one of a space within, nor an empty one.
+  #[test]
+  fn i20_what_mpg123_drops_and_the_pictures_ffmpeg_skips_are_reported() {
+    let report = |tag: Id3v2<'_>| {
+      let mut report = Report::new();
+      tag.misread(&mut report);
+      report
+    };
+    let dropped = |tag: Id3v2<'_>| {
+      report(tag).uncarried().iter().find_map(|line| match line {
+        Uncarried::Id3v2EmptyValuesDropped { at } => Some(*at),
+        _ => None,
+      })
+    };
+    for (values, lost) in [
+      (&["", "second"][..], true),
+      (&["", "", "x"], true),
+      (&["", "x", "y"], true),
+      (&["x", "", "y"], false),
+      (&["x", "y"], false),
+      (&[""], false),
+      (&["first"], false),
+    ] {
+      let text = [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::list(FrameId::TIT2, values),
+      ];
+      let expected = lost.then_some(Place::Text(1));
+      assert_eq!(
+        dropped(Id3v2::new().with_text(&text)),
+        expected,
+        "{values:?}"
+      );
+      let user = [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::user_list("custom", values),
+      ];
+      assert_eq!(
+        dropped(Id3v2::new().with_text(&user)),
+        expected,
+        "{values:?}"
+      );
+      // libmpg123 reads no chapter: its own line.
+      let chapters = [Chapter::new(0, 1, &text)];
+      assert_eq!(dropped(Id3v2::new().with_chapters(&chapters)), None);
+    }
+    let text = [TextFrame::new(FrameId::TIT2, "title")];
+    let chapters = [Chapter::new(0, 500, &text)];
+    assert!(
+      report(Id3v2::new().with_chapters(&chapters))
+        .uncarried()
+        .contains(&Uncarried::Id3v2ChaptersUnread)
+    );
+    assert!(report(Id3v2::new().with_text(&text)).is_empty());
+
+    let picture =
+      |mime_type, description| Picture::new(mime_type, &[1]).with_description(description);
+    for (mime_type, read) in [
+      ("image/png", true),
+      ("IMAGE/PNG", true),
+      ("image/jpeg", true),
+      ("image/jpg", true),
+      ("image/gif", true),
+      ("image/jxl", true),
+      ("image/tiff", true),
+      ("image/bmp", true),
+      ("image/webp", true),
+      ("JPG", true),
+      ("png", true),
+      ("image/svg+xml", false),
+      ("-->", false),
+      ("", false),
+      ("image/", false),
+      ("image/png ", false),
+      ("image/pngx", false),
+    ] {
+      let pictures = [picture("image/png", "a"), picture(mime_type, "b")];
+      let expected: &[Uncarried] = if read {
+        &[]
+      } else {
+        &[Uncarried::Id3v2PictureUnread { picture: 1 }]
+      };
+      assert_eq!(
+        report(Id3v2::new().with_pictures(&pictures)).uncarried(),
+        expected,
+        "{mime_type:?}"
+      );
+    }
+    for (description, trimmed) in [
+      ("Cover  ", true),
+      (" ", true),
+      ("   ", true),
+      ("Cover", false),
+      ("Co ver", false),
+      (" Cover", false),
+      ("", false),
+      ("Cover\u{3000}", false),
+    ] {
+      let pictures = [picture("image/png", "a"), picture("image/png", description)];
+      let expected: &[Uncarried] = if trimmed {
+        &[Uncarried::Id3v2DescriptionTrimmed { picture: 1 }]
+      } else {
+        &[]
+      };
+      assert_eq!(
+        report(Id3v2::new().with_pictures(&pictures)).uncarried(),
+        expected,
+        "{description:?}"
+      );
+    }
+    // A picture FFmpeg skips is named so, and not trimmed as well.
+    let pictures = [
+      picture("image/svg+xml", "skipped "),
+      picture("image/png", "trimmed "),
+    ];
+    assert_eq!(
+      report(Id3v2::new().with_pictures(&pictures)).uncarried(),
+      [
+        Uncarried::Id3v2PictureUnread { picture: 0 },
+        Uncarried::Id3v2DescriptionTrimmed { picture: 1 },
+      ]
+    );
+  }
+
   /// **I11 — what FFmpeg reads otherwise is reported, each kind at its
   /// first frame.** A text frame whose first value is empty, and is no
   /// `TXXX`; a list; a genre that opens with a number it is more than —
   /// as FFmpeg's two `sscanf` read it, a sign and white space included —
-  /// at top level, then in chapters. A number alone, and a `TXXX` of an
-  /// empty value, are read as written, and not reported.
+  /// or with a number past C's `int`, whose `%d` conversion is undefined,
+  /// at top level, then in chapters. A number alone within `int`, and a
+  /// `TXXX` of an empty value, are read as written, and not reported.
   #[test]
   fn i11_what_ffmpeg_reads_otherwise_is_reported() {
     for (value, renamed) in [
@@ -4166,7 +4527,23 @@ mod tests {
       ("Rock", false),
       ("", false),
       ("( 4)", true),
-      ("99999999999999999999x", false),
+      // Past `int`, where C leaves `%d` undefined: named, the number
+      // alone too — FFmpeg on macOS presents `Rock` of the first three.
+      ("4294967313foo", true),
+      ("-4294967279tail", true),
+      ("(4294967313)", true),
+      ("4294967313", true),
+      ("99999999999999999999x", true),
+      ("2147483648x", true),
+      ("2147483648", true),
+      ("(2147483648)", true),
+      ("-2147483649x", true),
+      ("(-2147483649)", true),
+      // Within it, as before: past the list, or below zero.
+      ("2147483647x", false),
+      ("2147483647", false),
+      ("-2147483648x", false),
+      ("(-2147483648)", false),
     ] {
       assert_eq!(genre_renamed(value), renamed, "{value:?}");
     }
@@ -4200,6 +4577,7 @@ mod tests {
           },
         },
         Uncarried::Id3v2ChapterUntitled { chapter: 0 },
+        Uncarried::Id3v2ChaptersUnread,
       ]
     );
     assert!(tag.gives_text());
@@ -4342,6 +4720,7 @@ mod tests {
           },
         },
         Uncarried::Id3v2ChapterUntitled { chapter: 0 },
+        Uncarried::Id3v2ChaptersUnread,
       ]
     );
 
@@ -4360,12 +4739,16 @@ mod tests {
       let long = [new(b"TIT2", &title)];
       let chapters = [Chapter::new(0, 1, &short), Chapter::new(1, 2, &long)];
       let tag = Id3v2::new().with_version(version).with_chapters(&chapters);
-      let expected = misread.then_some(Uncarried::Id3v2ChapterMisread {
-        at: Place::ChapterText {
-          chapter: 1,
-          frame: 0,
-        },
-      });
+      let expected: Vec<Uncarried> = misread
+        .then_some(Uncarried::Id3v2ChapterMisread {
+          at: Place::ChapterText {
+            chapter: 1,
+            frame: 0,
+          },
+        })
+        .into_iter()
+        .chain([Uncarried::Id3v2ChaptersUnread])
+        .collect();
       assert_eq!(
         report(tag).uncarried(),
         expected.as_slice(),

@@ -412,7 +412,8 @@ fn values(frame: &TextFrame<'_>) -> String {
 /// with their MIME type, type, description and bytes, the table of
 /// contents — top-level, ordered, listing every chapter — and each
 /// chapter with its span and its own frames. The report names what
-/// FFmpeg reads otherwise: the empty text and the lists. A version 2.3 tag unsynchronised whole, which
+/// FFmpeg reads otherwise — the empty text and the lists — and the
+/// chapters libmpg123 reads none of. A version 2.3 tag unsynchronised whole, which
 /// FFmpeg's reader does not read as the format says (law F4), is read
 /// here. And the frames behind the tag are all found: the tag's size is
 /// the size it states.
@@ -479,7 +480,7 @@ fn r4_an_independent_reader_reads_back_the_tag() {
           .with_kind(PictureType::FrontCover)
           .with_description(strings[1]),
         Picture::new("image/png", &png).with_kind(PictureType::Artist),
-        Picture::new("image/gif", &[]).with_description("empty"),
+        Picture::new("image/gif", &[0x47]).with_description("one byte"),
       ];
       let inner = [
         [
@@ -526,6 +527,9 @@ fn r4_an_independent_reader_reads_back_the_tag() {
       }
       if !misread {
         expected.push(Uncarried::Id3v2ChapterUntitled { chapter: 2 });
+        // And libmpg123, which skips the misread tag whole, reads no
+        // chapter of any other.
+        expected.push(Uncarried::Id3v2ChaptersUnread);
       }
       assert_eq!(finished.report().uncarried(), expected, "{what}");
 

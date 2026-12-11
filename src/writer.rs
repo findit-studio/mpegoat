@@ -104,12 +104,12 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 8.5 KiB, a [`Head`] about 700 bytes, and neither
+//! A [`Writer`] is about 9 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 8.5
+//! are the caller's own, borrowed until the head is written. Of the 9
 //! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — and about 2 KiB the
+//! stream's may be, twice a stated bit rate's — and about 2.5 KiB the
 //! report, which holds every line it can have. Nothing here allocates, so
 //! no allocation can fail.
 
@@ -121,7 +121,7 @@ use crate::{
   id3v1::{ID3V1_LEN, Id3v1},
   id3v2::{Head, Id3v2, Id3v2Refusal, TagGain},
   report::{Reader, Report, Uncarried},
-  xing::{Bag, Encoder, Fields, Gapless, ReplayGain, XingFrame},
+  xing::{Bag, Encoder, Fields, Gain, Gapless, ReplayGain, XingFrame},
 };
 
 /// Whether the bytes a stream is written to can be written again.
@@ -341,6 +341,15 @@ pub enum FrameRefusal {
   /// a frame's end by the length they found its first of.
   #[error("a frame of free format and one of a stated bit rate in one stream")]
   FreeFormat,
+  /// A stream's first free format frame of layer I whose length is no
+  /// whole count of four bytes: a layer I frame is of four-byte slots, its
+  /// padding one slot more (ISO/IEC 11172-3 2.1, 2.4.2.3), so no frame is
+  /// of such a length, and the stream's every frame would take it.
+  #[error("a free format layer I frame of {len} bytes, no whole count of its four-byte slots")]
+  Slots {
+    /// The bytes handed in.
+    len: usize,
+  },
   /// A frame of another length than its header states, cut short or more
   /// than one frame — or, in a free format stream, than the stream's
   /// first frame states: its length, a slot more or less by each frame's
@@ -369,10 +378,25 @@ pub enum FrameRefusal {
   /// where they find it first: FFmpeg looks for `Xing` and `Info` after a
   /// layer III frame's side information, and for `VBRI` 32 bytes after
   /// its header (`mp3_parse_info_tag` and `mp3_parse_vbri_tag`,
-  /// `libavformat/mp3dec.c` 181, 305–307, 338 in FFmpeg 9.0.1), and
+  /// `libavformat/mp3dec.c` 181, 305–315, 338 in FFmpeg 9.0.1), and
   /// mpg123 for the first two. Split from an
   /// encoder's file, its frames are handed in without it: this writer
   /// writes its own of the stream it is handed, where it writes one.
+  ///
+  /// `VBRI` is refused where FFmpeg takes the frame for one: of version
+  /// 1, and of a count of bytes or of frames that is not zero (`VBRI`'s
+  /// version at 40 and counts at 46 and 50, `mp3_parse_vbri_tag` and
+  /// `mp3_parse_vbr_tags`, 305–315, 341–342), or where those fields lie
+  /// past the frame, which FFmpeg reads from what follows. Of any other
+  /// version, or of counts of zero, the four letters are audio's bytes —
+  /// ancillary data, say — which both readers decode as audio, and the
+  /// frame is taken. `Xing` and `Info` are refused on the four letters:
+  /// mpg123 skips the frame wherever the side information before them is
+  /// zeros, whatever follows (`check_lame_tag`, `src/libmpg123/parse.c`
+  /// 133–192 in mpg123 1.34.1), and FFmpeg acts on the frame's fields
+  /// whatever its counts — it trims the audio by a delay beside an
+  /// encoder string it knows, and takes the gain and the encoder under
+  /// the tag's CRC (`mp3_parse_info_tag`, 247–296).
   #[error("the stream's first frame is an encoder's {} frame, not audio", signature.escape_ascii())]
   XingFrame {
     /// The four letters found where readers look for them: `Xing`,
@@ -537,7 +561,8 @@ const fn concatenated_to_ffmpeg(bytes: u64, after: u64) -> bool {
 /// The four letters of an encoder's Xing, Info or VBRI frame, where
 /// readers look for them in a stream's first frame: `Xing` or `Info`
 /// after a layer III frame's side information, `VBRI` 32 bytes after its
-/// header (see [`FrameRefusal::XingFrame`]); `None` of any other frame.
+/// header, of a version and counts FFmpeg takes it by (see
+/// [`FrameRefusal::XingFrame`]); `None` of any other frame.
 fn signature(header: FrameHeader, frame: &[u8]) -> Option<[u8; 4]> {
   if header.layer() != Layer::III {
     return None;
@@ -545,7 +570,46 @@ fn signature(header: FrameHeader, frame: &[u8]) -> Option<[u8; 4]> {
   let at = |at: usize| frame.get(at..at + 4)?.first_chunk::<4>().copied();
   at(4 + header.side_info_len())
     .filter(|found| found == b"Xing" || found == b"Info")
-    .or_else(|| at(4 + 32).filter(|found| found == b"VBRI"))
+    .or_else(|| {
+      let found = at(4 + 32).filter(|found| found == b"VBRI")?;
+      // FFmpeg's: of version 1, then past the delay and the quality, a
+      // count of bytes and one of frames, either not zero. A field past
+      // the frame FFmpeg reads from what follows it: taken.
+      let taken = match (frame.get(40..42), frame.get(46..54)) {
+        (Some(version), _) if version != [0, 1] => false,
+        (Some(_), Some(counts)) => counts.iter().any(|&byte| byte != 0),
+        _ => true,
+      };
+      taken.then_some(found)
+    })
+}
+
+/// The header bits libmpg123 holds a free format stream's next frame to
+/// its first, to find the frames' length: the sync bits, the version,
+/// the layer, the bit rate index, the sample rate and the channel mode
+/// (`HDR_SAMEMASK`, `src/libmpg123/mpeghead.h` 81 in mpg123 1.34.1).
+const MPG123_SAMEMASK: u32 = 0xFFFE_FCC0;
+
+/// The most bytes of a frame libmpg123 takes, its header's four among
+/// them: it holds 3456 after the header (`MAXFRAMESIZE`,
+/// `src/libmpg123/frame.h` 31 in mpg123 1.34.1), and searches a free
+/// format frame's next to the same reach (`guess_freeformat_framesize`,
+/// `parse.c` 752).
+const MPG123_FRAME_MAX: usize = 3456 + 4;
+
+/// Whether libmpg123 finds `header` alike, under [`MPG123_SAMEMASK`], in
+/// four of `bytes` starting at an offset of `from` or more: the offsets
+/// it searches from a frame's header, `bytes` the frame's own, or its
+/// last three and the next frame's first three. It searches from the
+/// fifth byte after the header's first (`guess_freeformat_framesize`,
+/// `src/libmpg123/parse.c` 751–760 in mpg123 1.34.1).
+fn mpg123_alike(header: FrameHeader, bytes: &[u8], from: usize) -> bool {
+  let want = header.bits() & MPG123_SAMEMASK;
+  bytes
+    .windows(4)
+    .skip(from)
+    .filter_map(|window| window.first_chunk::<4>())
+    .any(|&window| u32::from_be_bytes(window) & MPG123_SAMEMASK == want)
 }
 
 /// The header bits FFmpeg's demuxer holds two consecutive frames to before
@@ -601,6 +665,10 @@ pub struct Writer {
   /// The bytes of each frame of a free format stream but for its padding:
   /// its first frame's; zero in a stream of the table's bit rates.
   free_len: u64,
+  /// The last three bytes of a free format stream's first frame, where
+  /// no Xing frame comes before it: libmpg123 searches from its header
+  /// into the next frame's ([`Uncarried::Unsynced`]).
+  free_tail: [u8; 3],
   /// Whether the Xing frame is signed `Xing`: the options state a
   /// variable bit rate, or a frame differed in bit rate from the Xing
   /// frame.
@@ -705,6 +773,7 @@ impl Writer {
         pair: None,
       },
       free_len: 0,
+      free_tail: [0; 3],
       vbr: options.vbr,
       audio_crc: 0,
       gapless: None,
@@ -820,6 +889,9 @@ impl Writer {
         if frame.len() <= least {
           return Err(FrameRefusal::Truncated { len: frame.len() });
         }
+        if header.layer() == Layer::I && !frame.len().is_multiple_of(4) {
+          return Err(FrameRefusal::Slots { len: frame.len() });
+        }
         frame.len() as u64
       }
       _ => return Err(FrameRefusal::FreeFormat),
@@ -885,6 +957,36 @@ impl Writer {
       }
       if header.bit_rate_index() == 0 {
         self.report.push(Uncarried::FreeFormat);
+      }
+    }
+    // libmpg123's search for a free format stream's frame length, from
+    // the first frame it reads: this one, where no Xing frame comes
+    // before it, which `finish` searches once it is filled.
+    if header.bit_rate_index() == 0 {
+      let unsynced = if frame.len() > MPG123_FRAME_MAX {
+        true
+      } else if self.xing.is_some() {
+        false
+      } else if opens {
+        // A first frame of its header alike within it.
+        let tail = &frame[frame.len() - 3..];
+        self.free_tail.copy_from_slice(tail);
+        mpg123_alike(header, frame, 5)
+      } else if self.frames == 1 {
+        // The second, of another channel mode; or four bytes alike across
+        // the two.
+        let first = self.first.unwrap_or(header);
+        let mut across = [0u8; 6];
+        across[..3].copy_from_slice(&self.free_tail);
+        across[3..].copy_from_slice(&frame[..3]);
+        let before = (self.free_len as usize + first.padding_len() as usize).saturating_sub(3);
+        (header.bits() ^ first.bits()) & MPG123_SAMEMASK != 0
+          || mpg123_alike(first, &across, 5usize.saturating_sub(before))
+      } else {
+        false
+      };
+      if unsynced {
+        self.report.push(Uncarried::Unsynced);
       }
     }
     self.vbr |= self
@@ -983,6 +1085,21 @@ impl Writer {
           audio_crc,
         });
         len = len.saturating_add(frame.len() as u64);
+        // libmpg123 searches a free format stream's frame length from the
+        // Xing frame, filled: four bytes within it, or across it and the
+        // first frame, alike its header, it would take for the next.
+        if let Some(first) = first.filter(|_| free) {
+          let bytes = frame.as_bytes();
+          let tail = bytes.len().saturating_sub(3);
+          let mut across = [0u8; 6];
+          across[..3].copy_from_slice(&bytes[tail..]);
+          across[3..].copy_from_slice(&first.to_bytes()[..3]);
+          if mpg123_alike(frame.header(), bytes, 5)
+            || mpg123_alike(frame.header(), &across, 5usize.saturating_sub(tail))
+          {
+            report.push(Uncarried::Unsynced);
+          }
+        }
         // Counted, and taken for a concatenated file's count by FFmpeg:
         // named.
         if id3v1.is_some() && concatenated_to_ffmpeg(bytes, ID3V1_LEN as u64) {
@@ -1021,10 +1138,16 @@ impl Writer {
             reader: Reader::Mpg123,
           });
         }
-        // Written, and not read: by FFmpeg beside no gain, by mpg123 in
-        // any case.
+        // Stated finer than the tag holds: written cut, and named.
+        let cut = |gain: Option<Gain>| gain.map_or(0, |gain| gain.cut());
+        let (track, album) = (cut(replay_gain.track()), cut(replay_gain.album()));
+        if track != 0 || album != 0 {
+          report.push(Uncarried::ReplayGainCut { track, album });
+        }
+        // Written, and not read: by FFmpeg beside no gain, or rounded to
+        // its unknown, zero; by mpg123 in any case.
         if replay_gain.peak() != 0 {
-          if !replay_gain.has_gain() {
+          if !replay_gain.has_gain() || replay_gain.peak_to_ffmpeg() == 0 {
             report.push(Uncarried::ReplayGainPeakUnread {
               reader: Reader::Ffmpeg,
             });
@@ -1056,6 +1179,11 @@ impl Writer {
         None
       }
     };
+    // A lone frame with no Xing frame before it, which libmpg123 finds no
+    // frame after.
+    if frames == 1 && patch.is_none() {
+      report.push(Uncarried::Unsynced);
+    }
     if id3v1.is_some() {
       len = len.saturating_add(ID3V1_LEN as u64);
     }

@@ -44,10 +44,11 @@
 //! | the tag CRC's reach | the frame's first 190 bytes, whatever the stream (465): on past the field's own place, still zero, and past the end of a frame shorter than that | every byte before the field: 190 for MPEG-1's two channels, 175 for its one and for the lower sampling frequencies' two, 167 for their one | LAME's rule (`PutLameVBR`), which LAME's own files keep (the law E1), and the one FFmpeg's own reader checks (`mp3_parse_info_tag`, `mp3dec.c` 289–296): on any other stream than MPEG-1 stereo FFmpeg's writer fails its own reader's check, which then drops the replay gain and the encoder's name |
 //! | the frame's bit rate | the nearest to the codec parameters' bit rate, raised until the tag fits (194–220) | the same where the caller states that rate ([`Options::with_bit_rate`](crate::Options::with_bit_rate)); else the first audio frame's, raised until the tag fits | the writer is handed frames, not codec parameters; the two agree on every constant bit rate stream |
 //! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | the header and zeros: a silent frame | a stream cut short before its patch states no count it does not have |
-//! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes | the writer is no part of libavformat, and names nothing the caller did not |
+//! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes; a name with a zero before a byte that is not refused by name ([`LameRefusal::EncoderNul`]) | the writer is no part of libavformat, and names nothing the caller did not; FFmpeg's reader hands the string over to its first zero (`mp3dec.c` 296), and would drop the rest |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
 //! | a first packet's skip below 529 samples | a delay of zero (372) | refused by name ([`LameRefusal::Skip`]) | the tag counts the delay from the decoder's 529, and readers drop `delay + 529`: written as zero, it drops audio the packet kept |
-//! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]) | the same |
+//! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]); a gain in hundred-thousandths of a decibel judged as stated, before it is cut ([`LameRefusal::GainMicrobels`]) | the same: 51.19999 dB is past the tag's 51.1, though its tenths are not |
+//! | a replay gain finer than a tenth of a decibel | cut to the tenth toward zero (437, 444) | the same, and the part cut kept ([`Gain::cut`]) and reported where the gain is written ([`Uncarried::ReplayGainCut`](crate::Uncarried::ReplayGainCut)) | the tag holds tenths; a value written otherwise than stated is a loss |
 //! | a replay gain's originator | none: the three bits are left zero (436–448) | determined automatically, `011`, as LAME writes it (`VbrTag.c` 688 in LAME 4.0), unless the caller says otherwise ([`Originator`]) | zero is the format's word for a gain not set, and mpg123 so takes it: a gain written FFmpeg's way is one it does not apply |
 //! | a last packet that states no discard | a padding of zero (374) | [`Gapless::from_skip_samples`] is told a discard, and makes a padding of 529 of a discard of zero | a function of two numbers is not told that one of them was missing. FFmpeg, mpg123 and LAME's decoder trim the same either way (`mp3dec.c` 264); Apple's decoder takes the padding as it is written, and decodes 529 samples more of a file that states zero |
 //! | the byte counts past 2³¹ − 1 | signed overflow, undefined (`int32_t size`, 121, 298) | counted in 64 bits, and a frame that would pass the field's 2³² − 1 refused by name | [`FrameRefusal::StreamTooLong`](crate::FrameRefusal::StreamTooLong) |
@@ -138,6 +139,31 @@ pub enum LameRefusal {
     /// The tenths of a decibel offered.
     tenths: i32,
   },
+  /// An encoder's short version string holding a zero before a byte that
+  /// is not: FFmpeg's reader hands the string over as a C string, ended
+  /// at its first zero (`mp3_parse_info_tag`'s `av_dict_set`,
+  /// `libavformat/mp3dec.c` 296 in FFmpeg 9.0.1), and so would drop what
+  /// follows it. Zeros that only fill the string out to its nine bytes
+  /// are taken.
+  #[error(
+    "the encoder's short version string holds a zero at byte {at} before a byte that is not, \
+     where FFmpeg's reader ends it"
+  )]
+  EncoderNul {
+    /// The first zero's place in the string.
+    at: usize,
+  },
+  /// A replay gain stated in hundred-thousandths of a decibel past the
+  /// ±51.1 dB the tag holds (±5,110,000), judged before it is cut to the
+  /// tenth: 51.19999 dB is past it, though its tenths are not.
+  #[error(
+    "a replay gain of {microbels} hundred-thousandths of a decibel is past the ±5110000 the \
+     LAME tag holds"
+  )]
+  GainMicrobels {
+    /// The hundred-thousandths of a decibel offered.
+    microbels: i32,
+  },
 }
 
 /// The encoder's short version string: the nine bytes the LAME extension
@@ -190,30 +216,66 @@ impl Encoder {
   pub const LAVF_LAME: Self = Self(*b"Lavf lame");
 
   /// The string `name`, zero-filled to nine bytes; refused past nine
-  /// ([`LameRefusal::EncoderLen`]).
+  /// ([`LameRefusal::EncoderLen`]), and where a zero comes before a byte
+  /// that is not, which FFmpeg's reader would end the string at
+  /// ([`LameRefusal::EncoderNul`]). Zeros at its end are taken: they are
+  /// the filling.
   pub const fn new(name: &[u8]) -> Result<Self, LameRefusal> {
     if name.len() > 9 {
       return Err(LameRefusal::EncoderLen { len: name.len() });
     }
     let mut bytes = [0u8; 9];
+    let mut zero = None;
     let mut i = 0;
     while i < name.len() {
+      match (name[i], zero) {
+        (0, None) => zero = Some(i),
+        (0, Some(_)) => {}
+        (_, Some(at)) => return Err(LameRefusal::EncoderNul { at }),
+        (_, None) => {}
+      }
       bytes[i] = name[i];
       i += 1;
     }
     Ok(Self(bytes))
   }
 
-  /// The first nine bytes of `name`, or all of it zero-filled: what
-  /// FFmpeg's muxer makes of a stream's `encoder` tag (`mp3enc.c` 255).
+  /// What FFmpeg's muxer makes of a stream's `encoder` tag `name`, a C
+  /// string — its bytes to the first zero, or all of it: the first nine
+  /// of them, zero-filled; and of `Lavc libmp3lame`, the string
+  /// libavcodec's libmp3lame names under `-bitexact`, [`Self::LAVF_LAME`]
+  /// (`mp3enc.c` 250–255 in FFmpeg 9.0.1).
   pub const fn truncated(name: &[u8]) -> Self {
+    let mut len = 0;
+    while len < name.len() && name[len] != 0 {
+      len += 1;
+    }
+    let (name, _) = name.split_at(len);
+    if len > 9 && Self::equal(name, b"Lavc libmp3lame") {
+      return Self::LAVF_LAME;
+    }
     let mut bytes = [0u8; 9];
     let mut i = 0;
-    while i < name.len() && i < 9 {
+    while i < len && i < 9 {
       bytes[i] = name[i];
       i += 1;
     }
     Self(bytes)
+  }
+
+  /// Whether `a` and `b` are the same bytes, in a `const fn`.
+  const fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+      return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+      if a[i] != b[i] {
+        return false;
+      }
+      i += 1;
+    }
+    true
   }
 
   /// The nine bytes.
@@ -475,10 +537,18 @@ impl Originator {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Gain {
   tenths: i16,
+  /// The hundred-thousandths of a decibel the gain was stated in past
+  /// its tenth, which the tag has no place for: zero of a gain stated in
+  /// tenths.
+  cut: i16,
   originator: Originator,
 }
 
 impl Gain {
+  /// The most hundred-thousandths of a decibel a gain is, either way:
+  /// the tag's ±51.1 dB.
+  const MICROBELS_MAX: i32 = 511 * 10_000;
+
   /// A gain of `tenths` tenths of a decibel, determined automatically
   /// ([`Originator::Automatic`]); refused past ±511
   /// ([`LameRefusal::Gain`]).
@@ -488,23 +558,43 @@ impl Gain {
     }
     Ok(Self {
       tenths: tenths as i16,
+      cut: 0,
       originator: Originator::Automatic,
     })
   }
 
   /// The gain libavutil states as `microbels` hundred-thousandths of a
-  /// decibel (`AVReplayGain`), cut to the tenth toward zero as FFmpeg's
-  /// muxer cuts it (`mp3enc.c` 437, 444); refused past ±51.1 dB, where
-  /// FFmpeg writes its low nine bits. Determined automatically, as
-  /// [`Gain::from_tenths`]: FFmpeg's muxer writes the field with no
-  /// originator, which [`Originator::Unset`] is for.
+  /// decibel (`AVReplayGain`), refused past ±51.1 dB — ±5,110,000, judged
+  /// as stated, before it is cut ([`LameRefusal::GainMicrobels`]). The
+  /// tag holds tenths of a decibel: a gain finer than them is cut to the
+  /// tenth toward zero, as FFmpeg's muxer cuts it (`mp3enc.c` 437, 444 in
+  /// FFmpeg 9.0.1), and the part cut kept ([`Self::cut`]), which the
+  /// writer reports where it writes the gain
+  /// ([`Uncarried::ReplayGainCut`](crate::Uncarried::ReplayGainCut)).
+  /// Determined automatically, as [`Gain::from_tenths`]: FFmpeg's muxer
+  /// writes the field with no originator, which [`Originator::Unset`] is
+  /// for.
   pub const fn from_microbels(microbels: i32) -> Result<Self, LameRefusal> {
-    Self::from_tenths(microbels / 10_000)
+    if microbels < -Self::MICROBELS_MAX || microbels > Self::MICROBELS_MAX {
+      return Err(LameRefusal::GainMicrobels { microbels });
+    }
+    Ok(Self {
+      tenths: (microbels / 10_000) as i16,
+      cut: (microbels % 10_000) as i16,
+      originator: Originator::Automatic,
+    })
   }
 
   /// The gain, in tenths of a decibel.
   pub const fn tenths(&self) -> i16 {
     self.tenths
+  }
+
+  /// The hundred-thousandths of a decibel the gain was stated in past
+  /// its tenth, of its sign, which the tag does not hold: what
+  /// [`Gain::from_microbels`] cut, and zero of a gain stated in tenths.
+  pub const fn cut(&self) -> i16 {
+    self.cut
   }
 
   /// Who set the gain.
@@ -551,7 +641,10 @@ impl ReplayGain {
   }
 
   /// The peak signal amplitude, in 2⁻²³ of full scale — `1 << 23` is full
-  /// scale — as LAME writes it; zero where unknown.
+  /// scale — as LAME writes it; zero where unknown. FFmpeg hands it over
+  /// in hundred-thousandths of full scale, rounded to the nearest, and so
+  /// a peak below 42 as unknown, which is reported
+  /// ([`Uncarried::ReplayGainPeakUnread`](crate::Uncarried::ReplayGainPeakUnread)).
   pub const fn peak(&self) -> u32 {
     self.peak
   }
@@ -636,6 +729,15 @@ impl ReplayGain {
   /// Whether it states a gain: the track's or the album's.
   pub(crate) const fn has_gain(&self) -> bool {
     self.track.is_some() || self.album.is_some()
+  }
+
+  /// The peak as FFmpeg hands it over beside a gain: in hundred-thousandths
+  /// of full scale (`AVReplayGain`), rounded to the nearest
+  /// (`av_rescale(v, 100000, 1 << 23)`, `libavformat/mp3dec.c` 224–225 in
+  /// FFmpeg 9.0.1) — that API's precision — and zero, its unknown, of a
+  /// peak below 42.
+  pub(crate) const fn peak_to_ffmpeg(&self) -> u64 {
+    (self.peak as u64 * 100_000 + (1 << 22)) >> 23
   }
 }
 
@@ -1097,6 +1199,37 @@ mod tests {
       Encoder::truncated(b"Lavc62.11.100 libmp3lame").as_bytes(),
       b"Lavc62.11"
     );
+    // A zero before a byte that is not is refused, at the first zero:
+    // FFmpeg's reader ends the string there. Zeros filling it out are
+    // taken.
+    assert_eq!(
+      Encoder::new(b"LAME\0TAIL"),
+      Err(LameRefusal::EncoderNul { at: 4 })
+    );
+    assert_eq!(
+      Encoder::new(b"\0\0A"),
+      Err(LameRefusal::EncoderNul { at: 0 })
+    );
+    assert_eq!(
+      Encoder::new(b"LAME\0\0").map(|encoder| *encoder.as_bytes()),
+      Ok(*b"LAME\0\0\0\0\0")
+    );
+    assert_eq!(Encoder::new(b"Lavf\0\0\0\0\0"), Ok(Encoder::LAVF));
+    // FFmpeg's muxer reads the `encoder` tag as a C string, and names
+    // libmp3lame under `-bitexact` its own way.
+    assert_eq!(
+      Encoder::truncated(b"LAME\0TAIL"),
+      Encoder::new(b"LAME").unwrap()
+    );
+    assert_eq!(Encoder::truncated(b"Lavc libmp3lame"), Encoder::LAVF_LAME);
+    assert_eq!(
+      Encoder::truncated(b"Lavc libmp3lame\0x").as_bytes(),
+      Encoder::LAVF_LAME.as_bytes()
+    );
+    assert_eq!(
+      Encoder::truncated(b"Lavc libm"),
+      Encoder::new(b"Lavc libm").unwrap()
+    );
 
     let gapless = Gapless::new(576, 1_200).unwrap();
     assert_eq!((gapless.delay(), gapless.padding()), (576, 1_200));
@@ -1167,6 +1300,45 @@ mod tests {
       Originator::Automatic
     );
     assert_eq!(Gain::from_microbels(-649_999).unwrap().tenths(), -64);
+    // Hundred-thousandths of a decibel are judged as stated, before they
+    // are cut: ±51.1 dB taken, a hundred-thousandth past it refused —
+    // 51.19999 dB too, whose tenths are 511 — and what is cut kept, of
+    // its sign; a gain of whole tenths cuts nothing.
+    for microbels in [5_110_000, -5_110_000] {
+      let gain = Gain::from_microbels(microbels).unwrap();
+      assert_eq!(
+        (gain.tenths(), gain.cut()),
+        ((microbels / 10_000) as i16, 0)
+      );
+      assert_eq!(gain, Gain::from_tenths(microbels / 10_000).unwrap());
+    }
+    for microbels in [
+      5_110_001,
+      -5_110_001,
+      5_119_999,
+      -5_119_999,
+      i32::MAX,
+      i32::MIN,
+    ] {
+      assert_eq!(
+        Gain::from_microbels(microbels),
+        Err(LameRefusal::GainMicrobels { microbels })
+      );
+    }
+    for (microbels, tenths, cut) in [
+      (-649_999, -64, -9_999),
+      (123_456, 12, 3_456),
+      (5_109_999, 510, 9_999),
+      (-1, 0, -1),
+    ] {
+      let gain = Gain::from_microbels(microbels).unwrap();
+      assert_eq!((gain.tenths(), gain.cut()), (tenths, cut));
+      assert_eq!(
+        gain.field(1),
+        Gain::from_tenths(tenths.into()).unwrap().field(1)
+      );
+    }
+    assert_eq!(Gain::from_tenths(-65).unwrap().cut(), 0);
     assert_eq!(
       Gain::from_tenths(512),
       Err(LameRefusal::Gain { tenths: 512 })

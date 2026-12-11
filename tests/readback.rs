@@ -26,7 +26,9 @@ use mpegoat::{
   PictureType, Place, Reader, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use serde_json::Value;
-use support::{Corpus, Mpg123Tags, Parsed, SOURCES, header, silent, write};
+use support::{
+  ChapterSizes, Corpus, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES, header, silent, write,
+};
 
 /// The samples of each channel FFmpeg decodes `file` to.
 fn ffmpeg_hears(corpus: &Corpus, file: &Path, channels: u8) -> i64 {
@@ -1351,7 +1353,8 @@ fn tags(corpus: &Corpus, file: &Path) -> Value {
 /// field that ends in spaces, `ÿ` and a year of spaces: FFprobe reads
 /// each otherwise, and the report names each by its field, the ASCII
 /// comment read as given and not named. Beside an ID3v2 tag that gives
-/// FFmpeg text, FFmpeg reads no ID3v1 field, and none is named; beside
+/// FFmpeg text, FFmpeg reads no ID3v1 field, and the tag is named whole
+/// ([`Uncarried::Id3v1Unread`]), no field of it; beside
 /// one that gives it none — a title of no character, which it drops — it
 /// reads the ID3v1 tag, and each field is named as when alone — a
 /// chapter's text its own, not the tag's. Beside a version 2.3 tag it
@@ -1462,7 +1465,8 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   misread(&read, finished.report().uncarried());
   assert_eq!(finished.report().uncarried().len(), 4);
 
-  // Beside an ID3v2 tag of text, FFmpeg reads no ID3v1 field: none named.
+  // Beside an ID3v2 tag of text, FFmpeg reads no ID3v1 field: the tag
+  // named whole, and no field of it.
   let title = [TextFrame::new(FrameId::TIT2, "B6")];
   let options = Options::new(Layer::III)
     .with_id3v2(Id3v2::new().with_text(&title))
@@ -1471,7 +1475,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let read = tags(&corpus, &corpus.put("both.mp3", &stream));
   assert_eq!(read["title"], "B6");
   assert_eq!(read["artist"], Value::Null);
-  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  assert_eq!(finished.report().uncarried(), [Uncarried::Id3v1Unread]);
 
   // Beside an ID3v2 tag that gives FFmpeg no text, it reads the ID3v1
   // tag: each field named as when alone.
@@ -1500,8 +1504,10 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   assert_eq!(probed["chapters"][0]["tags"]["title"], "Overture");
   let report = finished.report().uncarried();
   assert_eq!(report[0], Uncarried::Id3v2EmptyText { at: Place::Text(0) });
-  misread(&read, &report[1..]);
-  assert_eq!(report.len(), 5);
+  // libmpg123 hands over no chapter.
+  assert_eq!(report[1], Uncarried::Id3v2ChaptersUnread);
+  misread(&read, &report[2..]);
+  assert_eq!(report.len(), 6);
 
   // ID3v1's genres past FFmpeg's list it reads as none: named. 255 is
   // none, as written.
@@ -1745,7 +1751,12 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
         frame: 0,
       },
     });
-    assert_eq!(finished.report().uncarried(), named.as_slice(), "{text:?}");
+    // And libmpg123 hands over no chapter.
+    let expected: Vec<Uncarried> = named
+      .into_iter()
+      .chain([Uncarried::Id3v2ChaptersUnread])
+      .collect();
+    assert_eq!(finished.report().uncarried(), expected, "{text:?}");
   }
 
   // A chapter of no title FFmpeg titles with its element identifier,
@@ -1895,7 +1906,12 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
           frame: 0,
         },
       });
-      assert_eq!(finished.report().uncarried(), named.as_slice(), "{what}");
+      // And libmpg123 hands over no chapter.
+      let expected: Vec<Uncarried> = named
+        .into_iter()
+        .chain([Uncarried::Id3v2ChaptersUnread])
+        .collect();
+      assert_eq!(finished.report().uncarried(), expected, "{what}");
     }
   }
 
@@ -2149,6 +2165,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
           | Uncarried::Id3v2EmptyText { .. }
           | Uncarried::Id3v2Unsynchronised
           | Uncarried::Id3v2Skipped
+          | Uncarried::Id3v1Unread
       )),
       "{what}: {report:?}"
     );
@@ -2177,10 +2194,14 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     let read = corpus.mpg123_tags(&corpus.put("b9-genre.mp3", &stream));
     assert_eq!(read.v1.expect("the ID3v1 tag").genre, genre, "{genre}");
-    let named =
-      (beside.is_none() && (192..=254).contains(&genre)).then_some(Uncarried::Id3v1Misread {
+    // Beside a tag of text, FFmpeg reads no ID3v1 field, and the tag
+    // is named whole.
+    let named = match beside {
+      None => ((192..=254).contains(&genre)).then_some(Uncarried::Id3v1Misread {
         field: Id3v1Field::Genre,
-      });
+      }),
+      Some(_) => Some(Uncarried::Id3v1Unread),
+    };
     assert_eq!(
       finished.report().uncarried(),
       named.as_slice(),
@@ -2346,12 +2367,6 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
     .copied()
     .chain(0..=0xFF)
     .collect();
-  // What an application reads of a string the library holds with the
-  // terminator the frame gave it: a C string.
-  let c_string = |bytes: &[u8]| {
-    let end = bytes.iter().position(|&byte| byte == 0);
-    bytes[..end.unwrap_or(bytes.len())].to_vec()
-  };
   type Frame = (&'static [u8; 4], Option<&'static str>, &'static str);
   let cases: [(&[Frame], &[&str], Option<&str>); 14] = [
     (&[(b"TIT2", None, "\u{FEFF}abc")], &[], Some("abc")),
@@ -2626,7 +2641,7 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
     }
     let data: Vec<Vec<u8>> = (0..next(3))
       .map(|_| {
-        (0..next(200))
+        let mut data: Vec<u8> = (0..next(200))
           .map(|_| match next(6) {
             0 | 1 => 0xFF,
             2 => 0,
@@ -2634,7 +2649,12 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
             4 => b'T',
             _ => next(256) as u8,
           })
-          .collect()
+          .collect();
+        // A picture of no byte is refused.
+        if data.is_empty() {
+          data.push(0xFF);
+        }
+        data
       })
       .collect();
     let text: Vec<TextFrame<'_>> = picked
@@ -2807,6 +2827,673 @@ fn b7_every_picture_the_format_allows_reads_back() {
   }
 }
 
+/// A PNG of `side` by `side` pixels, as FFmpeg's encoder makes it.
+fn png(corpus: &Corpus, side: u32) -> Vec<u8> {
+  let name = format!("{side}.png");
+  corpus.ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    &format!("testsrc2=size={side}x{side}:rate=1"),
+    "-frames:v",
+    "1",
+    "-c:v",
+    "png",
+    &name,
+  ]);
+  std::fs::read(corpus.path(&name)).expect("the PNG")
+}
+
+/// The picture types of ID3v2.4 §4.14 — ID3v2.3 §4.15's the same — each
+/// its byte and its name there, which FFmpeg states as the picture's
+/// comment (`ff_id3v2_picture_types`, `id3v2.c` 112–134): written out
+/// here from the format, not taken from the crate.
+const PICTURE_TYPES: [(PictureType, u8, &str); 21] = [
+  (PictureType::Other, 0x00, "Other"),
+  (PictureType::FileIcon, 0x01, "32x32 pixels 'file icon'"),
+  (PictureType::OtherFileIcon, 0x02, "Other file icon"),
+  (PictureType::FrontCover, 0x03, "Cover (front)"),
+  (PictureType::BackCover, 0x04, "Cover (back)"),
+  (PictureType::Leaflet, 0x05, "Leaflet page"),
+  (PictureType::Media, 0x06, "Media (e.g. label side of CD)"),
+  (
+    PictureType::LeadArtist,
+    0x07,
+    "Lead artist/lead performer/soloist",
+  ),
+  (PictureType::Artist, 0x08, "Artist/performer"),
+  (PictureType::Conductor, 0x09, "Conductor"),
+  (PictureType::Band, 0x0A, "Band/Orchestra"),
+  (PictureType::Composer, 0x0B, "Composer"),
+  (PictureType::Lyricist, 0x0C, "Lyricist/text writer"),
+  (PictureType::RecordingLocation, 0x0D, "Recording Location"),
+  (PictureType::DuringRecording, 0x0E, "During recording"),
+  (PictureType::DuringPerformance, 0x0F, "During performance"),
+  (
+    PictureType::ScreenCapture,
+    0x10,
+    "Movie/video screen capture",
+  ),
+  (
+    PictureType::BrightColouredFish,
+    0x11,
+    "A bright coloured fish",
+  ),
+  (PictureType::Illustration, 0x12, "Illustration"),
+  (PictureType::BandLogo, 0x13, "Band/artist logotype"),
+  (
+    PictureType::PublisherLogo,
+    0x14,
+    "Publisher/Studio logotype",
+  ),
+];
+
+/// **B10 — each of the 21 picture types is the format's byte on disk, and
+/// the kind each reader names.** A tag of one picture of each type, in
+/// either version, each its own bytes and description: the `APIC`
+/// frames hold the type bytes of ID3v2.4 §4.14, read apart here; FFmpeg
+/// attaches each picture's very bytes, titled by its description and
+/// commented by the format's name of that byte; libmpg123 hands each
+/// over with that byte. The table is the format's, written out apart from
+/// the crate's own: a writer that swaps two types' bytes fails here.
+#[test]
+#[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
+fn b10_each_picture_type_is_the_formats_byte_to_both_readers() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let icon = png(&corpus, 32);
+  // The file icon a 32 by 32 PNG, as the format asks; every other its own
+  // bytes.
+  let data: Vec<Vec<u8>> = PICTURE_TYPES
+    .iter()
+    .map(|&(_, byte, _)| {
+      let mut data = icon.clone();
+      if byte != 1 {
+        data.push(byte);
+      }
+      data
+    })
+    .collect();
+  let descriptions: Vec<String> = PICTURE_TYPES
+    .iter()
+    .map(|(_, byte, _)| format!("type {byte}"))
+    .collect();
+  for version in [Id3v2Version::V3, Id3v2Version::V4] {
+    let pictures: Vec<Picture<'_>> = PICTURE_TYPES
+      .iter()
+      .zip(&data)
+      .zip(&descriptions)
+      .map(|((&(kind, ..), data), description)| {
+        Picture::new("image/png", data)
+          .with_kind(kind)
+          .with_description(description)
+      })
+      .collect();
+    let tag = Id3v2::new().with_version(version).with_pictures(&pictures);
+    let options = Options::new(Layer::III).with_id3v2(tag);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    assert!(
+      finished.report().is_empty(),
+      "{version:?}: {:?}",
+      finished.report()
+    );
+
+    // On disk: the format's bytes.
+    let held = OwnedTag::read(Parsed::read(&stream).id3v2, ChapterSizes::Plain);
+    let on_disk: Vec<(u8, &str, &[u8])> = held
+      .frames
+      .iter()
+      .filter_map(|frame| match frame {
+        OwnedFrame::Picture {
+          kind,
+          description,
+          data,
+          ..
+        } => Some((*kind, description.as_str(), data.as_slice())),
+        _ => None,
+      })
+      .collect();
+    let expected: Vec<(u8, &str, &[u8])> = PICTURE_TYPES
+      .iter()
+      .zip(&descriptions)
+      .zip(&data)
+      .map(|((&(_, byte, _), description), data)| (byte, description.as_str(), data.as_slice()))
+      .collect();
+    assert_eq!(on_disk, expected, "{version:?}");
+
+    // FFmpeg: each picture's bytes, its description and the format's
+    // name of its byte.
+    type Attached<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, &'a [u8]);
+    let file = corpus.put("b10.mp3", &stream);
+    let read = corpus.avformat_tags(&file);
+    let attached: Vec<Attached<'_>> = read
+      .pictures()
+      .map(|stream| {
+        (
+          stream.get("title"),
+          stream.get("comment"),
+          stream.picture.as_slice(),
+        )
+      })
+      .collect();
+    let expected: Vec<Attached<'_>> = PICTURE_TYPES
+      .iter()
+      .zip(&descriptions)
+      .zip(&data)
+      .map(|((&(_, _, name), description), data)| {
+        (
+          Some(description.as_bytes()),
+          Some(name.as_bytes()),
+          data.as_slice(),
+        )
+      })
+      .collect();
+    assert_eq!(attached, expected, "{version:?}: FFmpeg");
+
+    // libmpg123: each picture's byte and bytes.
+    let read = corpus.mpg123_tags(&file);
+    let handed: Vec<(u8, &[u8])> = read
+      .v2
+      .as_ref()
+      .expect("the tag")
+      .pictures
+      .iter()
+      .map(|picture| (picture.kind, picture.data.as_slice()))
+      .collect();
+    let expected: Vec<(u8, &[u8])> = PICTURE_TYPES
+      .iter()
+      .zip(&data)
+      .map(|(&(_, byte, _), data)| (byte, data.as_slice()))
+      .collect();
+    assert_eq!(handed, expected, "{version:?}: libmpg123");
+  }
+}
+
+/// **B11 — a picture a reader skips or retitles is written and reported,
+/// and one the format does not allow is refused.** A PNG reads back from
+/// both readers: FFmpeg attaches its very bytes, titled by its
+/// description. A picture of a MIME type outside FFmpeg's table
+/// (`read_apic`, `id3v2.c` 646–660) — an SVG, or the format's link
+/// (`-->` and a URL) — FFmpeg attaches nothing of, and libmpg123 hands
+/// over whole: the report names it by its index
+/// ([`Uncarried::Id3v2PictureUnread`]). A description that ends in
+/// spaces FFmpeg titles without them (`rstrip_spaces`, 605–610, 689),
+/// and one of spaces alone not at all, while libmpg123 hands it over
+/// whole: the report names it ([`Uncarried::Id3v2DescriptionTrimmed`]).
+/// A MIME type in capitals is FFmpeg's still. A picture of no byte, and a
+/// file icon that is not a 32 by 32 PNG — of 16 by 16 — are refused at
+/// open, by name; the 32 by 32 icon is taken, and FFmpeg names its kind.
+#[test]
+#[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
+fn b11_a_picture_a_reader_skips_or_retitles_is_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let cover = png(&corpus, 32);
+  let small = png(&corpus, 16);
+  let svg: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="5"/></svg>"#;
+  let link: &[u8] = b"https://example.org/cover.png";
+  let cover = cover.as_slice();
+  // The case, the pictures — each its MIME type, its data and its
+  // description — the report, and FFmpeg's attached pictures.
+  type Case<'a> = (
+    &'a str,
+    Vec<(&'a str, &'a [u8], &'a str)>,
+    Vec<Uncarried>,
+    Vec<(Option<&'a str>, &'a [u8])>,
+  );
+  let cases: [Case<'_>; 7] = [
+    (
+      "a PNG",
+      vec![("image/png", cover, "Cover")],
+      vec![],
+      vec![(Some("Cover"), cover)],
+    ),
+    (
+      "an SVG",
+      vec![("image/svg+xml", svg, "Cover")],
+      vec![Uncarried::Id3v2PictureUnread { picture: 0 }],
+      vec![],
+    ),
+    (
+      "a link",
+      vec![("-->", link, "Front")],
+      vec![Uncarried::Id3v2PictureUnread { picture: 0 }],
+      vec![],
+    ),
+    (
+      "a description that ends in spaces",
+      vec![("image/png", cover, "Cover  ")],
+      vec![Uncarried::Id3v2DescriptionTrimmed { picture: 0 }],
+      vec![(Some("Cover"), cover)],
+    ),
+    (
+      "a description of spaces",
+      vec![("image/png", cover, "  ")],
+      vec![Uncarried::Id3v2DescriptionTrimmed { picture: 0 }],
+      vec![(None, cover)],
+    ),
+    (
+      "a MIME type in capitals",
+      vec![("IMAGE/PNG", cover, "Cover")],
+      vec![],
+      vec![(Some("Cover"), cover)],
+    ),
+    (
+      "an SVG, then a description that ends in a space",
+      vec![("image/svg+xml", svg, "a"), ("image/png", cover, "b ")],
+      vec![
+        Uncarried::Id3v2PictureUnread { picture: 0 },
+        Uncarried::Id3v2DescriptionTrimmed { picture: 1 },
+      ],
+      vec![(Some("b"), cover)],
+    ),
+  ];
+  for (what, given, report, attached) in cases {
+    let pictures: Vec<Picture<'_>> = given
+      .iter()
+      .map(|&(mime, data, description)| {
+        Picture::new(mime, data)
+          .with_kind(PictureType::FrontCover)
+          .with_description(description)
+      })
+      .collect();
+    let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    assert_eq!(finished.report().uncarried(), report, "{what}");
+    let file = corpus.put("b11.mp3", &stream);
+    let read = corpus.avformat_tags(&file);
+    let held: Vec<(Option<&[u8]>, &[u8])> = read
+      .pictures()
+      .map(|stream| (stream.get("title"), stream.picture.as_slice()))
+      .collect();
+    let attached: Vec<(Option<&[u8]>, &[u8])> = attached
+      .iter()
+      .map(|&(title, data)| (title.map(str::as_bytes), data))
+      .collect();
+    assert_eq!(held, attached, "{what}: FFmpeg");
+    // libmpg123: each whole, its description untrimmed.
+    let read = corpus.mpg123_tags(&file);
+    let handed: Vec<(Vec<u8>, Vec<u8>, &[u8])> = read
+      .v2
+      .as_ref()
+      .expect("the tag")
+      .pictures
+      .iter()
+      .map(|picture| {
+        (
+          c_string(&picture.mime_type),
+          c_string(&picture.description),
+          picture.data.as_slice(),
+        )
+      })
+      .collect();
+    let given: Vec<(Vec<u8>, Vec<u8>, &[u8])> = given
+      .iter()
+      .map(|&(mime, data, description)| (mime.into(), description.into(), data))
+      .collect();
+    assert_eq!(handed, given, "{what}: libmpg123");
+  }
+
+  // Refused: a picture of no byte, and an icon of 16 by 16.
+  let open = |pictures: &[Picture<'_>]| {
+    let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(pictures));
+    Writer::open(&options).map(|_| ())
+  };
+  for kind in [PictureType::FrontCover, PictureType::FileIcon] {
+    assert_eq!(
+      open(&[Picture::new("image/png", &[]).with_kind(kind)]),
+      Err(OpenError::Id3v2(Id3v2Refusal::EmptyPicture { picture: 0 }))
+    );
+  }
+  assert_eq!(
+    open(&[Picture::new("image/png", &small).with_kind(PictureType::FileIcon)]),
+    Err(OpenError::Id3v2(Id3v2Refusal::FileIcon { picture: 0 }))
+  );
+  // The 16 by 16 PNG as any other kind, and the 32 by 32 as the icon.
+  let pictures = [
+    Picture::new("image/png", &small)
+      .with_kind(PictureType::OtherFileIcon)
+      .with_description("small"),
+    Picture::new("image/png", cover)
+      .with_kind(PictureType::FileIcon)
+      .with_description("icon"),
+  ];
+  let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  let read = corpus.avformat_tags(&corpus.put("icon.mp3", &stream));
+  let held: Vec<(Option<&[u8]>, &[u8])> = read
+    .pictures()
+    .map(|stream| (stream.get("comment"), stream.picture.as_slice()))
+    .collect();
+  assert_eq!(
+    held,
+    [
+      (Some(&b"Other file icon"[..]), &small[..]),
+      (Some(&b"32x32 pixels 'file icon'"[..]), cover),
+    ]
+  );
+}
+
+/// What an application reads of a string libmpg123 holds with the
+/// terminator the frame gave it: a C string.
+fn c_string(bytes: &[u8]) -> Vec<u8> {
+  let end = bytes.iter().position(|&byte| byte == 0);
+  bytes[..end.unwrap_or(bytes.len())].to_vec()
+}
+
+/// **B12 — a genre FFmpeg renames by its number is reported, and one of a
+/// number past `int` is reported whatever FFmpeg makes of it.** FFmpeg
+/// reads a `TCON` that opens with a number by `sscanf`'s `%d` into an
+/// `unsigned` (`read_ttag`, `id3v2.c` 356–360): of a number C's `int`
+/// holds, the genre of that index where it is one. The number alone, or
+/// within parentheses, is the format's own way of naming that genre
+/// (ID3v2.3 §4.2.1), and FFmpeg's name of it is not named; where the
+/// frame is more than the number, the report names it exactly where
+/// FFmpeg reads otherwise than written. Of a number past `int`, the
+/// conversion is not C's to define — FFmpeg 9.0.1 on macOS names
+/// `4294967313foo` and `-4294967279tail` `Rock` — and the report names
+/// every such genre, whatever this FFmpeg reads.
+#[test]
+#[ignore = "requires the ffmpeg CLI and avformat-tags"]
+fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  // Each genre, and what it is: of a number past `int`, the format's
+  // reference to a genre, or text.
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  enum Kind {
+    PastInt,
+    Reference,
+    Text,
+  }
+  for (genre, kind) in [
+    ("4294967313foo", Kind::PastInt),
+    ("-4294967279tail", Kind::PastInt),
+    ("(4294967313)", Kind::PastInt),
+    ("4294967313", Kind::PastInt),
+    ("99999999999999999999x", Kind::PastInt),
+    ("2147483648x", Kind::PastInt),
+    ("-2147483649x", Kind::PastInt),
+    ("17", Kind::Reference),
+    ("(17)", Kind::Reference),
+    ("17tail", Kind::Text),
+    ("(17)tail", Kind::Text),
+    ("2147483647x", Kind::Text),
+    ("-2147483648x", Kind::Text),
+    ("192x", Kind::Text),
+    ("Rock", Kind::Text),
+  ] {
+    let text = [TextFrame::new(FrameId::TCON, genre)];
+    let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let named = finished
+      .report()
+      .uncarried()
+      .contains(&Uncarried::Id3v2GenreRenamed { at: Place::Text(0) });
+    let read = corpus.avformat_tags(&corpus.put("b12.mp3", &stream));
+    let read = read.get("genre").expect("a genre");
+    let what = format!("{genre}: FFmpeg reads {:?}", String::from_utf8_lossy(read));
+    match kind {
+      Kind::PastInt => assert!(named, "{what}"),
+      Kind::Reference => {
+        assert!(!named, "{what}");
+        assert_eq!(read, b"Rock", "{what}");
+      }
+      Kind::Text => assert_eq!(named, read != genre.as_bytes(), "{what}"),
+    }
+  }
+}
+
+/// **B13 — beside an ID3v2 tag that gives FFmpeg text, the ID3v1 tag is
+/// written, and reported as FFmpeg reads none of it.** FFmpeg reads the
+/// ID3v1 tag only where the ID3v2 tag gave it no metadata
+/// (`mp3dec.c` 401–402). An ID3v1 title alone FFmpeg reads, and nothing
+/// is named; beside a version 2.4 artist, of another key, FFmpeg reads
+/// the artist and no title, libmpg123 hands over the ID3v1 title still,
+/// and the report names the ID3v1 tag
+/// ([`Uncarried::Id3v1Unread`]). An ID3v1 tag FFmpeg would read nothing
+/// of — of no text, no track and genre 255 — is not named; one of a
+/// genre alone is.
+#[test]
+#[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
+fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let artist = [TextFrame::new(FrameId::TPE1, "Artist")];
+  let v1 = Id3v1::new().with_title("Only in v1");
+  let v2 = Id3v2::new().with_text(&artist);
+
+  let alone = Options::new(Layer::III).with_id3v1(v1);
+  let (stream, finished) = write(&alone, frames.iter().map(Vec::as_slice), |_| {});
+  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  let read = corpus.avformat_tags(&corpus.put("v1only.mp3", &stream));
+  assert_eq!(read.get("title"), Some(&b"Only in v1"[..]));
+
+  let both = alone.with_id3v2(v2);
+  let (stream, finished) = write(&both, frames.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(finished.report().uncarried(), [Uncarried::Id3v1Unread]);
+  let file = corpus.put("both.mp3", &stream);
+  let read = corpus.avformat_tags(&file);
+  assert_eq!(read.get("artist"), Some(&b"Artist"[..]));
+  assert_eq!(read.get("title"), None);
+  let read = corpus.mpg123_tags(&file);
+  let title = &read.v1.as_ref().expect("the ID3v1 tag").fields[0];
+  assert_eq!(c_string(title), b"Only in v1");
+
+  // Of nothing FFmpeg would read, nothing named; of a genre, named.
+  for (v1, named) in [(Id3v1::new(), false), (Id3v1::new().with_genre(17), true)] {
+    let options = Options::new(Layer::III).with_id3v2(v2).with_id3v1(v1);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    assert_eq!(
+      finished.report().uncarried(),
+      &[Uncarried::Id3v1Unread][..usize::from(named)],
+      "{v1:?}"
+    );
+    let alone = Options::new(Layer::III).with_id3v1(v1);
+    let (alone, _) = write(&alone, frames.iter().map(Vec::as_slice), |_| {});
+    let read = corpus.avformat_tags(&corpus.put("alone.mp3", &alone));
+    assert_eq!(read.get("genre").is_some(), named, "{v1:?}");
+    let read = corpus.avformat_tags(&corpus.put("beside.mp3", &stream));
+    assert_eq!(read.get("genre"), None, "{v1:?}");
+  }
+}
+
+/// **B14 — a list whose first value is empty, which libmpg123 drops, is
+/// reported for libmpg123 apart from FFmpeg.** libmpg123 skips the zeros
+/// a string opens with (`INT123_id3_to_utf8`, `id3.c`), so of a
+/// version 2.4 list of an empty value and `second` it hands over the six
+/// bytes of `second`, of a `TXXX` as of a text frame; FFmpeg reads the
+/// first value, the empty one. The report names libmpg123's loss
+/// ([`Uncarried::Id3v2EmptyValuesDropped`]) beside FFmpeg's
+/// ([`Uncarried::Id3v2ValuesUnread`]). A list of two values that are
+/// not empty libmpg123 hands over whole, the two parted by a zero, and
+/// only FFmpeg's loss is named.
+#[test]
+#[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
+fn b14_a_list_libmpg123_drops_the_empty_first_value_of_is_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  for (values, handed) in [
+    (["", "second"], &b"second"[..]),
+    (["first", "second"], &b"first\0second"[..]),
+  ] {
+    let what = format!("{values:?}");
+    let dropped = values[0].is_empty();
+    for user in [true, false] {
+      let text = [if user {
+        TextFrame::user_list("custom", &values)
+      } else {
+        TextFrame::list(FrameId::TPE1, &values)
+      }];
+      let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
+      let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      let at = Place::Text(0);
+      let mut expected = vec![Uncarried::Id3v2ValuesUnread { at }];
+      if dropped {
+        if !user {
+          // FFmpeg drops an empty artist (law B6).
+          expected.insert(0, Uncarried::Id3v2EmptyText { at });
+        }
+        expected.push(Uncarried::Id3v2EmptyValuesDropped { at });
+      }
+      assert_eq!(finished.report().uncarried(), expected, "{what}, {user}");
+      let file = corpus.put("b14.mp3", &stream);
+      let read = corpus.mpg123_tags(&file);
+      let v2 = read.v2.as_ref().expect("the tag");
+      let held = if user {
+        v2.extra
+          .iter()
+          .find(|(description, _)| c_string(description) == b"custom")
+          .map(|(_, text)| text.as_slice())
+      } else {
+        v2.text
+          .iter()
+          .find(|(id, _)| id == b"TPE1")
+          .map(|(_, text)| text.as_slice())
+      };
+      assert_eq!(held, Some(handed), "{what}, {user}: libmpg123");
+      let read = corpus.avformat_tags(&file);
+      let key = if user { "custom" } else { "artist" };
+      let first = Some(values[0].as_bytes()).filter(|first| user || !first.is_empty());
+      assert_eq!(read.get(key), first, "{what}, {user}: FFmpeg");
+    }
+  }
+}
+
+/// **B15 — chapters are written, and reported as libmpg123's API hands
+/// over none.** `mpg123_id3v2` has no member for a chapter
+/// (`mpg123.h`). A chapter of 0 to 500 ms titled `Chapter`: FFmpeg reads
+/// its span and title; libmpg123 hands over no text of it; the report
+/// names the chapters ([`Uncarried::Id3v2ChaptersUnread`]). A tag of a
+/// title and no chapter names nothing.
+#[test]
+#[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
+fn b15_chapters_libmpg123_hands_over_none_of_are_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let title = [TextFrame::new(FrameId::TIT2, "Chapter")];
+  let chapters = [Chapter::new(0, 500, &title)];
+  let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_chapters(&chapters));
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(
+    finished.report().uncarried(),
+    [Uncarried::Id3v2ChaptersUnread]
+  );
+  let file = corpus.put("chapter.mp3", &stream);
+  let read = corpus.avformat_tags(&file);
+  assert_eq!(read.chapters.len(), 1);
+  let chapter = &read.chapters[0];
+  assert_eq!(
+    (chapter.start, chapter.end, chapter.time_base),
+    (0, 500, (1, 1000))
+  );
+  assert_eq!(chapter.get("title"), Some(&b"Chapter"[..]));
+  let read = corpus.mpg123_tags(&file);
+  if let Some(v2) = &read.v2 {
+    assert!(
+      v2.text.is_empty() && v2.fields.iter().all(Option::is_none),
+      "{v2:?}"
+    );
+  }
+
+  let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&title));
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  assert!(finished.report().is_empty(), "{:?}", finished.report());
+  let read = corpus.mpg123_tags(&corpus.put("title.mp3", &stream));
+  assert_eq!(
+    read.v2.expect("the tag").fields[0].as_deref(),
+    Some(&b"Chapter"[..])
+  );
+}
+
+/// **B16 — the encoder string, the gain and the peak FFmpeg's API hands
+/// over are the ones given, or refused, or reported.** FFmpeg reads the
+/// encoder string as a C string (`mp3dec.c` 295): one of a zero before
+/// other bytes is refused by name, and one of zeros after its name reads
+/// as the name. Of the gain, FFmpeg's `AVReplayGain` of the stream's
+/// coded side data holds the written tenths of a decibel: ±51.1 dB
+/// exactly at the field's ends, a gain past them refused before any
+/// division, and one past its tenth written cut and reported
+/// ([`Uncarried::ReplayGainCut`]). Of the peak, FFmpeg rescales the
+/// field's 2²³ of full scale to its 100,000 (`mp3dec.c` 224–225),
+/// rounding to the nearest: half scale reads 50,000; a peak of 42 reads
+/// 1, its documented precision, and is not named; one of 41 or 1 reads
+/// 0, which the API takes for unknown, and the report names it
+/// ([`Uncarried::ReplayGainPeakUnread`]).
+#[test]
+#[ignore = "requires the ffmpeg CLI and avformat-tags"]
+fn b16_the_encoder_gain_and_peak_ffmpeg_reads_are_given_or_reported() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  assert_eq!(
+    Encoder::new(b"LAME\0TAIL"),
+    Err(mpegoat::LameRefusal::EncoderNul { at: 4 })
+  );
+  for microbels in [5_110_001, 5_119_999, -5_110_001, -5_119_999] {
+    assert_eq!(
+      Gain::from_microbels(microbels),
+      Err(mpegoat::LameRefusal::GainMicrobels { microbels })
+    );
+  }
+  let side_data = |encoder: Encoder, gain: Option<ReplayGain>| {
+    let options = Options::new(Layer::III).with_encoder(encoder);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+      if let Some(gain) = gain {
+        writer.set_replay_gain(gain);
+      }
+    });
+    let read = corpus.avformat_tags(&corpus.put("b16.mp3", &stream));
+    let audio = read.streams[0].clone();
+    (audio, finished.report().uncarried().to_vec())
+  };
+  let (audio, _) = side_data(Encoder::new(b"LAME\0\0").unwrap(), None);
+  assert_eq!(audio.get("encoder"), Some(&b"LAME"[..]));
+
+  let peak_unread = Uncarried::ReplayGainPeakUnread {
+    reader: Reader::Ffmpeg,
+  };
+  // The gain, in hundred-thousandths of a decibel: the read, and the cut
+  // reported.
+  for (microbels, read, cut) in [
+    (5_110_000, 5_110_000, 0),
+    (-5_110_000, -5_110_000, 0),
+    (123_456, 120_000, 3_456),
+    (-649_999, -640_000, -9_999),
+  ] {
+    let gain = ReplayGain::new().with_track(Gain::from_microbels(microbels).unwrap());
+    let (audio, report) = side_data(Encoder::LAVF, Some(gain));
+    let side = audio.replay_gain.expect("the replay gain");
+    assert_eq!(side.track_gain, read, "{microbels}");
+    let named = report
+      .iter()
+      .find(|line| matches!(line, Uncarried::ReplayGainCut { .. }));
+    let cut_line = Uncarried::ReplayGainCut {
+      track: cut,
+      album: 0,
+    };
+    assert_eq!(named, (cut != 0).then_some(&cut_line), "{microbels}");
+  }
+  // The peak, beside a gain of a decibel.
+  for (peak, read) in [(1, 0), (41, 0), (42, 1), (1_000, 12), (1 << 22, 50_000)] {
+    let gain = ReplayGain::new()
+      .with_track(Gain::from_microbels(100_000).unwrap())
+      .with_peak(peak);
+    let (audio, report) = side_data(Encoder::LAVF, Some(gain));
+    let side = audio.replay_gain.expect("the replay gain");
+    assert_eq!(
+      (side.track_gain, side.track_peak),
+      (100_000, read),
+      "{peak}"
+    );
+    assert_eq!(
+      report.contains(&peak_unread),
+      read == 0,
+      "{peak}: {report:?}"
+    );
+  }
+}
+
 /// **B17 — the tags libmpg123 hands over are the file's at its end.**
 /// libmpg123 reads an ID3v2 tag wherever it meets one, and holds the
 /// last: of two streams one after the other, the first tagged with an
@@ -2838,4 +3525,52 @@ fn b17_the_tags_libmpg123_hands_over_are_the_files_at_its_end() {
   // The title, the artist, the album, the year, the genre, the comment.
   assert_eq!(v2.fields[1], None, "the first segment's artist");
   assert_eq!(v2.fields[4].as_deref(), Some(&b"Rock"[..]));
+}
+
+/// **B18 — a first frame whose ancillary bytes read `VBRI` but no VBRI
+/// header is audio, taken, and decoded as its stream.** Two streams of
+/// 20 MPEG-1 layer III frames of silence at 128 kbit/s, every granule of
+/// no main data, so that a frame's bytes from 36 on are ancillary; the
+/// first frame of one holds `VBRI` at 36 and version 0, which FFmpeg
+/// reads as no VBRI header (`mp3dec.c` 305–315). Both are taken whole,
+/// into a sink that cannot seek, and written as given; FFmpeg decodes
+/// the two to the same samples, and libmpg123 decodes each to its 20
+/// frames. A genuine VBRI header — version 1, a count — is refused.
+#[test]
+#[ignore = "requires the ffmpeg CLI and mpg123-tags"]
+fn b18_ancillary_bytes_that_read_vbri_are_audio() {
+  let corpus = Corpus::new();
+  let mut plain = vec![0u8; 417];
+  plain[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+  let mut ancillary = plain.clone();
+  ancillary[36..40].copy_from_slice(b"VBRI");
+  let options = Options::new(Layer::III).with_sink(Sink::Unseekable);
+  let mut decoded = Vec::new();
+  for first in [&plain, &ancillary] {
+    let frames: Vec<&[u8]> = std::iter::once(first.as_slice())
+      .chain(std::iter::repeat_n(plain.as_slice(), 19))
+      .collect();
+    let (stream, finished) = write(&options, frames.iter().copied(), |_| {});
+    assert!(stream == frames.concat());
+    assert_eq!(finished.frames(), 20);
+    let file = corpus.put("b18.mp3", &stream);
+    let pcm = corpus.decode(&file);
+    assert_eq!(pcm.len(), 20 * 1152 * 2 * 2);
+    let read = corpus.mpg123_decoded(&file);
+    assert_eq!(
+      (read.end, read.pcm),
+      (support::MPG123_DONE, 20 * 1152 * 2 * 2)
+    );
+    decoded.push((pcm, finished.report().uncarried().to_vec()));
+  }
+  assert!(decoded[0] == decoded[1], "the two read alike");
+
+  let mut genuine = ancillary.clone();
+  genuine[40..42].copy_from_slice(&1u16.to_be_bytes());
+  genuine[50..54].copy_from_slice(&20u32.to_be_bytes());
+  let (mut writer, _) = Writer::open(&options).unwrap();
+  assert!(matches!(
+    writer.frame(&genuine).map(|_| ()),
+    Err(FrameRefusal::XingFrame { .. })
+  ));
 }

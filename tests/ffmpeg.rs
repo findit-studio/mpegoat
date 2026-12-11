@@ -308,7 +308,9 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 /// contents, the encoder, the delay and padding, the music length and
 /// the music CRC; so is the reserved frame's header; and from the Xing
 /// frame's first byte to the ID3v1 tag's last the two files are the same
-/// bytes, but for:
+/// bytes, but for the three below; and the report names one line, the
+/// ID3v1 tag FFmpeg's demuxer reads none of beside the ID3v2 tag
+/// ([`Uncarried::Id3v1Unread`]) — of FFmpeg's own file as of this one:
 ///
 /// 0. **the `Info` of a constant bit rate stream whose frames are too
 ///    short for the tag.** FFmpeg's Xing frame is then of a higher bit
@@ -389,14 +391,17 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
       // that is not ASCII, one of each other.
       let utf16 = (tag.version == 3) as usize;
       assert_eq!(tag.terminators, tag.frames.len() + utf16);
-      let ours = tag.with(|tag| {
-        rewrite(
+      let (ours, report) = tag.with(|tag| {
+        rewrite_reported(
           &reference,
           &like(source, &xing).with_id3v2(tag).with_id3v1(id3v1()),
         )
       });
       let written = Parsed::read(&ours);
       let what = format!("{}, ID3v2.{version}", source.name);
+      // FFmpeg's demuxer reads no ID3v1 tag beside an ID3v2 tag that gave
+      // it a tag — its own muxer's file as this one.
+      assert_eq!(report, [Uncarried::Id3v1Unread], "{what}");
 
       // The tags.
       same_tag(written.id3v2, reference.id3v2, &what);
@@ -542,7 +547,8 @@ title=End
 /// chapter's own frames' sizes as plain in either version
 /// (`read_chapter`, `id3v2.c` 737), and so misreads a version 2.4
 /// chapter's title of 128 bytes or more, in its own file as in this
-/// crate's: the report names it.
+/// crate's: the report names it. The report names, too, the chapters
+/// libmpg123's API hands over none of ([`Uncarried::Id3v2ChaptersUnread`]).
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f3_the_pictures_and_chapters_are_ffmpegs() {
@@ -628,17 +634,19 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
         tag.with(|tag| rewrite_reported(&reference, &like(source, &xing).with_id3v2(tag)));
       let written = Parsed::read(&ours);
       let what = format!("ID3v2.{version}, long title: {long_title}");
-      let misread = [Uncarried::Id3v2ChapterMisread {
+      let misread = Uncarried::Id3v2ChapterMisread {
         at: Place::ChapterText {
           chapter: 0,
           frame: 0,
         },
-      }];
-      assert_eq!(
-        report,
-        &misread[..usize::from(version == "4" && long_title)],
-        "{what}"
-      );
+      };
+      // And libmpg123 hands over no chapter.
+      let expected: &[Uncarried] = if version == "4" && long_title {
+        &[misread, Uncarried::Id3v2ChaptersUnread]
+      } else {
+        &[Uncarried::Id3v2ChaptersUnread]
+      };
+      assert_eq!(report, expected, "{what}");
       same_tag(written.id3v2, reference.id3v2, &what);
       // MPEG-1 with two channels: after the tags, the same bytes.
       let found = differences(
@@ -688,7 +696,9 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
 /// and three chapters: FFprobe states each tag under FFmpeg's name for
 /// its frame, each chapter's span and title, and the picture as an
 /// attached one of its codec, title and type — and FFmpeg hands the
-/// picture's bytes back as they were.
+/// picture's bytes back as they were. The report names the chapters
+/// alone, which libmpg123's API hands over none of
+/// ([`Uncarried::Id3v2ChaptersUnread`]).
 ///
 /// **Named: FFmpeg misreads a version 2.3 tag that unsynchronisation
 /// changed, and the writer says so at open.** The format unsynchronises
@@ -786,10 +796,11 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       );
       continue;
     }
-    assert!(
-      finished.report().is_empty(),
-      "{what}: {:?}",
-      finished.report()
+    // libmpg123 hands over no chapter.
+    assert_eq!(
+      finished.report().uncarried(),
+      [Uncarried::Id3v2ChaptersUnread],
+      "{what}"
     );
     for (name, value) in [
       ("title", "Chirp ÿ\u{FFE0}"),
@@ -1035,8 +1046,9 @@ fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
 /// frames and its ID3v1 tag, and no Xing frame (`mp3enc.c` 162–163); this
 /// crate's stream for [`Sink::Unseekable`] is that stream — the same tag
 /// (law F2), and after it byte for byte — and its report names what the
-/// missing frame would have held. FFmpeg's
-/// demuxer still reads every frame back.
+/// missing frame would have held, and the ID3v1 tag FFmpeg's demuxer
+/// reads none of beside the ID3v2 tag. FFmpeg's demuxer still reads
+/// every frame back.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
@@ -1069,6 +1081,7 @@ fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
     assert_eq!(
       finished.report().uncarried(),
       [
+        Uncarried::Id3v1Unread,
         Uncarried::FrameCount,
         Uncarried::SeekTable,
         Uncarried::AudioChecksum,
