@@ -892,8 +892,9 @@ impl Corpus {
   }
 
   /// The frames libmpg123's API decodes of `file` (`mpg123-tags`), a
-  /// frame at a time: each by the offset it read the frame at, and
-  /// whether it decoded it of a fresh decoder.
+  /// frame at a time: each by the offset it read the frame at, whether it
+  /// decoded it of a fresh decoder, and the bytes it took the frame to
+  /// be.
   pub fn mpg123_frames(&self, file: &Path) -> Vec<Mpg123Frame> {
     self.mpg123_read(file).2
   }
@@ -976,6 +977,7 @@ impl Corpus {
       .map(|frame| Mpg123Frame {
         at: frame[0].as_u64().expect("an offset"),
         fresh: frame[1].as_u64().expect("a flag") != 0,
+        len: frame[2].as_u64().expect("a length"),
       })
       .collect();
     (Mpg123Tags { v1, v2 }, decoded, frames)
@@ -1179,11 +1181,19 @@ pub struct Mpg123Frame {
   /// (`MPG123_FRESH_DECODER`): the first frame, and a later one where it
   /// lost the stream and found it anew.
   pub fresh: bool,
+  /// The bytes it took the frame to be, its header's four among them
+  /// (`mpg123_info2`'s `framesize`): the frame's own where it took the
+  /// frame whole. A frame it takes short it decodes of the bytes it took,
+  /// and of no more.
+  pub len: u64,
 }
 
-/// Whether libmpg123 read a stream right, of the frames it decoded
-/// ([`Corpus::mpg123_frames`]) and of the offsets the frames were written
-/// at: each frame at its offset, of the decoder of the first.
+/// Whether libmpg123 read a stream's frames where they were written, of
+/// the frames it decoded ([`Corpus::mpg123_frames`]) and of the offsets
+/// the frames were written at: each frame at its offset, and no other,
+/// of the decoder of the first. Not the bytes it took each to be
+/// ([`Mpg123Frame::len`]): a last frame it takes short it reads at its
+/// offset, of the first's decoder, and finds no frame after.
 pub fn mpg123_read_right(frames: &[Mpg123Frame], offsets: &[u64]) -> bool {
   frames
     .iter()

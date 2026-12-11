@@ -36,7 +36,7 @@
 //! | [`Uncarried::ShortStream`] | at `finish` | a file that ends before FFmpeg finds two consecutive frames alike — of fewer than two frames, of frames each unlike the next, or of free format — of which FFmpeg opens no stream |
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
-//! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short |
+//! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short — named also where only the last frame is taken short, whose samples are its own where its audio ends before the bytes left |
 
 use core::fmt;
 
@@ -339,7 +339,8 @@ pub enum Uncarried {
   /// - a stream of one frame and no Xing frame, of which it finds no
   ///   frame after the first and decodes nothing (`do_readahead`, "a
   ///   one-frame stream", 1089–1135) — of the table's bit rates as of
-  ///   free format;
+  ///   free format — or, of a free format frame holding four bytes alike
+  ///   its header, the frame to those bytes (below);
   /// - a free format frame of more than 3460 bytes, past the 3456 after
   ///   its header libmpg123 holds a frame to (`MAXFRAMESIZE`,
   ///   `frame.h` 31), of which it decodes nothing;
@@ -356,7 +357,24 @@ pub enum Uncarried {
   ///   its header where they read as one. Either way it searches for the
   ///   next frame anew, and decodes it of a fresh decoder (`wetwork`,
   ///   1312–1400; `INT123_decode_update`, `libmpg123.c` 878–886), so of
-  ///   other samples than the frames'.
+  ///   other samples than the frames'. A padded last frame it reads
+  ///   three bytes short, and finds none after.
+  ///
+  /// Where the frame libmpg123 takes short is the stream's last — a lone
+  /// frame, to four bytes within it alike its header, where no frame fits
+  /// after them; a padded last layer I frame after an unpadded first —
+  /// it reads every frame where it was written, of the first frame's
+  /// decoder, to the track's end; but for a lone frame before an ID3v1
+  /// tag, of which it reads the bytes it left and the tag's for a frame,
+  /// and decodes one more or ends in an error. It decodes that frame of
+  /// the bytes it took (`mpg123_info2`'s frame size): of the frame's own
+  /// samples where the frame's audio ends before the bytes it leaves, as
+  /// a frame of silence's does, and of others where the audio runs into
+  /// them — where it runs out of bits, and fills the frame's last
+  /// samples with zeros (`NEED_BITS`, `layer1.c` 37–43). The writer reads
+  /// no frame's audio — not layer I's or II's allocation, nor layer III's
+  /// side information and main data — and names the stream either way:
+  /// of a frame whose audio ends before those bytes, more than it must.
   ///
   /// The standard lets the channel mode change from frame to frame, and
   /// FFmpeg decodes no free format stream at all ([`Self::FreeFormat`]).

@@ -1117,7 +1117,7 @@ fn e7_a_header_across_the_first_two_frames_is_reported() {
 /// past the stream's length, which leaves the tag out (`MPG123_ERR`, not
 /// `MPG123_DONE`: `get_next_frame`, `libmpg123.c` 866–875; `get_fileinfo`,
 /// `readers.c` 410–443): named. Without the tag it decodes to the track's
-/// end the frame it took short.
+/// end the frame it took short (law E9).
 #[test]
 #[ignore = "requires mpg123-tags"]
 fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
@@ -1292,5 +1292,171 @@ fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
       Read::Right
     };
     assert_eq!(first_shown, *shown, "{what}: {read:?}, {decoded:?}");
+  }
+}
+
+/// A free format layer I frame of one channel, MPEG-1 at 44.1 kHz: 104
+/// four-byte slots, and a slot more where `padded`. Its first subband
+/// alone coded, of four-bit samples; or, `full`, 31 of them — three of
+/// nine-bit samples and 28 of eight — whose audio runs to 3326 of the
+/// 3328 bits after a padded frame's header (4 × 32 for the allocation,
+/// 6 × 31 for the scalefactors, 12 × (3 × 9 + 28 × 8) for the samples).
+/// The samples told apart by `seed`, and none all ones.
+fn layer_one(seed: u32, padded: bool, full: bool) -> Vec<u8> {
+  let mut frame = vec![0u8; 416 + 4 * padded as usize];
+  frame[..4].copy_from_slice(&[0xFF, 0xFF, (padded as u8) << 1, 0xC0]);
+  let widths: [u32; 32] = core::array::from_fn(|subband| match (full, subband) {
+    (true, 0..3) => 9,
+    (true, 3..31) => 8,
+    (false, 0) => 4,
+    _ => 0,
+  });
+  let mut at = 32;
+  let mut put = |value: u32, width: u32| {
+    for bit in (0..width).rev() {
+      if value >> bit & 1 == 1 {
+        frame[at / 8] |= 0x80 >> (at % 8);
+      }
+      at += 1;
+    }
+  };
+  for &width in &widths {
+    put(width.saturating_sub(1), 4);
+  }
+  for &width in &widths {
+    if width != 0 {
+      put(10, 6);
+    }
+  }
+  for period in 0..12u32 {
+    for (subband, &width) in (0u32..).zip(&widths) {
+      if width != 0 {
+        put(
+          (seed * 7 + period * 5 + subband * 3) % ((1 << width) - 1),
+          width,
+        );
+      }
+    }
+  }
+  frame
+}
+
+/// **E9 — where libmpg123 takes a free format stream's last frame short,
+/// it reads every frame where it was written, of the first's decoder, to
+/// the track's end, and the report names the stream all the same.** It
+/// takes a frame short where it counts a layer I frame's padding a byte
+/// and not the slot's four — a padded last frame after an unpadded
+/// first, three bytes short (`parse.c` 847, 864) — and where a lone
+/// frame, of no Xing frame before it, holds four bytes alike its header:
+/// to those bytes, which it then finds no frame at before the stream
+/// ends. It decodes the frame of the bytes it took (`mpg123_info2`'s
+/// frame size, [`support::Mpg123Frame::len`]): where the frame's audio
+/// runs into the rest, it runs out of bits, and fills the frame's last
+/// samples with zeros (`NEED_BITS`, `layer1.c` 37–43; `decode_the_frame`,
+/// `libmpg123.c`), so they are other samples than the frame's. Of a frame
+/// whose audio ends before the bytes it leaves, as a frame of silence's
+/// does, they are the frame's own: there the report names more than it
+/// must, for the writer reads no frame's audio (as
+/// [`Uncarried::Unsynced`] says). Each judged by libmpg123's API a frame
+/// at a time, and its samples by the mpg123 CLI, gapless decoding off,
+/// beside the same last frame taken whole — after a padded first, or
+/// after a Xing frame:
+///
+/// - layer I, frames of silence, the last padded: three bytes short, the
+///   samples the same;
+/// - layer I, a last frame whose audio runs to its last two bits: three
+///   bytes short, its last samples zeros, and the first frame's samples
+///   the same;
+/// - a lone frame of silence, its header again at 600: 600 bytes, the
+///   samples the same.
+#[test]
+#[ignore = "requires the mpg123 CLI and mpg123-tags"]
+fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
+  let corpus = Corpus::new();
+  let silent = |header: [u8; 4], len: usize| {
+    let mut frame = vec![0; len];
+    frame[..4].copy_from_slice(&header);
+    frame
+  };
+  let silent_one = |padded: bool| {
+    silent(
+      [0xFF, 0xFF, (padded as u8) << 1, 0xC0],
+      216 + 4 * padded as usize,
+    )
+  };
+  let stereo = [0xFF, 0xFB, 0x00, 0x00];
+  let mut lone = silent(stereo, 1000);
+  lone[600..604].copy_from_slice(&stereo);
+  // Each case: its last frame taken short, and taken whole; and whether
+  // the samples of the two are the same.
+  let (unseekable, seekable) = (Sink::Unseekable, Sink::Seekable);
+  #[rustfmt::skip]
+  let cases = [
+    (
+      "layer I of silence, the last padded",
+      Layer::I, (vec![silent_one(false), silent_one(true)], unseekable),
+      (vec![silent_one(true), silent_one(true)], unseekable), 217, true,
+    ),
+    (
+      "layer I, the last padded, its audio to its last bits",
+      Layer::I, (vec![layer_one(1, false, false), layer_one(2, true, true)], unseekable),
+      (vec![layer_one(1, true, false), layer_one(2, true, true)], unseekable), 417, false,
+    ),
+    (
+      "a lone frame of silence, its header at 600",
+      Layer::III, (vec![lone.clone()], unseekable),
+      (vec![lone.clone()], seekable), 600, true,
+    ),
+  ];
+  for (name, layer, short, whole, taken, same) in &cases {
+    let mut samples = Vec::new();
+    for ((frames, sink), cut) in [(short, true), (whole, false)] {
+      let what = format!("{name}, {}", if cut { "short" } else { "whole" });
+      let options = Options::new(*layer).with_sink(*sink);
+      let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      let audio: Vec<u8> = frames.concat();
+      assert!(stream.ends_with(&audio), "{what}");
+      assert_eq!(
+        finished.report().uncarried().contains(&Uncarried::Unsynced),
+        cut,
+        "{what}: {:?}",
+        finished.report()
+      );
+      let lens: Vec<u64> = frames.iter().map(|frame| frame.len() as u64).collect();
+      let offsets: Vec<u64> = lens
+        .iter()
+        .scan((stream.len() - audio.len()) as u64, |at, len| {
+          let offset = *at;
+          *at += len;
+          Some(offset)
+        })
+        .collect();
+      let file = corpus.put("e9.mp3", &stream);
+      let read = corpus.mpg123_frames(&file);
+      let decoded = corpus.mpg123_decoded(&file);
+      // Read right, as law E8 judges it: either way.
+      assert!(
+        support::mpg123_read_right(&read, &offsets) && decoded.end == support::MPG123_DONE,
+        "{what}: {read:?}, {decoded:?}"
+      );
+      // Each frame taken whole, but the last taken short.
+      let mut want = lens.clone();
+      if cut {
+        *want.last_mut().unwrap() = *taken;
+      }
+      let took: Vec<u64> = read.iter().map(|frame| frame.len).collect();
+      assert_eq!(took, want, "{what}");
+      // Every sample of the frames: the Xing frame states no delay, and
+      // libmpg123 would take its decoder's own off (law E7).
+      samples.push(corpus.mpg123(&["--no-gapless"], &file));
+    }
+    assert_eq!(samples[0].len(), samples[1].len(), "{name}");
+    assert_eq!(samples[0] == samples[1], *same, "{name}");
+    // Of other samples, the last frame's alone.
+    let before_last = samples[1].len() - samples[1].len() / whole.0.len();
+    assert!(
+      samples[0][..before_last] == samples[1][..before_last],
+      "{name}"
+    );
   }
 }

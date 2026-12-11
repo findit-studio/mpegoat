@@ -7,7 +7,7 @@
  * ci/tools.sh builds it against the libmpg123 it builds, statically, as
  * `mpg123-tags`. For each file, one line of JSON:
  *
- *   {"end": n, "pcm": n, "frames": [[offset, fresh], ...],
+ *   {"end": n, "pcm": n, "frames": [[offset, fresh, length], ...],
  *    "v1": null | {"title": [bytes], "artist": [...], "album": [...],
  *                  "year": [...], "comment": [...], "genre": n},
  *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
@@ -37,11 +37,13 @@
  * `frames` is the file decoded again, a frame at a time
  * (`mpg123_decode_frame64`), of a handle of its own: each frame the
  * library decodes, by the offset in the file it read the frame at
- * (`mpg123_framepos64`), and whether it decoded the frame of a fresh
+ * (`mpg123_framepos64`), whether it decoded the frame of a fresh
  * decoder (`MPG123_FRESH_DECODER`, 1 or 0) — the first frame's always,
- * a later one's where the library lost the stream and found it anew.
- * A file read right is its frames at their offsets, a fresh decoder at
- * the first alone. */
+ * a later one's where the library lost the stream and found it anew —
+ * and the bytes it took the frame to be, its header's among them
+ * (`mpg123_info2`'s `framesize`), or -1 where it does not say. A file
+ * read right is its frames at their offsets, a fresh decoder at the
+ * first alone; a frame taken whole, at its own length. */
 #include <mpg123.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,8 +89,12 @@ static int frames(const char *path) {
     end = mpg123_decode_frame64(mh, &num, &audio, &done);
     if (end == MPG123_OK) {
       long fresh = 0;
+      struct mpg123_frameinfo2 info;
       mpg123_getstate(mh, MPG123_FRESH_DECODER, &fresh, NULL);
-      printf(first ? "[%lld,%d]" : ",[%lld,%d]", (long long)mpg123_framepos64(mh), fresh != 0);
+      if (mpg123_info2(mh, &info) != MPG123_OK)
+        info.framesize = -1;
+      printf(first ? "[%lld,%d,%d]" : ",[%lld,%d,%d]", (long long)mpg123_framepos64(mh),
+             fresh != 0, info.framesize);
       first = 0;
     }
   } while (end == MPG123_OK || end == MPG123_NEW_FORMAT);

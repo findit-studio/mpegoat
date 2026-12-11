@@ -989,7 +989,8 @@ impl Writer {
       // as a byte, where a layer I slot is four (`parse.c` 847, 864): a
       // frame padded otherwise than the first — set above, so never the
       // first itself — it reads three bytes long or short, and finds the
-      // next frame only anew.
+      // next frame only anew; the last, padded, three bytes short, which
+      // it decodes of the bytes it took (`Uncarried::Unsynced`).
       let misread = header.layer() == Layer::I
         && self
           .first
@@ -1189,7 +1190,8 @@ impl Writer {
       }
     };
     // A lone frame with no Xing frame before it, which libmpg123 finds no
-    // frame after.
+    // frame after: it decodes none of it, or, of a free format frame
+    // holding four bytes alike its header, the bytes before them.
     if frames == 1 && patch.is_none() {
       report.push(Uncarried::Unsynced);
     }
