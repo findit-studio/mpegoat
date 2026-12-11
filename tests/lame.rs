@@ -1078,8 +1078,11 @@ fn e7_a_header_across_the_first_two_frames_is_reported() {
 /// Judged by libmpg123's API a frame at a time
 /// ([`Corpus::mpg123_frames`]): read right is each frame at the offset it
 /// was written at, of the first frame's decoder, to the track's end; the
-/// report names [`Uncarried::Unsynced`] exactly where it is not. The
-/// review's streams, written byte for byte as its generators wrote them:
+/// report names [`Uncarried::Unsynced`] exactly where it is not. Each of
+/// the three is the first to show a stream read wrong: the offsets, a
+/// decoder made fresh after the first frame, or decoding ending short of
+/// the track's end. The review's streams, written byte for byte as its
+/// generators wrote them:
 ///
 /// - frames of silence of 3460 bytes, the most it takes, read right into
 ///   either sink; of 3461, read not at all, and named;
@@ -1092,21 +1095,60 @@ fn e7_a_header_across_the_first_two_frames_is_reported() {
 /// - a layer II stream of one channel whose first frame, of eight bytes,
 ///   padded, ends in the header's first three bytes, which with the next
 ///   frame's first read as the header at offset 5: read wrong, and named;
-///   the same of zeros there read right.
+///   the same of zeros there read right;
+/// - layer I frames of 216 bytes, and 220 padded: the first unpadded and
+///   the rest padded, or padded by turns, which libmpg123 reads each at
+///   its offset — it counts the padding a byte, takes a padded frame
+///   three bytes short, and finds the next frame anew three bytes on, of
+///   a fresh decoder: read wrong, and named; unpadded every one, or padded
+///   every one, read right.
 ///
-/// And one built here: a stream of 177-byte frames of one channel, the
+/// And two built here. A stream of 177-byte frames of one channel, the
 /// least a Xing frame of one channel is, whose Xing frame ends in its
 /// music CRC's low byte and its own CRC, which with the first frame's
 /// first byte read as the header — of the encoder string `E80001466`, and
 /// the last frame's last byte `0x07`, found by search: read wrong, and
 /// named; of no encoder string, read right. Without the Xing frame, into
-/// a sink that cannot seek, the same frames read right.
+/// a sink that cannot seek, the same frames read right. And a lone frame
+/// of 1000 bytes, holding its header again at 600, before an ID3v1 tag:
+/// libmpg123 takes the frame to those bytes, and the bytes from them for
+/// a frame that runs past the file's end — its one frame at its offset,
+/// of the first decoder, and decoding ends in an error, its file position
+/// past the stream's length, which leaves the tag out (`MPG123_ERR`, not
+/// `MPG123_DONE`: `get_next_frame`, `libmpg123.c` 866–875; `get_fileinfo`,
+/// `readers.c` 410–443): named. Without the tag it decodes to the track's
+/// end the frame it took short.
 #[test]
 #[ignore = "requires mpg123-tags"]
 fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
   /// `HDR_SAMEMASK` (`mpeghead.h` 81).
   const SAMEMASK: u32 = 0xFFFE_FCC0;
+  /// The first of the judge's three to show libmpg123 reading a stream
+  /// wrong, or none.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum Read {
+    /// Each frame at its offset, of the first frame's decoder, to the
+    /// track's end.
+    Right,
+    /// A frame read elsewhere, or none, or one more.
+    Offsets,
+    /// Each frame at its offset, and one after the first of a fresh
+    /// decoder.
+    Fresh,
+    /// Each frame at its offset, of the first frame's decoder, and
+    /// decoding ending short of the track's end.
+    End,
+  }
   let corpus = Corpus::new();
+  let alike = |window: &[u8], header: [u8; 4]| {
+    let window: [u8; 4] = window.try_into().unwrap();
+    u32::from_be_bytes(window) & SAMEMASK == u32::from_be_bytes(header) & SAMEMASK
+  };
+  // The first offset, from the fifth byte on, of four bytes alike
+  // `header`: where libmpg123 takes a frame to end.
+  let first_alike = |bytes: &[u8], header: [u8; 4]| {
+    (5..bytes.len().saturating_sub(3)).find(|&at| alike(&bytes[at..at + 4], header))
+  };
   // Frames of silence, each of the header `header` and `len` bytes.
   let silent = |header: [u8; 4], len: usize, count: usize| -> Vec<Vec<u8>> {
     let mut frame = vec![0; len];
@@ -1132,41 +1174,86 @@ fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
     frames.extend(vec![vec![0xFF, 0xFD, 0x00, 0xC0, 0, 0, 0]; 7]);
     frames
   };
+  // The review's layer I streams: frames of silence of two channels, 216
+  // bytes, or 220 padded.
+  let layer_one = |padded: [bool; 8]| -> Vec<Vec<u8>> {
+    padded
+      .iter()
+      .map(|&padded| {
+        let mut frame = vec![0; 216 + 4 * padded as usize];
+        frame[..4].copy_from_slice(&[0xFF, 0xFF, (padded as u8) << 1, 0x00]);
+        frame
+      })
+      .collect()
+  };
+  let (unpadded, padded) = (false, true);
   // The 177-byte frames whose Xing frame ends as the header opens.
   let mut least = silent(mono, 177, 8);
   least[7][176] = 0x07;
   let named = Encoder::new(b"E80001466").unwrap();
+  // The lone frame of 1000 bytes, its header again at 600.
+  let mut lone = silent(stereo, 1000, 1);
+  lone[0][600..604].copy_from_slice(&stereo);
+
+  // Where the streams read as the header, as the cases take them — before
+  // any case is judged, so that a stream that reads otherwise fails here,
+  // and no case tests a window other than its name's.
+  assert!(alike(&crc_flipped, stereo));
+  let across = tiny([0xFF, 0xFC, 0x00]).concat();
+  assert_eq!(first_alike(&across, [0xFF, 0xFD, 0x02, 0xC0]), Some(5));
+  assert_eq!(first_alike(&lone[0], stereo), Some(600));
+  // The Xing frame is of the frames' 177 bytes, and the first four bytes
+  // libmpg123 finds alike its header, which is the frames', are its last
+  // three and the first frame's first.
+  let options = Options::new(Layer::III).with_encoder(named);
+  let (stream, _) = write(&options, least.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(stream.len(), 177 * 9);
+  assert_eq!(stream[..4], mono);
+  assert_eq!(first_alike(&stream, mono), Some(174));
 
   let (seekable, unseekable) = (Sink::Seekable, Sink::Unseekable);
+  let (tagged, untagged) = (true, false);
   #[rustfmt::skip]
   let cases = [
-    ("3460 bytes", Layer::III, silent(mono, 3460, 8), unseekable, Encoder::NONE, false),
-    ("3460 bytes", Layer::III, silent(mono, 3460, 8), seekable, Encoder::NONE, false),
-    ("3461 bytes", Layer::III, silent(mono, 3461, 8), unseekable, Encoder::NONE, true),
-    ("3461 bytes", Layer::III, silent(mono, 3461, 8), seekable, Encoder::NONE, true),
-    ("no header within", Layer::III, silent(stereo, 400, 4), unseekable, Encoder::NONE, false),
-    ("the header at 4", Layer::III, planted(4, stereo), unseekable, Encoder::NONE, false),
-    ("the header at 5", Layer::III, planted(5, stereo), unseekable, Encoder::NONE, true),
-    ("the header at 100", Layer::III, planted(100, stereo), unseekable, Encoder::NONE, true),
-    ("the header at 100, its CRC bit flipped", Layer::III, planted(100, crc_flipped), unseekable, Encoder::NONE, true),
-    ("the header at 4", Layer::III, planted(4, stereo), seekable, Encoder::NONE, false),
-    ("the header at 5", Layer::III, planted(5, stereo), seekable, Encoder::NONE, false),
-    ("the header at 100", Layer::III, planted(100, stereo), seekable, Encoder::NONE, false),
-    ("the header at 100, its CRC bit flipped", Layer::III, planted(100, crc_flipped), seekable, Encoder::NONE, false),
-    ("layer II, the header across", Layer::II, tiny([0xFF, 0xFC, 0x00]), unseekable, Encoder::NONE, true),
-    ("layer II, zeros across", Layer::II, tiny([0; 3]), unseekable, Encoder::NONE, false),
-    ("177 bytes, the header across the Xing frame", Layer::III, least.clone(), seekable, named, true),
-    ("177 bytes, no encoder string", Layer::III, least.clone(), seekable, Encoder::NONE, false),
-    ("177 bytes, no Xing frame", Layer::III, least.clone(), unseekable, named, false),
+    ("3460 bytes", Layer::III, silent(mono, 3460, 8), unseekable, Encoder::NONE, untagged, Read::Right),
+    ("3460 bytes", Layer::III, silent(mono, 3460, 8), seekable, Encoder::NONE, untagged, Read::Right),
+    ("3461 bytes", Layer::III, silent(mono, 3461, 8), unseekable, Encoder::NONE, untagged, Read::Offsets),
+    ("3461 bytes", Layer::III, silent(mono, 3461, 8), seekable, Encoder::NONE, untagged, Read::Offsets),
+    ("no header within", Layer::III, silent(stereo, 400, 4), unseekable, Encoder::NONE, untagged, Read::Right),
+    ("the header at 4", Layer::III, planted(4, stereo), unseekable, Encoder::NONE, untagged, Read::Right),
+    ("the header at 5", Layer::III, planted(5, stereo), unseekable, Encoder::NONE, untagged, Read::Offsets),
+    ("the header at 100", Layer::III, planted(100, stereo), unseekable, Encoder::NONE, untagged, Read::Offsets),
+    ("the header at 100, its CRC bit flipped", Layer::III, planted(100, crc_flipped), unseekable, Encoder::NONE, untagged, Read::Offsets),
+    ("the header at 4", Layer::III, planted(4, stereo), seekable, Encoder::NONE, untagged, Read::Right),
+    ("the header at 5", Layer::III, planted(5, stereo), seekable, Encoder::NONE, untagged, Read::Right),
+    ("the header at 100", Layer::III, planted(100, stereo), seekable, Encoder::NONE, untagged, Read::Right),
+    ("the header at 100, its CRC bit flipped", Layer::III, planted(100, crc_flipped), seekable, Encoder::NONE, untagged, Read::Right),
+    ("layer II, the header across", Layer::II, tiny([0xFF, 0xFC, 0x00]), unseekable, Encoder::NONE, untagged, Read::Offsets),
+    ("layer II, zeros across", Layer::II, tiny([0; 3]), unseekable, Encoder::NONE, untagged, Read::Right),
+    ("layer I, the first unpadded, the rest padded", Layer::I, layer_one([unpadded, padded, padded, padded, padded, padded, padded, padded]), unseekable, Encoder::NONE, untagged, Read::Fresh),
+    ("layer I, padded by turns", Layer::I, layer_one([unpadded, padded, unpadded, padded, unpadded, padded, unpadded, padded]), unseekable, Encoder::NONE, untagged, Read::Fresh),
+    ("layer I, unpadded", Layer::I, layer_one([unpadded; 8]), unseekable, Encoder::NONE, untagged, Read::Right),
+    ("layer I, padded", Layer::I, layer_one([padded; 8]), unseekable, Encoder::NONE, untagged, Read::Right),
+    ("177 bytes, the header across the Xing frame", Layer::III, least.clone(), seekable, named, untagged, Read::Offsets),
+    ("177 bytes, no encoder string", Layer::III, least.clone(), seekable, Encoder::NONE, untagged, Read::Right),
+    ("177 bytes, no Xing frame", Layer::III, least.clone(), unseekable, named, untagged, Read::Right),
+    ("a lone frame, its header at 600, an ID3v1 tag after", Layer::III, lone.clone(), unseekable, Encoder::NONE, tagged, Read::End),
   ];
-  for (name, layer, frames, sink, encoder, reported) in &cases {
+  for (name, layer, frames, sink, encoder, tag, shown) in &cases {
     let what = format!("{name}, {sink:?}");
-    let options = Options::new(*layer).with_sink(*sink).with_encoder(*encoder);
+    let reported = *shown != Read::Right;
+    let mut options = Options::new(*layer).with_sink(*sink).with_encoder(*encoder);
+    if *tag {
+      options = options.with_id3v1(Id3v1::new().with_title("Title"));
+    }
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-    // The frames as given, after the Xing frame where there is one.
+    // The frames as given, after the Xing frame where there is one, and
+    // before the ID3v1 tag where there is one.
     let audio: Vec<u8> = frames.concat();
-    assert!(stream.ends_with(&audio), "{what}");
-    let xing = stream.len() - audio.len();
+    let tag_len = if *tag { 128 } else { 0 };
+    let before_tag = &stream[..stream.len() - tag_len];
+    assert!(before_tag.ends_with(&audio), "{what}");
+    let xing = before_tag.len() - audio.len();
     let offsets: Vec<u64> = frames
       .iter()
       .scan(xing, |at, frame| {
@@ -1177,30 +1264,33 @@ fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
       .collect();
     assert_eq!(
       finished.report().uncarried().contains(&Uncarried::Unsynced),
-      *reported,
+      reported,
       "{what}: {:?}",
       finished.report()
     );
     let file = corpus.put("e8.mp3", &stream);
     let read = corpus.mpg123_frames(&file);
     let decoded = corpus.mpg123_decoded(&file);
+    // Read right by all three: each frame at its offset, of the first
+    // frame's decoder (`mpg123_read_right`), and decoding to the track's
+    // end — which alone shows the lone frame before the ID3v1 tag read
+    // wrong, as the fresh decoder alone shows the layer I streams.
     let right = support::mpg123_read_right(&read, &offsets) && decoded.end == support::MPG123_DONE;
     assert_eq!(right, !reported, "{what}: {read:?}, {decoded:?}");
+    // The first of the three to show it, each the only one of a case.
+    let first_shown = if !read
+      .iter()
+      .map(|frame| frame.at)
+      .eq(offsets.iter().copied())
+    {
+      Read::Offsets
+    } else if read.iter().skip(1).any(|frame| frame.fresh) {
+      Read::Fresh
+    } else if decoded.end != support::MPG123_DONE {
+      Read::End
+    } else {
+      Read::Right
+    };
+    assert_eq!(first_shown, *shown, "{what}: {read:?}, {decoded:?}");
   }
-
-  // Where the review's streams read as the header, as the law takes them.
-  let alike = |window: &[u8], header: [u8; 4]| {
-    let window: [u8; 4] = window.try_into().unwrap();
-    u32::from_be_bytes(window) & SAMEMASK == u32::from_be_bytes(header) & SAMEMASK
-  };
-  assert!(alike(&crc_flipped, stereo));
-  let across = tiny([0xFF, 0xFC, 0x00]).concat();
-  assert!(alike(&across[5..9], [0xFF, 0xFD, 0x02, 0xC0]));
-  let options = Options::new(Layer::III).with_encoder(named);
-  let (stream, _) = write(&options, least.iter().map(Vec::as_slice), |_| {});
-  // The Xing frame is of the frames' 177 bytes, and its last three, with
-  // the first frame's first, read as its header, which is the frames'.
-  assert_eq!(stream.len(), 177 * 9);
-  assert_eq!(stream[..4], mono);
-  assert!(alike(&stream[174..178], mono));
 }
