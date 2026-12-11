@@ -1015,10 +1015,11 @@ fn e6_libmpg123_finds_the_spacing_or_the_report_says_it_does_not() {
 /// ([`Uncarried::Unsynced`]) and libmpg123 decodes other samples than of
 /// the same frames with a Xing frame — from which it finds the spacing,
 /// and which is not reported. The frames as LAME made them decode alike
-/// either way, but for the 529 samples of its decoder's delay the Xing
-/// frame trims.
+/// either way. Each judged by libmpg123's API: of the Xing frame's file,
+/// the samples an application gets, its decoder's 529 samples of delay
+/// trimmed; and of each file, every frame's audio, gapless decoding off.
 #[test]
-#[ignore = "requires the lame CLI, the mpg123 CLI and mpg123-tags"]
+#[ignore = "requires the lame CLI and mpg123-tags"]
 fn e7_a_header_across_the_first_two_frames_is_reported() {
   let lame = Lame::new();
   let corpus = Corpus::new();
@@ -1045,22 +1046,28 @@ fn e7_a_header_across_the_first_two_frames_is_reported() {
     let options = Options::new(Layer::III).with_sink(sink);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     let unsynced = finished.report().uncarried().contains(&Uncarried::Unsynced);
-    (unsynced, corpus.mpg123(&[], &corpus.put("e7.mp3", &stream)))
+    let file = corpus.put("e7.mp3", &stream);
+    let audio = support::mpg123_audio(&corpus.mpg123_frames(&file));
+    (unsynced, corpus.mpg123_decoded(&file), audio)
   };
   for (name, frames, reported) in [
     ("as LAME made them", &frames, false),
     ("the first ending as the header opens", &across, true),
   ] {
-    let (unsynced, with_xing) = heard(frames, Sink::Seekable);
+    let (unsynced, decoded, with_xing) = heard(frames, Sink::Seekable);
     assert!(!unsynced, "{name}: with the Xing frame");
-    assert_eq!(with_xing.len(), (frames.len() * 1152 - 529) * 2, "{name}");
-    let (unsynced, without) = heard(frames, Sink::Unseekable);
-    assert_eq!(unsynced, reported, "{name}: without");
-    let delay = (529 * 2).min(without.len());
     assert_eq!(
-      without[delay..] == with_xing[..],
+      (decoded.end, decoded.pcm),
+      (support::MPG123_DONE, (frames.len() * 1152 - 529) * 2),
+      "{name}"
+    );
+    assert_eq!(with_xing.len(), frames.len(), "{name}");
+    let (unsynced, _, without) = heard(frames, Sink::Unseekable);
+    assert_eq!(unsynced, reported, "{name}: without");
+    assert_eq!(
+      without == with_xing,
       !reported,
-      "{name}: {} and {} bytes",
+      "{name}: {} and {} frames",
       without.len(),
       with_xing.len()
     );
@@ -1358,9 +1365,9 @@ fn layer_one(seed: u32, padded: bool, full: bool) -> Vec<u8> {
 /// does, they are the frame's own: there the report names more than it
 /// must, for the writer reads no frame's audio (as
 /// [`Uncarried::Unsynced`] says). Each judged by libmpg123's API a frame
-/// at a time, and its samples by the mpg123 CLI, gapless decoding off,
-/// beside the same last frame taken whole — after a padded first, or
-/// after a Xing frame:
+/// at a time, gapless decoding off — where it read each, the bytes it
+/// took and the samples it decoded — beside the same last frame taken
+/// whole: after a padded first, or after a Xing frame.
 ///
 /// - layer I, frames of silence, the last padded: three bytes short, the
 ///   samples the same;
@@ -1370,7 +1377,7 @@ fn layer_one(seed: u32, padded: bool, full: bool) -> Vec<u8> {
 /// - a lone frame of silence, its header again at 600: 600 bytes, the
 ///   samples the same.
 #[test]
-#[ignore = "requires the mpg123 CLI and mpg123-tags"]
+#[ignore = "requires mpg123-tags"]
 fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
   let corpus = Corpus::new();
   let silent = |header: [u8; 4], len: usize| {
@@ -1409,7 +1416,7 @@ fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
     ),
   ];
   for (name, layer, short, whole, taken, same) in &cases {
-    let mut samples = Vec::new();
+    let mut heard = Vec::new();
     for ((frames, sink), cut) in [(short, true), (whole, false)] {
       let what = format!("{name}, {}", if cut { "short" } else { "whole" });
       let options = Options::new(*layer).with_sink(*sink);
@@ -1446,17 +1453,15 @@ fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
       }
       let took: Vec<u64> = read.iter().map(|frame| frame.len).collect();
       assert_eq!(took, want, "{what}");
-      // Every sample of the frames: the Xing frame states no delay, and
-      // libmpg123 would take its decoder's own off (law E7).
-      samples.push(corpus.mpg123(&["--no-gapless"], &file));
+      heard.push(support::mpg123_audio(&read));
     }
-    assert_eq!(samples[0].len(), samples[1].len(), "{name}");
-    assert_eq!(samples[0] == samples[1], *same, "{name}");
-    // Of other samples, the last frame's alone.
-    let before_last = samples[1].len() - samples[1].len() / whole.0.len();
-    assert!(
-      samples[0][..before_last] == samples[1][..before_last],
-      "{name}"
-    );
+    // The last frame's samples, of the same count either way, the same
+    // or not; and those of the frames before it the same.
+    let (short, whole) = (&heard[0], &heard[1]);
+    let (last, whole_last) = (short.last().unwrap(), whole.last().unwrap());
+    assert_eq!(last.bytes, whole_last.bytes, "{name}");
+    assert_eq!(last == whole_last, *same, "{name}");
+    let before_last = short.len() - 1;
+    assert!(short[..before_last] == whole[..before_last], "{name}");
   }
 }

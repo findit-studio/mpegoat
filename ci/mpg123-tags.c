@@ -7,7 +7,8 @@
  * ci/tools.sh builds it against the libmpg123 it builds, statically, as
  * `mpg123-tags`. For each file, one line of JSON:
  *
- *   {"end": n, "pcm": n, "frames": [[offset, fresh, length], ...],
+ *   {"end": n, "pcm": n, "length": [open, scanned | null, decoded],
+ *    "frames": [[offset, fresh, length, bytes, digest], ...],
  *    "v1": null | {"title": [bytes], "artist": [...], "album": [...],
  *                  "year": [...], "comment": [...], "genre": n},
  *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
@@ -34,16 +35,27 @@
  * then: of a tag after the first audio, only once decoding has passed
  * it.
  *
+ * `length` is the track's length in samples as `mpg123_length64` states
+ * it, of a handle as an application opens it, at three points: once
+ * opened and its format known (`mpg123_open`, `mpg123_getformat`) —
+ * of a stream with no Info frame read, libmpg123's guess by the file's
+ * size and the first frame's (`mpg123.h`: "It will guess based on file
+ * size if neither Info frame nor scan data are present"); after
+ * `mpg123_scan` of a handle of its own, which stores "an accurate length
+ * value", or null where it refuses; and after the decoding above.
+ *
  * `frames` is the file decoded again, a frame at a time
- * (`mpg123_decode_frame64`), of a handle of its own: each frame the
- * library decodes, by the offset in the file it read the frame at
- * (`mpg123_framepos64`), whether it decoded the frame of a fresh
- * decoder (`MPG123_FRESH_DECODER`, 1 or 0) — the first frame's always,
- * a later one's where the library lost the stream and found it anew —
- * and the bytes it took the frame to be, its header's among them
- * (`mpg123_info2`'s `framesize`), or -1 where it does not say. A file
- * read right is its frames at their offsets, a fresh decoder at the
- * first alone; a frame taken whole, at its own length. */
+ * (`mpg123_decode_frame64`), of a handle of its own, gapless decoding
+ * off: each frame the library decodes, by the offset in the file it
+ * read the frame at (`mpg123_framepos64`), whether it decoded the frame
+ * of a fresh decoder (`MPG123_FRESH_DECODER`, 1 or 0) — the first
+ * frame's always, a later one's where the library lost the stream and
+ * found it anew — the bytes it took the frame to be, its header's among
+ * them (`mpg123_info2`'s `framesize`), or -1 where it does not say, and
+ * the frame's audio: its bytes, 16-bit, the channels interleaved, and
+ * their 64-bit FNV-1a digest. A file read right is its frames at their
+ * offsets, a fresh decoder at the first alone; a frame taken whole, at
+ * its own length. */
 #include <mpg123.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +80,54 @@ static void field(const char *name, const char *p, size_t n, int first) {
   bytes((const unsigned char *)p, n);
 }
 
+/* A handle of `path`, as an application opens it, or NULL. */
+static mpg123_handle *opened(const char *path) {
+  int err;
+  mpg123_handle *mh = mpg123_new(NULL, &err);
+  if (!mh)
+    return NULL;
+  mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
+  if (mpg123_open(mh, path) != MPG123_OK) {
+    fprintf(stderr, "%s: %s\n", path, mpg123_strerror(mh));
+    mpg123_delete(mh);
+    return NULL;
+  }
+  return mh;
+}
+
+static void closed(mpg123_handle *mh) {
+  mpg123_close(mh);
+  mpg123_delete(mh);
+}
+
+/* The length libmpg123 states of `path` once opened and its format
+ * known, and after a scan, as `length` above. */
+static int lengths(const char *path) {
+  mpg123_handle *mh = opened(path);
+  if (!mh)
+    return 0;
+  long rate;
+  int channels, encoding;
+  mpg123_getformat(mh, &rate, &channels, &encoding);
+  printf("%lld,", (long long)mpg123_length64(mh));
+  closed(mh);
+  if (!(mh = opened(path)))
+    return 0;
+  if (mpg123_scan(mh) == MPG123_OK)
+    printf("%lld,", (long long)mpg123_length64(mh));
+  else
+    printf("null,");
+  closed(mh);
+  return 1;
+}
+
+/* 64-bit FNV-1a of `n` bytes from `p`, on from `hash`. */
+static uint64_t fnv(uint64_t hash, const unsigned char *p, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    hash = (hash ^ p[i]) * 0x100000001b3u;
+  return hash;
+}
+
 /* The frames libmpg123 decodes of `path`, as `frames` above. */
 static int frames(const char *path) {
   int err;
@@ -75,6 +135,7 @@ static int frames(const char *path) {
   if (!mh)
     return 0;
   mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
+  mpg123_param(mh, MPG123_REMOVE_FLAGS, MPG123_GAPLESS, 0);
   if (mpg123_open(mh, path) != MPG123_OK) {
     fprintf(stderr, "%s: %s\n", path, mpg123_strerror(mh));
     mpg123_delete(mh);
@@ -93,8 +154,9 @@ static int frames(const char *path) {
       mpg123_getstate(mh, MPG123_FRESH_DECODER, &fresh, NULL);
       if (mpg123_info2(mh, &info) != MPG123_OK)
         info.framesize = -1;
-      printf(first ? "[%lld,%d,%d]" : ",[%lld,%d,%d]", (long long)mpg123_framepos64(mh),
-             fresh != 0, info.framesize);
+      printf(first ? "[%lld,%d,%d,%zu,%llu]" : ",[%lld,%d,%d,%zu,%llu]",
+             (long long)mpg123_framepos64(mh), fresh != 0, info.framesize, done,
+             (unsigned long long)fnv(0xcbf29ce484222325u, audio, done));
       first = 0;
     }
   } while (end == MPG123_OK || end == MPG123_NEW_FORMAT);
@@ -130,7 +192,10 @@ int main(int argc, char **argv) {
       fprintf(stderr, "%s: %s\n", argv[a], mpg123_strerror(mh));
       return 1;
     }
-    printf("{\"end\":%d,\"pcm\":%zu,", end, pcm);
+    printf("{\"end\":%d,\"pcm\":%zu,\"length\":[", end, pcm);
+    if (!lengths(argv[a]))
+      return 1;
+    printf("%lld],", (long long)mpg123_length64(mh));
     if (!frames(argv[a]))
       return 1;
     printf(",\"v1\":");

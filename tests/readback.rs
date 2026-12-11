@@ -3724,14 +3724,16 @@ fn layer_one(seed: usize, padded: bool, slot: [u8; 3]) -> Vec<u8> {
 /// of.** libmpg123 counts a frame's padding a byte to the first frame's
 /// length (`parse.c` 847, 864 in mpg123 1.34.1), and a layer I slot is
 /// four. Of 64 frames of audio, written into either sink: unpadded, and
-/// padded every one, it decodes the samples of the frames unpadded — of
-/// the API the stream's end and every sample, of the decoder those
-/// samples. Padded by turns, of slots of zeros or of slots ending in
+/// padded every one, it decodes the samples of the frames unpadded — to
+/// the stream's end, every sample, each frame's those of the frames
+/// unpadded. Padded by turns, of slots of zeros or of slots ending in
 /// bytes it reads as a layer II header, and unpadded after a padded
 /// first, it decodes other samples — of every frame, of fewer, or of
-/// more — and the report names [`Uncarried::Unsynced`].
+/// more — and the report names [`Uncarried::Unsynced`]. Each judged by
+/// libmpg123's API: the end and the samples an application gets, and
+/// each frame's audio.
 #[test]
-#[ignore = "requires the mpg123 CLI and mpg123-tags"]
+#[ignore = "requires mpg123-tags"]
 fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
   let corpus = Corpus::new();
   let zeros = [0, 0, 0];
@@ -3770,7 +3772,7 @@ fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
       assert!(written == frames.concat(), "{what}: written as given");
       let file = corpus.put("b19.mp1", &written);
       let decoded = corpus.mpg123_decoded(&file);
-      let samples = corpus.mpg123(&[], &file);
+      let samples = support::mpg123_audio(&corpus.mpg123_frames(&file));
       let reference = heard.get_or_insert_with(|| samples.clone());
       assert_eq!(
         finished.report().uncarried().contains(&Uncarried::Unsynced),
@@ -3790,5 +3792,7 @@ fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
       }
     }
   }
-  assert_eq!(heard.map(|samples| samples.len()), Some(whole));
+  let heard = heard.expect("the first case");
+  assert_eq!(heard.len(), 64);
+  assert!(heard.iter().all(|frame| frame.bytes == 384 * 2));
 }

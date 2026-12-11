@@ -886,15 +886,16 @@ impl Corpus {
 
   /// What libmpg123's API decodes of `file` (`mpg123-tags`): how decoding
   /// ended, and the bytes of audio, 16-bit, the channels interleaved —
-  /// whether or not it reached the end of the track.
+  /// whether or not it reached the end of the track — and the length it
+  /// states of the track.
   pub fn mpg123_decoded(&self, file: &Path) -> Mpg123Decoded {
     self.mpg123_read(file).1
   }
 
   /// The frames libmpg123's API decodes of `file` (`mpg123-tags`), a
-  /// frame at a time: each by the offset it read the frame at, whether it
-  /// decoded it of a fresh decoder, and the bytes it took the frame to
-  /// be.
+  /// frame at a time, gapless decoding off: each by the offset it read
+  /// the frame at, whether it decoded it of a fresh decoder, the bytes it
+  /// took the frame to be, and the audio it decoded of it.
   pub fn mpg123_frames(&self, file: &Path) -> Vec<Mpg123Frame> {
     self.mpg123_read(file).2
   }
@@ -966,9 +967,15 @@ impl Corpus {
         })
         .collect(),
     });
+    let length = &read["length"];
     let decoded = Mpg123Decoded {
       end: read["end"].as_i64().expect("an end"),
       pcm: read["pcm"].as_u64().expect("a count") as usize,
+      length: Mpg123Length {
+        opened: length[0].as_i64().expect("a length"),
+        scanned: length[1].as_i64(),
+        decoded: length[2].as_i64().expect("a length"),
+      },
     };
     let frames = read["frames"]
       .as_array()
@@ -978,6 +985,10 @@ impl Corpus {
         at: frame[0].as_u64().expect("an offset"),
         fresh: frame[1].as_u64().expect("a flag") != 0,
         len: frame[2].as_u64().expect("a length"),
+        audio: Mpg123Audio {
+          bytes: frame[3].as_u64().expect("a count"),
+          digest: frame[4].as_u64().expect("a digest"),
+        },
       })
       .collect();
     (Mpg123Tags { v1, v2 }, decoded, frames)
@@ -1169,6 +1180,27 @@ pub struct Mpg123Decoded {
   /// The bytes of audio decoded: 16-bit samples, the channels
   /// interleaved.
   pub pcm: usize,
+  /// The track's length libmpg123 states.
+  pub length: Mpg123Length,
+}
+
+/// The track's length in samples `mpg123_length64` states of a file, of
+/// a handle as an application opens it (`mpg123-tags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mpg123Length {
+  /// Once the file is opened and its format known: the Info frame's
+  /// count where libmpg123 reads one — a layer III stream's alone
+  /// (`parse.c` 618 in mpg123 1.34.1) — and otherwise its guess by the
+  /// file's size and the first frame's (`mpg123.h`: "It will guess based
+  /// on file size if neither Info frame nor scan data are present").
+  pub opened: i64,
+  /// After `mpg123_scan`, which stores "an accurate length value"; none
+  /// where it refuses.
+  pub scanned: Option<i64>,
+  /// After decoding the file as far as it decodes
+  /// ([`Mpg123Decoded::end`]): the frames it read, where it reached the
+  /// track's end.
+  pub decoded: i64,
 }
 
 /// A frame libmpg123's API decodes ([`Corpus::mpg123_frames`]).
@@ -1186,6 +1218,28 @@ pub struct Mpg123Frame {
   /// frame whole. A frame it takes short it decodes of the bytes it took,
   /// and of no more.
   pub len: u64,
+  /// The audio it decoded of the frame, gapless decoding off: every
+  /// sample of it.
+  pub audio: Mpg123Audio,
+}
+
+/// The audio libmpg123 decodes of a frame ([`Mpg123Frame::audio`]):
+/// 16-bit samples, the channels interleaved, held to by their count and
+/// a digest. Two frames of the same count and digest are of the same
+/// samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mpg123Audio {
+  /// The bytes of the samples.
+  pub bytes: u64,
+  /// Their 64-bit FNV-1a digest.
+  pub digest: u64,
+}
+
+/// The audio libmpg123 decodes of each frame it reads
+/// ([`Mpg123Frame::audio`]), in order: of two files the same where it
+/// decodes the same samples.
+pub fn mpg123_audio(frames: &[Mpg123Frame]) -> Vec<Mpg123Audio> {
+  frames.iter().map(|frame| frame.audio).collect()
 }
 
 /// Whether libmpg123 read a stream's frames where they were written, of
