@@ -10,4 +10,5 @@
 - At `finish`, what readers will make otherwise than stated: a delay and padding past the stream, written as none (`Uncarried::GaplessPastStream`); a padding below the decoder's delay (`Uncarried::PaddingBelowDecoderDelay`); the first frames before two consecutive frames alike, which FFmpeg skips (`Uncarried::FramesSkipped`); a file that ends within FFmpeg's search before two, which it opens no stream of (`Uncarried::ShortStream`). `Gapless::from_skip_samples` refuses a skip below 529 (`LameRefusal::Skip`).
 - The Xing frame is signed `Info` only where every frame, the Xing frame among them, is of one bit rate; `Options::with_vbr` signs it `Xing`.
 - `SinkWriter::finish` answers a fault where the sink did not take the patch at its place: a file opened to append.
+- `SinkWriter::finish`'s fault is a `FinishError`: it hands back the sink and what the stream was (`Finished`), the lines of the report only `finish` learns of among it, by value — nothing is allocated for it.
 - CRC-16/ARC by slicing by eight, on every target; no `unsafe` in the crate (`#![forbid(unsafe_code)]`).

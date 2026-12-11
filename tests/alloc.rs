@@ -247,6 +247,30 @@ fn m1_the_writer_allocates_nothing() {
             "{what}: the adapter asked for memory, first at\n{first}"
           );
           assert_eq!(written, len, "{what}");
+
+          // And a sink one byte short fails `finish` at the tail, and the
+          // error hands back the sink and what the stream was, by value.
+          let (handed, asked, first) = watched(|| {
+            let short = Cursor::new(&mut sink[..len as usize - 1]);
+            let mut writer = match sink_kind {
+              Sink::Seekable => SinkWriter::open(short, &options),
+              Sink::Unseekable => SinkWriter::open_unseekable(short, &options),
+            }
+            .expect("opened");
+            for frame in &frames {
+              writer.write_frame(frame).expect("a frame");
+            }
+            writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
+            let error = writer.finish().expect_err("a byte short");
+            let stage = error.fault().stage();
+            let (_, cursor, finished) = error.into_parts();
+            (stage, cursor.position(), finished.len())
+          });
+          assert_eq!(
+            asked, 0,
+            "{what}: the adapter's fault asked for memory, first at\n{first}"
+          );
+          assert_eq!(handed, (mpegoat::io::Stage::Tail, len - 1, len), "{what}");
         }
       }
     }

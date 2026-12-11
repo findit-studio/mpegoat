@@ -414,15 +414,23 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
             (other, _) => panic!("{what}: {other:?}"),
           }
         }
-        let finished = writer.finish();
+        let error = match writer.finish() {
+          Ok(_) => panic!("{what}: finished"),
+          Err(error) => error,
+        };
+        // With a fault of `finish`'s own, what the stream was is handed
+        // back as `Ok` would have handed it.
+        if fault.is_none() {
+          assert_eq!(stated(error.finished()), stated(&model), "{what}");
+        }
+        let (later, _, _) = error.into_parts();
         match fault {
           Some(fault) => {
-            let later = finished.expect_err("an earlier write failed");
             assert_eq!(later.stage(), Stage::Tail, "{what}");
             assert!(later.is_after_failure() && !later.is_moved(), "{what}");
             fault
           }
-          None => finished.expect_err("the request fails"),
+          None => later,
         }
       }
     };
@@ -563,7 +571,8 @@ fn a5_a_moved_sink_is_not_patched() {
       writer.write_frame(frame).expect("a frame");
     }
     meddle(&mut other).expect("meddled");
-    let fault = writer.finish().expect_err("the sink was moved");
+    let error = writer.finish().expect_err("the sink was moved");
+    let fault = error.fault();
     assert_eq!(fault.stage(), Stage::Patch, "{what}");
     assert!(fault.is_moved() && !fault.is_after_failure(), "{what}");
     assert!(fault.io_error().is_none(), "{what}");
@@ -656,7 +665,7 @@ fn a6_a_sink_that_appends_is_told_of() {
   appended[4..len].fill(0);
   appended.extend_from_slice(patch.bytes());
 
-  let moved = |fault: mpegoat::io::SinkFault, what: &str| {
+  let moved = |fault: &mpegoat::io::SinkFault, what: &str| {
     assert_eq!(fault.stage(), Stage::Patch, "{what}");
     assert!(fault.is_moved() && !fault.is_after_failure(), "{what}");
     assert!(fault.io_error().is_none(), "{what}");
@@ -677,7 +686,10 @@ fn a6_a_sink_that_appends_is_told_of() {
     writer.write_frame(frame).expect("a frame");
   }
   moved(
-    writer.finish().expect_err("the patch went elsewhere"),
+    writer
+      .finish()
+      .expect_err("the patch went elsewhere")
+      .fault(),
     "in memory",
   );
   assert!(sink.held == appended);
@@ -700,7 +712,10 @@ fn a6_a_sink_that_appends_is_told_of() {
       writer.write_frame(frame).expect("a frame");
     }
     moved(
-      writer.finish().expect_err("the patch went elsewhere"),
+      writer
+        .finish()
+        .expect_err("the patch went elsewhere")
+        .fault(),
       "a file",
     );
     assert!(std::fs::read(&path).expect("read") == appended);
@@ -726,4 +741,65 @@ fn a6_a_sink_that_appends_is_told_of() {
     expected.extend_from_slice(model.tail());
     assert!(held == expected);
   }
+}
+
+/// **A7 — a sink moved before `finish` is handed back, and with it the
+/// whole report.** Another handle writes one byte where the stream ends,
+/// and `finish` answers the moved sink — and hands back in its error the
+/// sink and what the stream was, as `Ok` would have: the report among it,
+/// with the line only `finish` learns of (here a padding below the
+/// decoder's delay, [`Uncarried::PaddingBelowDecoderDelay`]), the same as
+/// that of the stream written over a sink nobody moved. Through the sink
+/// handed back, the file is the stream as `finish` found it, and the one
+/// byte.
+#[test]
+#[cfg_attr(miri, ignore = "a file")]
+fn a7_a_moved_sinks_report_is_handed_back() {
+  let options = Options::new(Layer::III)
+    .with_encoder(Encoder::LAVF)
+    .with_id3v1(Id3v1::new().with_title("A7"));
+  let gapless = Gapless::new(576, 100).expect("a delay and padding");
+  let frames = frames(Layer::III, 10);
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+    writer.set_gapless(gapless);
+  });
+  assert!(
+    model
+      .report()
+      .uncarried()
+      .contains(&Uncarried::PaddingBelowDecoderDelay { padding: 100 }),
+    "{:?}",
+    model.report()
+  );
+
+  let unfinished = |meddle: bool| {
+    let file = tempfile::tempfile().expect("a file");
+    let mut other = file.try_clone().expect("a second handle");
+    let mut writer = SinkWriter::open(file, &options).expect("opened");
+    writer.set_gapless(gapless);
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    if meddle {
+      other.seek(SeekFrom::End(0)).unwrap();
+      other.write_all(b"!").expect("one byte");
+    }
+    writer
+  };
+  let (_, finished) = unfinished(false).finish().expect("finished");
+  assert_eq!(stated(&finished), stated(&model));
+
+  let error = unfinished(true).finish().expect_err("the sink was moved");
+  assert!(error.fault().is_moved(), "{error}");
+  assert_eq!(*error.finished().report(), *finished.report());
+  assert_eq!(stated(error.finished()), stated(&finished));
+  let (_, mut file, _) = error.into_parts();
+  let mut held = Vec::new();
+  file.seek(SeekFrom::Start(0)).unwrap();
+  file.read_to_end(&mut held).unwrap();
+  let mut expected = patched[..patched.len() - model.tail().len()].to_vec();
+  let len = model.patch().expect("a patch").bytes().len();
+  expected[4..len].fill(0);
+  expected.push(b'!');
+  assert!(held == expected);
 }

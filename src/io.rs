@@ -19,7 +19,10 @@
 //! more is written over it: every later frame and `finish` answer
 //! [`SinkFault`] again, and the Xing frame is not patched. A frame the
 //! writer refuses ([`FrameRefusal`]) is no failure: nothing of it was
-//! written, and the next may be handed in.
+//! written, and the next may be handed in. A fault of `finish`'s is a
+//! [`FinishError`], which hands back the sink and what the stream was —
+//! the report whole, the lines only `finish` learns of among it — as
+//! `Ok` would have, by value: nothing is allocated for it.
 //!
 //! # The one seek back
 //!
@@ -160,6 +163,60 @@ pub enum WriteError {
   Fault(#[from] SinkFault),
 }
 
+/// Why [`SinkWriter::finish`] did not end the stream: the sink's fault,
+/// and with it the sink and what the stream was — its report among it,
+/// the lines only `finish` learns of too — handed back all the same, by
+/// value, as `Ok` hands them.
+pub struct FinishError<W> {
+  fault: SinkFault,
+  sink: W,
+  finished: Finished,
+}
+
+impl<W> FinishError<W> {
+  /// The sink's fault.
+  pub const fn fault(&self) -> &SinkFault {
+    &self.fault
+  }
+
+  /// What the stream was: its report, its tail and its patch, as `Ok`
+  /// would have handed them — whatever of them the fault left unwritten.
+  pub const fn finished(&self) -> &Finished {
+    &self.finished
+  }
+
+  /// The sink.
+  pub const fn get_ref(&self) -> &W {
+    &self.sink
+  }
+
+  /// The fault, the sink and what the stream was.
+  pub fn into_parts(self) -> (SinkFault, W, Finished) {
+    (self.fault, self.sink, self.finished)
+  }
+}
+
+impl<W> core::fmt::Debug for FinishError<W> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("FinishError")
+      .field("fault", &self.fault)
+      .field("finished", &self.finished)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<W> core::fmt::Display for FinishError<W> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    core::fmt::Display::fmt(&self.fault, f)
+  }
+}
+
+impl<W> std::error::Error for FinishError<W> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    std::error::Error::source(&self.fault)
+  }
+}
+
 /// A [`Writer`] over a sink (see [the module](self)).
 pub struct SinkWriter<W> {
   sink: W,
@@ -294,8 +351,13 @@ impl<W: Write> SinkWriter<W> {
 
   /// Ends the stream: writes the tail, patches the Xing frame where
   /// there is one, flushes, and hands the sink back with what the stream
-  /// was. The sink is dropped with a fault.
-  pub fn finish(self) -> Result<(W, Finished), SinkFault> {
+  /// was. With a fault, the sink and what the stream was are handed back
+  /// in the error ([`FinishError`]).
+  // The error is as large as what `Ok` hands back, and for the same
+  // reason: it hands that back by value, and nothing is allocated after
+  // open.
+  #[allow(clippy::result_large_err)]
+  pub fn finish(self) -> Result<(W, Finished), FinishError<W>> {
     let Self {
       mut sink,
       writer,
@@ -303,58 +365,76 @@ impl<W: Write> SinkWriter<W> {
       start,
       failed,
     } = self;
-    if failed {
-      return Err(SinkFault {
-        stage: Stage::Tail,
-        cause: FaultCause::Failed,
-      });
-    }
     let finished = writer.finish();
-    // A patch is owed only by a stream opened over a sink that seeks; and
-    // before a byte more is written, the sink must stand where the frames
-    // end.
-    let owed = match (finished.patch(), seek) {
-      (Some(patch), Some(seek)) => {
-        let found = seek(&mut sink, SeekFrom::Current(0))
-          .map_err(|error| SinkFault::io(Stage::Patch, error))?;
-        let tail = finished.tail().len() as u64;
-        let expected = start.saturating_add(finished.len() - tail);
-        if found != expected {
-          return Err(SinkFault {
-            stage: Stage::Patch,
-            cause: FaultCause::Moved { expected, found },
-          });
-        }
-        Some((patch, seek, found.saturating_add(tail)))
-      }
-      _ => None,
-    };
-    if !finished.tail().is_empty() {
-      sink
-        .write_all(finished.tail())
-        .map_err(|error| SinkFault::io(Stage::Tail, error))?;
+    match end(&mut sink, &finished, seek, start, failed) {
+      Ok(()) => Ok((sink, finished)),
+      Err(fault) => Err(FinishError {
+        fault,
+        sink,
+        finished,
+      }),
     }
-    if let Some((patch, seek, end)) = owed {
-      let fault = |error| SinkFault::io(Stage::Patch, error);
-      let at = start.saturating_add(patch.offset());
-      seek(&mut sink, SeekFrom::Start(at)).map_err(fault)?;
-      sink.write_all(patch.bytes()).map_err(fault)?;
-      // A sink may take the seek and write elsewhere all the same: a file
-      // opened to append writes at its end, wherever it was sent. Where
-      // it stands now says whether the patch went to its place.
-      let expected = at.saturating_add(patch.bytes().len() as u64);
-      let found = seek(&mut sink, SeekFrom::Current(0)).map_err(fault)?;
+  }
+}
+
+/// Writes the end of `finished` to `sink`, which stood at `start` at open
+/// ([`SinkWriter::finish`]).
+fn end<W: Write>(
+  sink: &mut W,
+  finished: &Finished,
+  seek: Option<fn(&mut W, SeekFrom) -> io::Result<u64>>,
+  start: u64,
+  failed: bool,
+) -> Result<(), SinkFault> {
+  if failed {
+    return Err(SinkFault {
+      stage: Stage::Tail,
+      cause: FaultCause::Failed,
+    });
+  }
+  // A patch is owed only by a stream opened over a sink that seeks; and
+  // before a byte more is written, the sink must stand where the frames
+  // end.
+  let owed = match (finished.patch(), seek) {
+    (Some(patch), Some(seek)) => {
+      let found =
+        seek(sink, SeekFrom::Current(0)).map_err(|error| SinkFault::io(Stage::Patch, error))?;
+      let tail = finished.tail().len() as u64;
+      let expected = start.saturating_add(finished.len() - tail);
       if found != expected {
         return Err(SinkFault {
           stage: Stage::Patch,
           cause: FaultCause::Moved { expected, found },
         });
       }
-      seek(&mut sink, SeekFrom::Start(end)).map_err(fault)?;
+      Some((patch, seek, found.saturating_add(tail)))
     }
+    _ => None,
+  };
+  if !finished.tail().is_empty() {
     sink
-      .flush()
-      .map_err(|error| SinkFault::io(Stage::Flush, error))?;
-    Ok((sink, finished))
+      .write_all(finished.tail())
+      .map_err(|error| SinkFault::io(Stage::Tail, error))?;
   }
+  if let Some((patch, seek, end)) = owed {
+    let fault = |error| SinkFault::io(Stage::Patch, error);
+    let at = start.saturating_add(patch.offset());
+    seek(sink, SeekFrom::Start(at)).map_err(fault)?;
+    sink.write_all(patch.bytes()).map_err(fault)?;
+    // A sink may take the seek and write elsewhere all the same: a file
+    // opened to append writes at its end, wherever it was sent. Where
+    // it stands now says whether the patch went to its place.
+    let expected = at.saturating_add(patch.bytes().len() as u64);
+    let found = seek(sink, SeekFrom::Current(0)).map_err(fault)?;
+    if found != expected {
+      return Err(SinkFault {
+        stage: Stage::Patch,
+        cause: FaultCause::Moved { expected, found },
+      });
+    }
+    seek(sink, SeekFrom::Start(end)).map_err(fault)?;
+  }
+  sink
+    .flush()
+    .map_err(|error| SinkFault::io(Stage::Flush, error))
 }
