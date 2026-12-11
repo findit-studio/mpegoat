@@ -3574,3 +3574,102 @@ fn b18_ancillary_bytes_that_read_vbri_are_audio() {
     Err(FrameRefusal::XingFrame { .. })
   ));
 }
+
+/// A free format layer I frame, MPEG-1 at 44.1 kHz, of one channel: 104
+/// four-byte slots, and a slot more where `padded`, of which the last
+/// three bytes are `slot`. Its first subband is coded of four-bit samples
+/// told apart by `seed`, so that each frame's audio is its own; the rest
+/// of the frame is zeros.
+fn layer_one(seed: usize, padded: bool, slot: [u8; 3]) -> Vec<u8> {
+  let mut frame = vec![0; 416 + 4 * padded as usize];
+  frame[..4].copy_from_slice(&[0xFF, 0xFF, (padded as u8) << 1, 0xC0]);
+  // The allocation, four bits a subband: the first's 3, of samples of
+  // four bits, and none other's.
+  frame[4] = 0x30;
+  // After the 32 allocations: the first subband's scalefactor, of six
+  // bits, then its 12 samples, none of four ones.
+  let mut coded: u64 = 10;
+  for sample in 0..12 {
+    coded = coded << 4 | ((seed * 7 + sample * 5) % 15) as u64;
+  }
+  frame[20..28].copy_from_slice(&(coded << (64 - 6 - 48)).to_be_bytes());
+  if padded {
+    let len = frame.len();
+    frame[len - 3..].copy_from_slice(&slot);
+  }
+  frame
+}
+
+/// **B19 — libmpg123 decodes a free format layer I stream as its frames
+/// unpadded, or the report names the stream as one it finds no spacing
+/// of.** libmpg123 counts a frame's padding a byte to the first frame's
+/// length (`parse.c` 847, 864 in mpg123 1.34.1), and a layer I slot is
+/// four. Of 64 frames of audio, written into either sink: unpadded, and
+/// padded every one, it decodes the samples of the frames unpadded — of
+/// the API the stream's end and every sample, of the decoder those
+/// samples. Padded by turns, of slots of zeros or of slots ending in
+/// bytes it reads as a layer II header, and unpadded after a padded
+/// first, it decodes other samples — of every frame, of fewer, or of
+/// more — and the report names [`Uncarried::Unsynced`].
+#[test]
+#[ignore = "requires the mpg123 CLI and mpg123-tags"]
+fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
+  let corpus = Corpus::new();
+  let zeros = [0, 0, 0];
+  let stream = |padded: fn(usize) -> bool, slot: [u8; 3]| -> Vec<Vec<u8>> {
+    (0..64)
+      .map(|index| layer_one(index, padded(index), slot))
+      .collect()
+  };
+  let whole = 64 * 384 * 2;
+  let cases: [(&str, Vec<Vec<u8>>, bool); 6] = [
+    ("unpadded", stream(|_| false, zeros), false),
+    ("padded", stream(|_| true, zeros), false),
+    (
+      "padded by turns",
+      stream(|index| index % 2 == 1, zeros),
+      true,
+    ),
+    (
+      "padded by turns, the slots ending in a layer II header",
+      stream(|index| index % 2 == 1, [0xFF, 0xFD, 0x00]),
+      true,
+    ),
+    ("the first padded", stream(|index| index == 0, zeros), true),
+    (
+      "the first padded, then by turns",
+      stream(|index| index % 2 == 0, zeros),
+      true,
+    ),
+  ];
+  let mut heard = None;
+  for (name, frames, unsynced) in &cases {
+    for sink in [Sink::Seekable, Sink::Unseekable] {
+      let what = format!("{name}, {sink:?}");
+      let options = Options::new(Layer::I).with_sink(sink);
+      let (written, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      assert!(written == frames.concat(), "{what}: written as given");
+      let file = corpus.put("b19.mp1", &written);
+      let decoded = corpus.mpg123_decoded(&file);
+      let samples = corpus.mpg123(&[], &file);
+      let reference = heard.get_or_insert_with(|| samples.clone());
+      assert_eq!(
+        finished.report().uncarried().contains(&Uncarried::Unsynced),
+        *unsynced,
+        "{what}: {:?}",
+        finished.report()
+      );
+      if *unsynced {
+        assert!(samples != *reference, "{what}: decoded as unpadded");
+      } else {
+        assert_eq!(
+          (decoded.end, decoded.pcm),
+          (support::MPG123_DONE, whole),
+          "{what}"
+        );
+        assert!(samples == *reference, "{what}: decoded otherwise");
+      }
+    }
+  }
+  assert_eq!(heard.map(|samples| samples.len()), Some(whole));
+}

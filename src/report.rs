@@ -36,7 +36,7 @@
 //! | [`Uncarried::ShortStream`] | at `finish` | a file that ends before FFmpeg finds two consecutive frames alike — of fewer than two frames, of frames each unlike the next, or of free format — of which FFmpeg opens no stream |
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
-//! | [`Uncarried::Unsynced`] | at the first two frames; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, or of a free format first frame whose header it finds alike before the next frame |
+//! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short |
 
 use core::fmt;
 
@@ -333,7 +333,8 @@ pub enum Uncarried {
   /// rate index, sample rate and channel mode (`guess_freeformat_framesize`
   /// and `HDR_SAMEMASK`, `src/libmpg123/parse.c` 737–766 and
   /// `mpeghead.h` 81 in mpg123 1.34.1), searched to 3460 bytes, and then
-  /// every frame after it of that length, a slot more where padded. So:
+  /// every frame after it of that length, less the first's padding bit
+  /// and plus its own, each as a byte (847, 864). So:
   ///
   /// - a stream of one frame and no Xing frame, of which it finds no
   ///   frame after the first and decodes nothing (`do_readahead`, "a
@@ -345,7 +346,17 @@ pub enum Uncarried {
   /// - a free format stream whose first frame's header libmpg123 finds
   ///   alike elsewhere before the next frame — the next of another
   ///   channel mode (a stream of stereo then joint stereo), or four bytes
-  ///   within the frame that read so — and takes its length wrong.
+  ///   within the frame that read so — and takes its length wrong;
+  /// - a free format layer I stream of a frame padded otherwise than the
+  ///   first, whose padding slot is four bytes and not the one libmpg123
+  ///   counts: an unpadded frame after a padded first it reads three
+  ///   bytes long, past the next frame's header, and loses the next frame;
+  ///   a padded one after an unpadded first three bytes short, and finds
+  ///   the next frame three bytes on, or takes the slot's last bytes for
+  ///   its header where they read as one. Either way it searches for the
+  ///   next frame anew, and decodes it of a fresh decoder (`wetwork`,
+  ///   1312–1400; `INT123_decode_update`, `libmpg123.c` 878–886), so of
+  ///   other samples than the frames'.
   ///
   /// The standard lets the channel mode change from frame to frame, and
   /// FFmpeg decodes no free format stream at all ([`Self::FreeFormat`]).

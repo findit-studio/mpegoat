@@ -1422,9 +1422,10 @@ fn w12_a_free_format_stream_is_taken_whole() {
     |_| {},
   );
   assert!(stream == frames.concat());
+  // Padded by turns, of a slot libmpg123 counts a byte (law B19).
   assert_eq!(
     finished.report().uncarried(),
-    [Uncarried::FreeFormat, short(6)]
+    [Uncarried::FreeFormat, Uncarried::Unsynced, short(6)]
   );
 
   // And of no other length: a first frame of a part of a slot more is
