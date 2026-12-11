@@ -7,7 +7,7 @@
  * ci/tools.sh builds it against the libmpg123 it builds, statically, as
  * `mpg123-tags`. For each file, one line of JSON:
  *
- *   {"end": n, "pcm": n,
+ *   {"end": n, "pcm": n, "frames": [[offset, fresh], ...],
  *    "v1": null | {"title": [bytes], "artist": [...], "album": [...],
  *                  "year": [...], "comment": [...], "genre": n},
  *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
@@ -32,8 +32,18 @@
  * `end` is that code, `MPG123_DONE` (-12) where the track ended, and
  * `pcm` the bytes decoded. The tags are those the library has read by
  * then: of a tag after the first audio, only once decoding has passed
- * it. */
+ * it.
+ *
+ * `frames` is the file decoded again, a frame at a time
+ * (`mpg123_decode_frame64`), of a handle of its own: each frame the
+ * library decodes, by the offset in the file it read the frame at
+ * (`mpg123_framepos64`), and whether it decoded the frame of a fresh
+ * decoder (`MPG123_FRESH_DECODER`, 1 or 0) — the first frame's always,
+ * a later one's where the library lost the stream and found it anew.
+ * A file read right is its frames at their offsets, a fresh decoder at
+ * the first alone. */
 #include <mpg123.h>
+#include <stdint.h>
 #include <stdio.h>
 
 static void bytes(const unsigned char *p, size_t n) {
@@ -54,6 +64,38 @@ static void string(const mpg123_string *s) {
 static void field(const char *name, const char *p, size_t n, int first) {
   printf(first ? "\"%s\":" : ",\"%s\":", name);
   bytes((const unsigned char *)p, n);
+}
+
+/* The frames libmpg123 decodes of `path`, as `frames` above. */
+static int frames(const char *path) {
+  int err;
+  mpg123_handle *mh = mpg123_new(NULL, &err);
+  if (!mh)
+    return 0;
+  mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
+  if (mpg123_open(mh, path) != MPG123_OK) {
+    fprintf(stderr, "%s: %s\n", path, mpg123_strerror(mh));
+    mpg123_delete(mh);
+    return 0;
+  }
+  printf("\"frames\":[");
+  int64_t num;
+  unsigned char *audio;
+  size_t done;
+  int end, first = 1;
+  do {
+    end = mpg123_decode_frame64(mh, &num, &audio, &done);
+    if (end == MPG123_OK) {
+      long fresh = 0;
+      mpg123_getstate(mh, MPG123_FRESH_DECODER, &fresh, NULL);
+      printf(first ? "[%lld,%d]" : ",[%lld,%d]", (long long)mpg123_framepos64(mh), fresh != 0);
+      first = 0;
+    }
+  } while (end == MPG123_OK || end == MPG123_NEW_FORMAT);
+  putchar(']');
+  mpg123_close(mh);
+  mpg123_delete(mh);
+  return 1;
 }
 
 int main(int argc, char **argv) {
@@ -82,7 +124,10 @@ int main(int argc, char **argv) {
       fprintf(stderr, "%s: %s\n", argv[a], mpg123_strerror(mh));
       return 1;
     }
-    printf("{\"end\":%d,\"pcm\":%zu,\"v1\":", end, pcm);
+    printf("{\"end\":%d,\"pcm\":%zu,", end, pcm);
+    if (!frames(argv[a]))
+      return 1;
+    printf(",\"v1\":");
     if (v1) {
       putchar('{');
       field("title", v1->title, sizeof v1->title, 1);

@@ -875,7 +875,7 @@ impl Corpus {
   /// the track's end (`MPG123_DONE`): the tags are those of the whole
   /// file only there.
   pub fn mpg123_tags(&self, file: &Path) -> Mpg123Tags {
-    let (tags, decoded) = self.mpg123_read(file);
+    let (tags, decoded, _) = self.mpg123_read(file);
     assert_eq!(
       decoded.end, MPG123_DONE,
       "libmpg123 ends {file:?} short of the track's end, after {} bytes",
@@ -891,8 +891,15 @@ impl Corpus {
     self.mpg123_read(file).1
   }
 
+  /// The frames libmpg123's API decodes of `file` (`mpg123-tags`), a
+  /// frame at a time: each by the offset it read the frame at, and
+  /// whether it decoded it of a fresh decoder.
+  pub fn mpg123_frames(&self, file: &Path) -> Vec<Mpg123Frame> {
+    self.mpg123_read(file).2
+  }
+
   /// `mpg123-tags`' reading of `file`.
-  fn mpg123_read(&self, file: &Path) -> (Mpg123Tags, Mpg123Decoded) {
+  fn mpg123_read(&self, file: &Path) -> (Mpg123Tags, Mpg123Decoded, Vec<Mpg123Frame>) {
     let output = Command::new("mpg123-tags")
       .current_dir(self.dir.path())
       .arg(file)
@@ -962,7 +969,16 @@ impl Corpus {
       end: read["end"].as_i64().expect("an end"),
       pcm: read["pcm"].as_u64().expect("a count") as usize,
     };
-    (Mpg123Tags { v1, v2 }, decoded)
+    let frames = read["frames"]
+      .as_array()
+      .expect("the frames")
+      .iter()
+      .map(|frame| Mpg123Frame {
+        at: frame[0].as_u64().expect("an offset"),
+        fresh: frame[1].as_u64().expect("a flag") != 0,
+      })
+      .collect();
+    (Mpg123Tags { v1, v2 }, decoded, frames)
   }
 
   /// What libavformat's API hands an application of `file` once
@@ -1151,6 +1167,32 @@ pub struct Mpg123Decoded {
   /// The bytes of audio decoded: 16-bit samples, the channels
   /// interleaved.
   pub pcm: usize,
+}
+
+/// A frame libmpg123's API decodes ([`Corpus::mpg123_frames`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mpg123Frame {
+  /// The offset in the file libmpg123 read the frame at
+  /// (`mpg123_framepos64`).
+  pub at: u64,
+  /// Whether it decoded the frame of a fresh decoder
+  /// (`MPG123_FRESH_DECODER`): the first frame, and a later one where it
+  /// lost the stream and found it anew.
+  pub fresh: bool,
+}
+
+/// Whether libmpg123 read a stream right, of the frames it decoded
+/// ([`Corpus::mpg123_frames`]) and of the offsets the frames were written
+/// at: each frame at its offset, of the decoder of the first.
+pub fn mpg123_read_right(frames: &[Mpg123Frame], offsets: &[u64]) -> bool {
+  frames
+    .iter()
+    .map(|frame| frame.at)
+    .eq(offsets.iter().copied())
+    && frames
+      .iter()
+      .enumerate()
+      .all(|(index, frame)| frame.fresh == (index == 0))
 }
 
 /// What libavformat's API hands an application of a file
