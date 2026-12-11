@@ -14,8 +14,8 @@ use support::{Parsed, crc16, filled, header, silent, write};
 /// **W1 — a stream is the head, the reserved frame, the frames and the
 /// tail, in that order; and the patch is the reserved frame's bytes, at
 /// its place.** With both tags: the head's runs are the ID3v2 tag; the
-/// first frame's turn yields the reserved frame — a frame of silence, of
-/// the stream — and then the frame, every other turn the frame alone;
+/// first frame's turn yields the reserved frame — an `Info` frame that
+/// states its own bytes alone, of the stream — and then the frame, every other turn the frame alone;
 /// each frame yielded is the caller's own slice, not a copy; the tail is
 /// the ID3v1 tag; the patch is as long as what was reserved and lies at
 /// the head's length; and the lengths the writer states along the way
@@ -61,10 +61,10 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
     if index == 0 {
       reserved = yielded.reserved().to_vec();
       // 128 kbit/s at 44.1 kHz: 417 bytes, the stream's version and
-      // sample rate, stereo, and zeros.
+      // sample rate, stereo, and an `Info` tag of 417 bytes in zeros.
       assert_eq!(reserved.len(), 417);
       assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x00]);
-      assert!(reserved[4..].iter().all(|&byte| byte == 0));
+      assert_eq!(reserved, support::reserved(&reserved));
     } else {
       assert!(
         yielded.reserved().is_empty(),

@@ -325,7 +325,7 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
   let patch = model.patch().expect("a patch");
   let head = patch.offset() as usize;
   let mut reserved = patched.clone();
-  reserved[head + 4..head + patch.bytes().len()].fill(0);
+  reserved[head..head + patch.bytes().len()].copy_from_slice(&support::reserved(patch.bytes()));
 
   let sink = Watched::new(usize::MAX, None);
   let (asked, held) = (Rc::clone(&sink.asked), Rc::clone(&sink.held));
@@ -542,17 +542,17 @@ fn a4_a_refusal_writes_nothing() {
 /// ([`SinkFault::is_moved`](mpegoat::io::SinkFault::is_moved)) at the
 /// patch's stage, rather than write the ID3v1 tag and the Xing frame
 /// wherever they would now fall: the file is byte for byte what it was
-/// when `finish` was called — its reserved frame still of zeros.
+/// when `finish` was called — its frame still as reserved.
 #[test]
 #[cfg_attr(miri, ignore = "a file")]
 fn a5_a_moved_sink_is_not_patched() {
   let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("A5"));
   let frames = frames(Layer::III, 10);
   let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-  let len = model.patch().expect("a patch").bytes().len();
+  let patch = model.patch().expect("a patch").bytes();
   // The file as `finish` finds it: the reserved frame, and the frames.
   let mut unfinished = patched[..patched.len() - model.tail().len()].to_vec();
-  unfinished[4..len].fill(0);
+  unfinished[..patch.len()].copy_from_slice(&support::reserved(patch));
 
   type Meddle = fn(&mut std::fs::File) -> io::Result<()>;
   let hands: [(&str, Meddle, &[u8]); 3] = [
@@ -681,7 +681,7 @@ fn a6_a_sink_that_appends_is_told_of() {
   // with its frame still as reserved, the patch's first byte, and the
   // tail after it.
   let mut appended = patched[..end].to_vec();
-  appended[4..len].fill(0);
+  appended[..len].copy_from_slice(&support::reserved(patch.bytes()));
   appended.push(patch.bytes()[0]);
   appended.extend_from_slice(model.tail());
   assert_eq!(appended.len() as u64, model.len() + 1);
@@ -824,8 +824,8 @@ fn a7_a_moved_sinks_report_is_handed_back() {
   file.seek(SeekFrom::Start(0)).unwrap();
   file.read_to_end(&mut held).unwrap();
   let mut expected = patched[..patched.len() - model.tail().len()].to_vec();
-  let len = model.patch().expect("a patch").bytes().len();
-  expected[4..len].fill(0);
+  let patch = model.patch().expect("a patch").bytes();
+  expected[..patch.len()].copy_from_slice(&support::reserved(patch));
   expected.push(b'!');
   assert!(held == expected);
 }

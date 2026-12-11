@@ -3908,3 +3908,261 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
     );
   }
 }
+
+/// **B21 — a stream the patch never reaches reads back the samples
+/// written, in both readers: of every version, one channel and two, a
+/// constant bit rate and a variable one, a CRC after each header or none,
+/// and free format in libmpg123.** Its Xing frame stays as reserved — an
+/// `Info` frame that states its own bytes alone — in three files: one
+/// opened to append, which takes the patch's first byte after the frames
+/// and the ID3v1 tag after it; one another handle wrote a byte to before
+/// `finish`, which writes nothing more; and one cut before `finish`, its
+/// sink taken back without it. Of each, libmpg123's API decodes each
+/// frame at the offset it was written at, and none other, to the samples
+/// it decodes of the frames written whole with no Xing frame — the
+/// samples written — to the track's end, and states that many as the
+/// length after a scan and after decoding; FFmpeg decodes the same
+/// samples as of those frames — skipping the Xing frame as junk where its
+/// header differs from theirs in what FFmpeg compares, and by its tag
+/// alone of the three streams alike it, of each version; and of the file
+/// that appends, both read
+/// the ID3v1 tag. The time each states before that is its estimate, and
+/// is printed, not held: libmpg123's guess by the file's size, FFmpeg's
+/// by the bit rate — of a file whose Xing frame states fewer bytes than
+/// the file holds by over a sixteenth, by the path it takes for a
+/// concatenated file. FFmpeg decodes no free format stream
+/// ([`Uncarried::FreeFormat`]).
+#[test]
+#[cfg(feature = "std")]
+#[ignore = "requires the ffmpeg, ffprobe and lame CLIs, mpg123-tags and avformat-tags"]
+fn b21_a_stream_never_patched_reads_back_the_samples_written() {
+  use std::io::{Seek, SeekFrom, Write};
+
+  use mpegoat::io::SinkWriter;
+
+  let corpus = Corpus::new();
+  // Each stream: its name, its frames, and whether FFmpeg decodes it.
+  let mut streams: Vec<(String, Vec<Vec<u8>>, bool)> = SOURCES
+    .iter()
+    .map(|source| {
+      let reference = corpus.reference(source, &format!("{}.mp3", source.name), &[]);
+      let frames = Parsed::read(&reference)
+        .audio()
+        .iter()
+        .map(|frame| frame.to_vec())
+        .collect();
+      (source.name.to_owned(), frames, true)
+    })
+    .collect();
+  for (name, rate, channels, args, decoded) in [
+    (
+      "crc-mpeg1-stereo",
+      "44100",
+      "2",
+      &["-p", "-b", "128"][..],
+      true,
+    ),
+    (
+      "crc-mpeg2-mono",
+      "22050",
+      "1",
+      &["-p", "-m", "m", "-b", "32"],
+      true,
+    ),
+    (
+      "free-format",
+      "44100",
+      "2",
+      &["--freeformat", "-b", "400"],
+      false,
+    ),
+    // Streams whose headers agree with the Xing frame's in what FFmpeg
+    // compares (`MP3_MASK` below): stereo not joint, or one channel, and
+    // marked not original.
+    (
+      "alike-mpeg1-stereo-vbr",
+      "44100",
+      "2",
+      &["-m", "s", "-o", "-V", "2"],
+      true,
+    ),
+    (
+      "alike-mpeg2-mono-crc",
+      "22050",
+      "1",
+      &["-p", "-m", "m", "-o", "-b", "32"],
+      true,
+    ),
+    (
+      "alike-mpeg25-stereo-crc",
+      "11025",
+      "2",
+      &["-p", "-m", "s", "-o", "-b", "32"],
+      true,
+    ),
+  ] {
+    let wave = format!("{name}.wav");
+    let signal = format!("sine=frequency=440:sample_rate={rate}:duration=2");
+    corpus.ffmpeg(&["-f", "lavfi", "-i", &signal, "-ac", channels, &wave]);
+    let made = corpus.path(&format!("{name}.mp3"));
+    let status = std::process::Command::new("lame")
+      .arg("--quiet")
+      .args(args)
+      .arg(corpus.path(&wave))
+      .arg(&made)
+      .stdin(std::process::Stdio::null())
+      .status()
+      .unwrap_or_else(|error| {
+        panic!("this law requires the lame CLI, and it does not run: {error}")
+      });
+    assert!(status.success(), "lame {args:?}");
+    let made = std::fs::read(made).expect("LAME's file");
+    // The frames after LAME's own Info frame, where it wrote one: none
+    // of 32 kbit/s at 22.05 kHz, whose frames are too short for the tag,
+    // and the writer's Xing frame is of a higher bit rate.
+    let parsed = Parsed::read(&made);
+    let frames: Vec<Vec<u8>> = parsed.audio().iter().map(|frame| frame.to_vec()).collect();
+    let first = FrameHeader::parse(*frames[0].first_chunk().unwrap()).unwrap();
+    assert_eq!(first.is_protected(), args.contains(&"-p"), "{name}");
+    streams.push((name.to_owned(), frames, decoded));
+  }
+
+  let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("B21"));
+  for (name, frames, ffmpeg_decodes) in &streams {
+    let first = FrameHeader::parse(*frames[0].first_chunk().unwrap()).unwrap();
+    let channels = first.channels() as usize;
+    let samples = frames.len() as i64 * first.samples() as i64;
+
+    // The samples written: of the frames written whole, with no Xing frame.
+    let (plain, _) = write(
+      &options.with_sink(Sink::Unseekable),
+      frames.iter().map(Vec::as_slice),
+      |_| {},
+    );
+    let plain = corpus.put(&format!("{name}-plain.mp3"), &plain);
+    let heard = corpus.mpg123_frames(&plain);
+    assert_eq!(heard.len(), frames.len(), "{name}");
+    let pcm = corpus.mpg123_decoded(&plain).pcm;
+    assert_eq!((pcm / (2 * channels)) as i64, samples, "{name}");
+    let ffmpeg_pcm = ffmpeg_decodes.then(|| corpus.decode(&plain));
+    if let Some(pcm) = &ffmpeg_pcm {
+      assert_eq!((pcm.len() / (2 * channels)) as i64, samples, "{name}");
+    }
+
+    // The three files the patch never reaches.
+    let path = |what: &str| corpus.path(&format!("{name}-{what}.mp3"));
+    let open = |what: &str, append: bool| {
+      std::fs::OpenOptions::new()
+        .write(true)
+        .append(append)
+        .create_new(true)
+        .open(path(what))
+        .expect("a file")
+    };
+    let written = |file: std::fs::File| {
+      let mut writer = SinkWriter::open(file, &options).expect("opened");
+      for frame in frames {
+        writer.write_frame(frame).expect("a frame");
+      }
+      writer
+    };
+    let error = written(open("appends", true))
+      .finish()
+      .expect_err("the sink appends");
+    assert!(error.fault().is_moved(), "{name}: {error}");
+    let reserved = error.finished().patch().expect("a patch").bytes().len();
+    let tail = error.finished().tail().len();
+    let other = open("moved", false);
+    let mut another = other.try_clone().expect("a second handle");
+    let writer = written(other);
+    another.seek(SeekFrom::End(0)).unwrap();
+    another.write_all(b"!").expect("one byte");
+    let error = writer.finish().expect_err("the sink was written to");
+    assert!(error.fault().is_moved(), "{name}: {error}");
+    drop(written(open("cut", false)));
+
+    // FFmpeg takes a stream from the first two frames in a row whose
+    // headers agree in all but the bit rate, the padding and the CRC's bit
+    // (`MP3_MASK`, `mpegaudiodecheader.h` 33, `mp3dec.c` 425): a frame
+    // that differs from the next in its channel mode, its copyright,
+    // original or emphasis bits it skips as junk, whatever it holds. Of
+    // these streams the Xing frame differs so from the frames — LAME's
+    // joint stereo, or its original bit — and of the streams alike it,
+    // FFmpeg skips it by its tag alone.
+    const MP3_MASK: u32 = 0xFFFE_0CCF;
+    let cut = std::fs::read(path("cut")).expect("the file");
+    let alike = (u32::from_be_bytes(*cut.first_chunk().unwrap())
+      ^ u32::from_be_bytes(*frames[0].first_chunk().unwrap()))
+      & MP3_MASK
+      == 0;
+    assert_eq!(alike, name.starts_with("alike"), "{name}");
+
+    let audio = frames.iter().map(Vec::len).sum::<usize>();
+    let offsets: Vec<u64> = frames
+      .iter()
+      .scan(reserved as u64, |at, frame| {
+        let start = *at;
+        *at += frame.len() as u64;
+        Some(start)
+      })
+      .collect();
+    for (what, len, tagged) in [
+      ("appends", reserved + audio + 1 + tail, true),
+      ("moved", reserved + audio + 1, false),
+      ("cut", reserved + audio, false),
+    ] {
+      let file = path(what);
+      let what = format!("{name}, {what}");
+      let held = std::fs::read(&file).expect("the file");
+      assert_eq!(held.len(), len, "{what}");
+      assert!(
+        held[reserved..reserved + audio] == frames.concat()[..],
+        "{what}"
+      );
+
+      // libmpg123: the frames written, where they were written, to the
+      // same samples, and the length after a scan and after decoding.
+      let read = corpus.mpg123_frames(&file);
+      assert!(
+        support::mpg123_read_right(&read, &offsets),
+        "{what}: {read:?}"
+      );
+      assert_eq!(
+        support::mpg123_audio(&read),
+        support::mpg123_audio(&heard),
+        "{what}"
+      );
+      let decoded = corpus.mpg123_decoded(&file);
+      assert_eq!(decoded.end, support::MPG123_DONE, "{what}");
+      assert_eq!(decoded.pcm, pcm, "{what}");
+      assert_eq!(decoded.length.scanned, Some(samples), "{what}");
+      assert_eq!(decoded.length.decoded, samples, "{what}");
+      let v1 = corpus.mpg123_tags(&file).v1;
+      assert_eq!(
+        v1.map(|tag| c_string(&tag.fields[0]).to_vec()),
+        tagged.then(|| b"B21".to_vec()),
+        "{what}"
+      );
+
+      // FFmpeg: the same samples, and the tag.
+      let mut duration = String::from("none: free format");
+      if let Some(ffmpeg_pcm) = &ffmpeg_pcm {
+        assert!(corpus.decode(&file) == *ffmpeg_pcm, "{what}");
+        let read = corpus.avformat_tags(&file);
+        assert_eq!(read.get("title"), tagged.then_some(&b"B21"[..]), "{what}");
+        let probed = corpus.probe(&["-show_entries", "format=duration"], &file);
+        let concatenated = corpus
+          .warnings(&file)
+          .contains("invalid concatenated file detected");
+        duration = format!(
+          "{} s, concatenated: {concatenated}",
+          probed["format"]["duration"].as_str().unwrap_or("none")
+        );
+      }
+      eprintln!(
+        "B21 {what}: {samples} samples written; libmpg123 {:?}; FFmpeg {duration}",
+        decoded.length
+      );
+    }
+  }
+}

@@ -30,18 +30,27 @@
 //! What the Xing frame states — the frames, the bytes, the table of
 //! contents, the audio's CRC, the delay and padding — is known only once
 //! the stream is whole, and the frame lies before the first audio frame.
-//! So it is **reserved**: yielded before the first frame as a frame of
-//! silence, of the stream's version, sample rate and channel count, at
-//! the bit rate the options state or else the first frame's, raised until
-//! the tag fits ([the Xing module](crate::xing)); and at `finish` the same
-//! bytes are answered filled in, as the one [`Patch`] the caller writes
-//! at [`Patch::offset`]. A stream of no frame reserves nothing, and is
-//! owed no patch.
+//! So it is **reserved**: yielded before the first frame as an `Info`
+//! frame that states its own bytes alone, of the stream's version, sample
+//! rate and channel count, at the bit rate the options state or else the
+//! first frame's, raised until the tag fits ([the Xing module](crate::xing));
+//! and at `finish` the same bytes are answered filled in, as the one
+//! [`Patch`] the caller writes at [`Patch::offset`]. A stream of no frame
+//! reserves nothing, and is owed no patch.
+//!
+//! A stream the patch never reaches — finished over a sink that appends
+//! or was moved, or cut before `finish` — holds the frame as reserved,
+//! which libmpg123 and FFmpeg both take for a tag frame and decode none
+//! of: they read back the frames written, no more and no fewer. Its time
+//! is theirs to estimate: before a scan, libmpg123 guesses it by the
+//! file's size, and FFmpeg states it by the bit rate, the frame telling
+//! it of no count; libmpg123's length after `mpg123_scan` is the samples
+//! written.
 //!
 //! A sink that cannot seek ([`Sink::Unseekable`]) is owed no patch
-//! either, so no Xing frame is written at all — a frame of silence that
-//! stayed one would shift every sample by a frame — and what it would
-//! have held is reported at open: [`Uncarried::FrameCount`],
+//! either, so no Xing frame is written at all — a frame no patch would
+//! reach, whose time every reader would estimate — and what it would have
+//! held is reported at open: [`Uncarried::FrameCount`],
 //! [`Uncarried::SeekTable`], [`Uncarried::AudioChecksum`].
 //!
 //! # What is refused, by name

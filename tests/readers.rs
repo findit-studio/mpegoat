@@ -704,13 +704,17 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
   );
 }
 
-/// **R6 — a stream of silence decodes as silence, the Xing frame too.**
-/// symphonia's decoder takes every frame of a layer III stream of silent
-/// frames — and the stream's first frame, which a reader that knows no
-/// Xing frame would decode, is a frame of silence like them: the header
-/// and side information of zeros that were reserved.
+/// **R6 — a stream never patched decodes as the frames written, and the
+/// reserved frame is a frame of silence.** A layer III stream of silent
+/// frames, its Xing frame as reserved — what a stream cut short before
+/// its patch holds: symphonia's demuxer takes the reserved frame, an
+/// `Info` frame that states its own bytes alone, for the tag frame it
+/// is, and hands out the frames written, no more and no fewer, each of
+/// which its decoder decodes as silence. And the reserved frame, handed
+/// to the decoder as a reader that knows no Xing frame would hand it, is
+/// a frame of silence like them: its side information is of zeros.
 #[test]
-fn r6_the_reserved_frame_is_a_frame_of_silence() {
+fn r6_a_stream_never_patched_decodes_as_the_frames_written() {
   use symphonia::core::codecs::audio::AudioDecoderOptions;
 
   let first = header(
@@ -726,7 +730,7 @@ fn r6_the_reserved_frame_is_a_frame_of_silence() {
   let reserved = writer.frame(&made[0]).unwrap().reserved().to_vec();
   assert_eq!(reserved.len(), 417);
   assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x00]);
-  assert!(reserved[4..].iter().all(|&byte| byte == 0));
+  assert_eq!(reserved, support::reserved(&reserved));
 
   // A stream of the reserved frame as it stands before the patch, and
   // the silent frames after it: what a stream cut short would hold.
@@ -767,8 +771,21 @@ fn r6_the_reserved_frame_is_a_frame_of_silence() {
     );
     packets += 1;
   }
-  // No tag in it yet, so the reserved frame is one of the packets.
-  assert_eq!(packets, 21);
+  // The reserved frame is none of the packets.
+  assert_eq!(packets, 20);
+
+  let packet = symphonia::core::packet::Packet::new(
+    track.id,
+    symphonia::core::units::Timestamp::ZERO,
+    symphonia::core::units::Duration::from(1152u32),
+    reserved,
+  );
+  let decoded = decoder.decode(&packet).expect("the reserved frame decodes");
+  assert_eq!(decoded.frames(), 1152);
+  let mut samples: Vec<f32> = Vec::new();
+  decoded.copy_to_vec_interleaved(&mut samples);
+  assert_eq!(samples.len(), 2 * 1152);
+  assert!(samples.iter().all(|&sample| sample == 0.0));
 }
 
 /// **R7 — an independent reader seeks to the frame that holds the time
