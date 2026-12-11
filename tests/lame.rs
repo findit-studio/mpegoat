@@ -848,7 +848,9 @@ fn e5_the_signature_is_by_the_rates_or_the_callers_word() {
 /// single frame without a Xing frame decodes to nothing, of either bit
 /// rate; a stream of stereo then joint stereo, or of the two by turns,
 /// decodes short of its frames without one, and whole with one; and one
-/// of a mode throughout decodes whole.
+/// of a mode throughout decodes whole. And a stream whose Xing frame
+/// holds four bytes that read as the header — of its encoder string —
+/// decodes short with it, and whole without.
 #[test]
 #[ignore = "requires the lame CLI and mpg123-tags"]
 fn e6_libmpg123_finds_the_spacing_or_the_report_says_it_does_not() {
@@ -885,35 +887,69 @@ fn e6_libmpg123_finds_the_spacing_or_the_report_says_it_does_not() {
       })
       .collect()
   };
-  // Free format frames of silence: MPEG-1 layer III, one channel.
-  let silent = |len: usize| -> Vec<Vec<u8>> {
+  // Free format frames of silence: MPEG-1 layer III, one channel, at
+  // 44.1 kHz (`FF FB 00 C0`) or at 48 (`FF FB 04 C0`).
+  let silent = |header: [u8; 4], len: usize| -> Vec<Vec<u8>> {
     let mut frame = vec![0; len];
-    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x00, 0xC0]);
+    frame[..4].copy_from_slice(&header);
     vec![frame; 64]
   };
-  let cases: [(&str, Vec<Vec<u8>>); 10] = [
-    ("one free format frame", free[..1].to_vec()),
-    ("two free format frames", free[..2].to_vec()),
-    ("eight free format frames", free[..8].to_vec()),
-    ("one frame of 128 kbit/s", stated[..1].to_vec()),
-    ("two frames of 128 kbit/s", stated[..2].to_vec()),
-    ("32 frames of stereo", moded(|_| 0)),
+  let at_44 = [0xFF, 0xFB, 0x00, 0xC0];
+  let at_48 = [0xFF, 0xFB, 0x04, 0xC0];
+  // An encoder string the Xing frame holds that reads as the header.
+  let named = Encoder::new(&at_48).unwrap();
+  let cases: [(&str, Vec<Vec<u8>>, Encoder); 11] = [
+    ("one free format frame", free[..1].to_vec(), Encoder::NONE),
+    ("two free format frames", free[..2].to_vec(), Encoder::NONE),
+    (
+      "eight free format frames",
+      free[..8].to_vec(),
+      Encoder::NONE,
+    ),
+    (
+      "one frame of 128 kbit/s",
+      stated[..1].to_vec(),
+      Encoder::NONE,
+    ),
+    (
+      "two frames of 128 kbit/s",
+      stated[..2].to_vec(),
+      Encoder::NONE,
+    ),
+    ("32 frames of stereo", moded(|_| 0), Encoder::NONE),
     (
       "32 frames, stereo then joint",
       moded(|index| (index > 0) as u8),
+      Encoder::NONE,
     ),
     (
       "32 frames, stereo and joint by turns",
       moded(|index| (index % 2) as u8),
+      Encoder::NONE,
     ),
-    ("64 free format frames of 1440 bytes", silent(1440)),
-    ("64 free format frames of 4000 bytes", silent(4000)),
+    (
+      "64 free format frames of 1440 bytes",
+      silent(at_44, 1440),
+      Encoder::NONE,
+    ),
+    (
+      "64 free format frames of 4000 bytes",
+      silent(at_44, 4000),
+      Encoder::NONE,
+    ),
+    (
+      "64 free format frames, the header in the encoder string",
+      silent(at_48, 1440),
+      named,
+    ),
   ];
   let mut decoded_of = Vec::new();
-  for (name, frames) in &cases {
+  for (name, frames, encoder) in &cases {
     for sink in [Sink::Seekable, Sink::Unseekable] {
       let what = format!("{name}, {sink:?}");
-      let options = Options::new(Layer::III).with_sink(sink);
+      let options = Options::new(Layer::III)
+        .with_sink(sink)
+        .with_encoder(*encoder);
       let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
       let channels = if frames[0][3] >> 6 == 3 { 1 } else { 2 };
       let trim = if finished.patch().is_some() { 529 } else { 0 };
@@ -961,5 +997,72 @@ fn e6_libmpg123_finds_the_spacing_or_the_report_says_it_does_not() {
     "32 frames, stereo and joint by turns",
   ] {
     assert!(!held(&format!("{name}, Seekable")).0, "{name}");
+  }
+  // Four bytes alike the header within the Xing frame, where it searches
+  // from that.
+  let name = "64 free format frames, the header in the encoder string";
+  assert!(held(&format!("{name}, Seekable")).0);
+  assert!(!held(&format!("{name}, Unseekable")).0);
+}
+
+/// **E7 — four bytes alike the header across the first two frames are
+/// reported where libmpg123 searches from the first.** Of LAME's own free
+/// format frames of one channel, the first's last three bytes made the
+/// header's first three: with the next frame's first, they read as the
+/// header to libmpg123 (`HDR_SAMEMASK`), which takes the frames' length
+/// three bytes short. Written into a sink that cannot seek, where it
+/// searches from the first frame, the report names the stream
+/// ([`Uncarried::Unsynced`]) and libmpg123 decodes other samples than of
+/// the same frames with a Xing frame — from which it finds the spacing,
+/// and which is not reported. The frames as LAME made them decode alike
+/// either way, but for the 529 samples of its decoder's delay the Xing
+/// frame trims.
+#[test]
+#[ignore = "requires the lame CLI, the mpg123 CLI and mpg123-tags"]
+fn e7_a_header_across_the_first_two_frames_is_reported() {
+  let lame = Lame::new();
+  let corpus = Corpus::new();
+  let made = lame.encode(
+    "mono",
+    &wave(44_100, 1, 2),
+    &["--freeformat", "-b", "320", "-m", "m", "--resample", "44.1"],
+  );
+  let frames: Vec<Vec<u8>> = Parsed::read(&made)
+    .audio()
+    .iter()
+    .map(|frame| frame.to_vec())
+    .collect();
+  assert_eq!(
+    (frames[0][2] >> 4, frames[0][3] >> 6),
+    (0, 3),
+    "free format, one channel"
+  );
+  let mut across = frames.clone();
+  let len = across[0].len();
+  let opening = [across[0][0], across[0][1], across[0][2]];
+  across[0][len - 3..].copy_from_slice(&opening);
+  let heard = |frames: &[Vec<u8>], sink: Sink| {
+    let options = Options::new(Layer::III).with_sink(sink);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let unsynced = finished.report().uncarried().contains(&Uncarried::Unsynced);
+    (unsynced, corpus.mpg123(&[], &corpus.put("e7.mp3", &stream)))
+  };
+  for (name, frames, reported) in [
+    ("as LAME made them", &frames, false),
+    ("the first ending as the header opens", &across, true),
+  ] {
+    let (unsynced, with_xing) = heard(frames, Sink::Seekable);
+    assert!(!unsynced, "{name}: with the Xing frame");
+    assert_eq!(with_xing.len(), (frames.len() * 1152 - 529) * 2, "{name}");
+    let (unsynced, without) = heard(frames, Sink::Unseekable);
+    assert_eq!(unsynced, reported, "{name}: without");
+    let delay = (529 * 2).min(without.len());
+    assert_eq!(
+      without[delay..] == with_xing[..],
+      !reported,
+      "{name}: {} and {} bytes",
+      without.len(),
+      with_xing.len()
+    );
   }
 }

@@ -987,10 +987,10 @@ impl Writer {
       };
       // libmpg123 adds a later frame's padding bit to the first's length
       // as a byte, where a layer I slot is four (`parse.c` 847, 864): a
-      // frame padded otherwise than the first it reads three bytes long or
-      // short, and finds the next frame only anew.
+      // frame padded otherwise than the first — set above, so never the
+      // first itself — it reads three bytes long or short, and finds the
+      // next frame only anew.
       let misread = header.layer() == Layer::I
-        && !opens
         && self
           .first
           .is_some_and(|first| first.has_padding() != header.has_padding());

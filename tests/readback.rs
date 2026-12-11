@@ -3415,7 +3415,8 @@ fn b15_chapters_libmpg123_hands_over_none_of_are_reported() {
 /// coded side data holds the written tenths of a decibel: ±51.1 dB
 /// exactly at the field's ends, a gain past them refused before any
 /// division, and one past its tenth written cut and reported
-/// ([`Uncarried::ReplayGainCut`]). Of the peak, FFmpeg rescales the
+/// ([`Uncarried::ReplayGainCut`]) — the track's or the album's, each of
+/// its own. Of the peak, FFmpeg rescales the
 /// field's 2²³ of full scale to its 100,000 (`mp3dec.c` 224–225),
 /// rounding to the nearest: half scale reads 50,000; a peak of 42 reads
 /// 1, its documented precision, and is not named; one of 41 or 1 reads
@@ -3473,6 +3474,28 @@ fn b16_the_encoder_gain_and_peak_ffmpeg_reads_are_given_or_reported() {
       album: 0,
     };
     assert_eq!(named, (cut != 0).then_some(&cut_line), "{microbels}");
+  }
+  // The album's gain beside the track's of a whole tenth: its cut named
+  // of the album alone.
+  for (microbels, read, cut) in [(123_456, 120_000, 3_456), (-649_999, -640_000, -9_999)] {
+    let gain = ReplayGain::new()
+      .with_track(Gain::from_microbels(100_000).unwrap())
+      .with_album(Gain::from_microbels(microbels).unwrap());
+    let (audio, report) = side_data(Encoder::LAVF, Some(gain));
+    let side = audio.replay_gain.expect("the replay gain");
+    assert_eq!(
+      (side.track_gain, side.album_gain),
+      (100_000, read),
+      "{microbels}"
+    );
+    let named = report
+      .iter()
+      .find(|line| matches!(line, Uncarried::ReplayGainCut { .. }));
+    let cut_line = Uncarried::ReplayGainCut {
+      track: 0,
+      album: cut,
+    };
+    assert_eq!(named, Some(&cut_line), "{microbels}");
   }
   // The peak, beside a gain of a decibel.
   for (peak, read) in [(1, 0), (41, 0), (42, 1), (1_000, 12), (1 << 22, 50_000)] {
