@@ -907,3 +907,78 @@ fn a8_a_sink_that_appends_is_told_of_whatever_befalls_the_tail() {
     assert!(sink.held == appended[..kept], "{what}");
   }
 }
+
+/// A sink in memory that seeks to its start wherever it is sent back to,
+/// and writes where it then stands.
+#[derive(Debug, Default)]
+struct Astray {
+  inner: Cursor<Vec<u8>>,
+}
+
+impl Write for Astray {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    self.inner.write(bytes)
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+impl Seek for Astray {
+  fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+    match to {
+      SeekFrom::Start(_) => self.inner.seek(SeekFrom::Start(0)),
+      _ => self.inner.seek(to),
+    }
+  }
+}
+
+/// **A9 — a sink that puts the patch's first byte neither at its place
+/// nor where the frames end gets nothing more.** Sent back to the patch's
+/// place, past an ID3v2 tag, the sink goes to its start instead, and
+/// takes the byte there. `finish` asks where it stands — one byte on from
+/// its start, neither one on from the patch's place nor from the frames'
+/// end — and writes nothing more: none of the rest of the patch, and no
+/// tail, for wherever the sink now writes, it does not write where the
+/// stream ends. It answers the moved sink
+/// ([`SinkFault::is_moved`](mpegoat::io::SinkFault::is_moved)), at the
+/// patch's stage, one byte on from the patch's place expected and where
+/// the sink stands found; and hands back what the stream was.
+#[test]
+fn a9_a_sink_that_puts_the_byte_elsewhere_gets_nothing_more() {
+  let text = [TextFrame::new(FrameId::TIT2, "A9")];
+  let options = Options::new(Layer::III)
+    .with_id3v2(Id3v2::new().with_text(&text))
+    .with_id3v1(Id3v1::new().with_title("A9"));
+  let frames = frames(Layer::III, 10);
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let patch = model.patch().expect("a patch");
+  let at = patch.offset() as usize;
+  assert!(at > 0, "past the ID3v2 tag");
+  let end = patched.len() - model.tail().len();
+  // The stream as `finish` found it, and the byte at the sink's start.
+  let mut astray = patched[..end].to_vec();
+  astray[at..at + patch.bytes().len()].copy_from_slice(&support::reserved(patch.bytes()));
+  astray[0] = patch.bytes()[0];
+
+  let mut sink = Astray::default();
+  let mut writer = SinkWriter::open(&mut sink, &options).expect("opened");
+  for frame in &frames {
+    writer.write_frame(frame).expect("a frame");
+  }
+  let error = writer.finish().expect_err("the byte went elsewhere");
+  let fault = error.fault();
+  assert_eq!(fault.stage(), Stage::Patch);
+  assert!(fault.is_moved() && !fault.is_after_failure());
+  assert!(fault.io_error().is_none());
+  assert_eq!(
+    fault.to_string(),
+    format!(
+      "Patch: the sink stands at byte 1, and the stream has it at {}",
+      at + 1
+    )
+  );
+  assert_eq!(stated(error.finished()), stated(&model));
+  assert!(sink.inner.get_ref() == &astray);
+}
