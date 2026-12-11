@@ -1362,20 +1362,29 @@ fn layer_one(seed: u32, padded: bool, full: bool) -> Vec<u8> {
 /// samples with zeros (`NEED_BITS`, `layer1.c` 37–43; `decode_the_frame`,
 /// `libmpg123.c`), so they are other samples than the frame's. Of a frame
 /// whose audio ends before the bytes it leaves, as a frame of silence's
-/// does, they are the frame's own: there the report names more than it
-/// must, for the writer reads no frame's audio (as
-/// [`Uncarried::Unsynced`] says). Each judged by libmpg123's API a frame
-/// at a time, gapless decoding off — where it read each, the bytes it
-/// took and the samples it decoded — beside the same last frame taken
-/// whole: after a padded first, or after a Xing frame.
+/// does, they are the frame's own, and the length after `mpg123_scan` and
+/// after decoding is the samples written: there the report names more
+/// than the samples and the scanned length need. Before any scan,
+/// libmpg123 states a length it guesses by the file's size and the bytes
+/// it took (`mpg123_length64`), which of a lone layer I or II frame — no
+/// Info frame, and no [`Uncarried::FrameCount`] — only this report names:
+/// of the lone layer II frame below, 1974 samples, of 1152 written, as
+/// [`Uncarried::Unsynced`] quotes it. Each judged by libmpg123's API — a
+/// frame at a time, gapless decoding off, and the length at open, after
+/// a scan and after decoding — beside the same last frame taken whole:
+/// after a padded first, after a Xing frame, or after a frame of its own
+/// length.
 ///
 /// - layer I, frames of silence, the last padded: three bytes short, the
 ///   samples the same;
 /// - layer I, a last frame whose audio runs to its last two bits: three
 ///   bytes short, its last samples zeros, and the first frame's samples
 ///   the same;
-/// - a lone frame of silence, its header again at 600: 600 bytes, the
-///   samples the same.
+/// - a lone layer III frame of silence, its header again at 600: 600
+///   bytes, the samples the same;
+/// - a lone layer II frame of silence of 1200 bytes, its header again at
+///   700: 700 bytes, the samples the same, and a length at open of 1974
+///   samples.
 #[test]
 #[ignore = "requires mpg123-tags"]
 fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
@@ -1394,28 +1403,54 @@ fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
   let stereo = [0xFF, 0xFB, 0x00, 0x00];
   let mut lone = silent(stereo, 1000);
   lone[600..604].copy_from_slice(&stereo);
-  // Each case: its last frame taken short, and taken whole; and whether
-  // the samples of the two are the same.
+  let two = [0xFF, 0xFD, 0x00, 0x00];
+  let mut lone_two = silent(two, 1200);
+  lone_two[700..704].copy_from_slice(&two);
+  // The length libmpg123 states of the lone layer II frame at open: the
+  // file's 1200 bytes by the 700 it took, of 1152 samples a frame.
+  let guessed = 1200 * 1152 / 700;
+  assert_eq!(guessed, 1974);
+  // As the docs quote it: the report's, a line of comment broken
+  // anywhere, and the README's.
+  for docs in [
+    include_str!("../src/report.rs"),
+    include_str!("../README.md"),
+  ] {
+    let words: Vec<&str> = docs
+      .split_whitespace()
+      .filter(|word| *word != "///")
+      .collect();
+    assert!(words.join(" ").contains("1974 samples, of 1152 written"));
+  }
+  // Each case: its last frame taken short, and taken whole; the bytes
+  // libmpg123 takes the last; whether the samples of the two are the
+  // same; and the length it states at open of the one taken short, where
+  // it is the report's alone to name.
   let (unseekable, seekable) = (Sink::Unseekable, Sink::Seekable);
   #[rustfmt::skip]
   let cases = [
     (
       "layer I of silence, the last padded",
       Layer::I, (vec![silent_one(false), silent_one(true)], unseekable),
-      (vec![silent_one(true), silent_one(true)], unseekable), 217, true,
+      (vec![silent_one(true), silent_one(true)], unseekable), 217, true, None,
     ),
     (
       "layer I, the last padded, its audio to its last bits",
       Layer::I, (vec![layer_one(1, false, false), layer_one(2, true, true)], unseekable),
-      (vec![layer_one(1, true, false), layer_one(2, true, true)], unseekable), 417, false,
+      (vec![layer_one(1, true, false), layer_one(2, true, true)], unseekable), 417, false, None,
     ),
     (
       "a lone frame of silence, its header at 600",
       Layer::III, (vec![lone.clone()], unseekable),
-      (vec![lone.clone()], seekable), 600, true,
+      (vec![lone.clone()], seekable), 600, true, None,
+    ),
+    (
+      "a lone layer II frame of silence, its header at 700",
+      Layer::II, (vec![lone_two.clone()], seekable),
+      (vec![silent(two, 1200), lone_two.clone()], seekable), 700, true, Some(guessed),
     ),
   ];
-  for (name, layer, short, whole, taken, same) in &cases {
+  for (name, layer, short, whole, taken, same, opened) in &cases {
     let mut heard = Vec::new();
     for ((frames, sink), cut) in [(short, true), (whole, false)] {
       let what = format!("{name}, {}", if cut { "short" } else { "whole" });
@@ -1453,6 +1488,24 @@ fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
       }
       let took: Vec<u64> = read.iter().map(|frame| frame.len).collect();
       assert_eq!(took, want, "{what}");
+      // The length after a scan and after decoding: the samples decoded
+      // — of the one taken short, the samples written, of no Xing frame
+      // to trim a decoder's delay by.
+      let channels = if frames[0][3] >> 6 == 3 { 1 } else { 2 };
+      let samples = (decoded.pcm / (2 * channels)) as i64;
+      let length = decoded.length;
+      assert_eq!(
+        (length.scanned, length.decoded),
+        (Some(samples), samples),
+        "{what}: {length:?}"
+      );
+      if cut {
+        let spf = if *layer == Layer::I { 384 } else { 1152 };
+        assert_eq!(samples, (frames.len() * spf) as i64, "{what}");
+        if let Some(opened) = opened {
+          assert_eq!(length.opened, *opened, "{what}: {length:?}");
+        }
+      }
       heard.push(support::mpg123_audio(&read));
     }
     // The last frame's samples, of the same count either way, the same

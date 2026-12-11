@@ -343,7 +343,9 @@ pub enum Uncarried {
   ///   its header, the frame to those bytes (below);
   /// - a free format frame of more than 3460 bytes, past the 3456 after
   ///   its header libmpg123 holds a frame to (`MAXFRAMESIZE`,
-  ///   `frame.h` 31), of which it decodes nothing;
+  ///   `frame.h` 31), which it takes to the first four bytes alike its
+  ///   header at or before 3460 bytes where it finds such, and of which
+  ///   it decodes nothing where it does not;
   /// - a free format stream whose first frame's header libmpg123 finds
   ///   alike elsewhere before the next frame — the next of another
   ///   channel mode (a stream of stereo then joint stereo), or four bytes
@@ -371,10 +373,23 @@ pub enum Uncarried {
   /// samples where the frame's audio ends before the bytes it leaves, as
   /// a frame of silence's does, and of others where the audio runs into
   /// them — where it runs out of bits, and fills the frame's last
-  /// samples with zeros (`NEED_BITS`, `layer1.c` 37–43). The writer reads
-  /// no frame's audio — not layer I's or II's allocation, nor layer III's
-  /// side information and main data — and names the stream either way:
-  /// of a frame whose audio ends before those bytes, more than it must.
+  /// samples with zeros (`NEED_BITS`, `layer1.c` 37–43). Where they are
+  /// the frame's own, so is the track's length libmpg123 states after
+  /// `mpg123_scan` or after decoding to the end, and the report names
+  /// more than the samples and the scanned length need. Before any scan
+  /// it states a length it guesses by the file's size and the bytes it
+  /// took (`mpg123_length64`), and of a lone layer I or II frame — of no
+  /// Info frame, which it reads of layer III alone — this report is the
+  /// only one that names a stream whose guess is off: of a lone layer II
+  /// frame of 1200 bytes, its header again at 700, 1974 samples, of 1152
+  /// written. The writer reads no frame's audio — not layer I's or II's
+  /// allocation, nor layer III's side information and main data — and
+  /// names the stream either way. It counts none of the bits libmpg123
+  /// checks a frame's audio against before decoding it (`NEED_BITS`,
+  /// `needbits`, `part2_3_length`): that would model one libmpg123
+  /// version's undocumented internals, and where the model drifted, a
+  /// stream named now would go unnamed — a loss unreported, where the
+  /// cost of naming it is a stream named that reads right.
   ///
   /// The standard lets the channel mode change from frame to frame, and
   /// FFmpeg decodes no free format stream at all ([`Self::FreeFormat`]).
