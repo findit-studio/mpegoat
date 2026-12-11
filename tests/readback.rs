@@ -3254,7 +3254,10 @@ fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
 /// and the report names the ID3v1 tag
 /// ([`Uncarried::Id3v1Unread`]). An ID3v1 tag FFmpeg would read nothing
 /// of — of no text, no track and genre 255 — is not named; one of a
-/// genre alone is.
+/// genre alone is. And the review's, beside a title: a comment of 28
+/// spaces then `ab`, no track written, whose last two bytes FFmpeg would
+/// read of the tag alone — named, and libmpg123 hands it over — and of
+/// the 28 spaces alone, which FFmpeg would read nothing of: not named.
 #[test]
 #[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
 fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
@@ -3296,6 +3299,34 @@ fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
     assert_eq!(read.get("genre").is_some(), named, "{v1:?}");
     let read = corpus.avformat_tags(&corpus.put("beside.mp3", &stream));
     assert_eq!(read.get("genre"), None, "{v1:?}");
+  }
+
+  let title = [TextFrame::new(FrameId::TIT2, "Title")];
+  let spaced = "                            ab";
+  assert_eq!(spaced.find('a'), Some(28));
+  for (comment, named) in [(spaced, true), (spaced.split_at(28).0, false)] {
+    let what = format!("{comment:?}");
+    let v1 = Id3v1::new().with_comment(comment);
+    let options = Options::new(Layer::III)
+      .with_id3v2(Id3v2::new().with_text(&title))
+      .with_id3v1(v1);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    assert_eq!(
+      finished.report().uncarried(),
+      &[Uncarried::Id3v1Unread][..usize::from(named)],
+      "{what}"
+    );
+    let file = corpus.put("comment.mp3", &stream);
+    let read = corpus.avformat_tags(&file);
+    assert_eq!(read.get("title"), Some(&b"Title"[..]), "{what}");
+    assert_eq!(read.get("comment"), None, "{what}");
+    let read = corpus.mpg123_tags(&file);
+    let held = &read.v1.as_ref().expect("the ID3v1 tag").fields[4];
+    assert_eq!(c_string(held), comment.as_bytes(), "{what}");
+    let alone = Options::new(Layer::III).with_id3v1(v1);
+    let (alone, _) = write(&alone, frames.iter().map(Vec::as_slice), |_| {});
+    let read = corpus.avformat_tags(&corpus.put("alone.mp3", &alone));
+    assert_eq!(read.get("comment").is_some(), named, "{what}");
   }
 }
 

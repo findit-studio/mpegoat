@@ -502,7 +502,8 @@ mod tests {
   /// of a byte other than a space, a track, a genre within FFmpeg's list
   /// — each alone; not a tag of empty fields, of fields of spaces, and of
   /// no genre or one past the list; and nothing of it where FFmpeg reads
-  /// the tag.
+  /// the tag. A comment's last two bytes are its own where no track is
+  /// written: 28 spaces then `ab` is held, 28 spaces alone not.
   #[test]
   fn t5_a_tag_ffmpeg_reads_none_of_is_reported() {
     let unread = |tag: Id3v1<'_>, ffmpeg_reads: bool| {
@@ -510,7 +511,11 @@ mod tests {
       tag.encode(&mut report, ffmpeg_reads);
       report.uncarried().contains(&Uncarried::Id3v1Unread)
     };
+    // 28 spaces, then the two bytes ID3v1.1 gives the track.
+    const SPACED: &str = "                            ab";
+    assert_eq!(SPACED.find('a'), Some(28));
     let held = [
+      Id3v1::new().with_comment(SPACED),
       Id3v1::new().with_title("Only in v1"),
       Id3v1::new().with_artist(" x"),
       Id3v1::new().with_album("x "),
@@ -526,6 +531,7 @@ mod tests {
     }
     let empty = [
       Id3v1::new(),
+      Id3v1::new().with_comment(SPACED.split_at(28).0),
       Id3v1::new().with_title("   ").with_year("    "),
       Id3v1::new().with_genre(GENRE_MAX + 1),
       Id3v1::new().with_genre(0xFF),
