@@ -47,7 +47,7 @@
 //! | an allocation's failure | a frame written empty, its size counted (the census's A18, findit-studio/mediaio#96) | no allocation | — |
 //! | the frames | every key of a dictionary, a key that is no frame's as `TXXX`, FFmpeg's own `TSSE` added | the frames the caller names | the writer holds no dictionary and no key table; a muxer maps its keys |
 //! | unsynchronisation | never | on request ([`Id3v2::with_unsynchronisation`]) | — |
-//! | a text frame's last string | terminated (`avio_put_str`, 62–72) | ends with the frame: a terminator only between a `TXXX`'s description and its value, and between a list's values | the format's layout (ID3v2.3 §4.2, ID3v2.4 §4.2), where a terminator in version 2.4 parts two strings of a list, so FFmpeg's ends the list on an empty one; the `id3` crate hands FFmpeg's back as the last character of a `TXXX`'s value |
+//! | a text frame's last string | terminated (`avio_put_str`, 62–72) | ends with the frame: a terminator only between a `TXXX`'s description and its value, and between a list's values | the format's layout (ID3v2.3 §4.2, ID3v2.4 §4.2), where a terminator in version 2.4 parts two strings of a list, so FFmpeg's ends the list on an empty one; the `id3` crate hands FFmpeg's back as the last character of a `TXXX`'s value. A `TXXX` of one empty value so ends at its description's terminator, and libmpg123 drops it but in UTF-16, reported ([`Uncarried::Id3v2EmptyValuesDropped`](crate::Uncarried::Id3v2EmptyValuesDropped)) |
 //! | a character past U+FFFF in version 2.3 | UTF-16's surrogate pair (75–79) | refused ([`Id3v2Refusal::Supplementary`]) | version 2.3's UCS-2 has no such character, and a UCS-2 reader makes two of the pair |
 //! | a list of values | one string a frame, from FFmpeg's dictionary | version 2.4's list ([`TextFrame::list`]) | the format holds it; FFmpeg's reader takes the first value, reported ([`Uncarried::Id3v2ValuesUnread`](crate::Uncarried::Id3v2ValuesUnread)) |
 //!
@@ -1094,7 +1094,11 @@ impl<'a> Id3v2<'a> {
     }
     // What libmpg123 hands over otherwise, of a tag it reads.
     if !self.unsync_skipped() {
-      if let Some(at) = self.text.iter().position(empty_values_dropped) {
+      if let Some(at) = self
+        .text
+        .iter()
+        .position(|frame| empty_values_dropped(frame, self.version))
+      {
         report.push(Uncarried::Id3v2EmptyValuesDropped {
           at: Place::Text(at),
         });
@@ -1750,14 +1754,23 @@ fn is_png_32(data: &[u8]) -> bool {
   data.get(..16) == Some(&OPENING[..]) && data.get(16..24) == Some(&SIZE[..])
 }
 
-/// Whether libmpg123 drops values of the text frame `frame`: a list —
-/// of a version 2.4 tag, which writes it in UTF-8, its values parted by a
-/// zero — that opens with an empty value and holds a byte after it.
-/// libmpg123 drops the zeros a string's bytes open with while more than
-/// one is left (`INT123_id3_to_utf8`, `src/libmpg123/id3.c` 399–405 in
-/// mpg123 1.34.1), the value's of a `TXXX` as of any text frame.
-fn empty_values_dropped(frame: &TextFrame<'_>) -> bool {
+/// Whether libmpg123 drops values of the text frame `frame`, of a tag of
+/// `version`. A list — of a version 2.4 tag, which writes it in UTF-8,
+/// its values parted by a zero — that opens with an empty value and
+/// holds a byte after it: libmpg123 drops the zeros a string's bytes open
+/// with while more than one is left (`INT123_id3_to_utf8`,
+/// `src/libmpg123/id3.c` 399–405 in mpg123 1.34.1), the value's of a
+/// `TXXX` as of any text frame. And a `TXXX` of one empty value, of an
+/// encoding that writes it as no byte — UTF-8, ISO-8859-1; not UTF-16,
+/// which writes its byte order mark — so the frame ends at its
+/// description's terminator: libmpg123 finds no value after the
+/// description (`next_text`, 418–451, of a string that ends where the
+/// frame does) and drops the frame, its description with it
+/// (`process_extra`, 723–729). Of any other text frame it hands an empty
+/// value over (`process_text`).
+fn empty_values_dropped(frame: &TextFrame<'_>, version: Id3v2Version) -> bool {
   match frame.values() {
+    [""] => frame.id == FrameId::TXXX && Encoding::of(version, frame.strings()) != Encoding::Utf16,
     ["", rest @ ..] => {
       // The bytes after the first value: a zero before each.
       let after = rest
@@ -4375,10 +4388,13 @@ mod tests {
   /// skips or trims, are reported, each kind at its first.** A version
   /// 2.4 list — a text frame's values or a `TXXX`'s — that opens with an
   /// empty value and holds a byte after it; not one of an empty value
-  /// alone, nor one of an empty value later, nor any of a chapter's.
+  /// later, nor any of a chapter's. A `TXXX` of one empty value, of
+  /// version 2.4 or of 2.3's ISO-8859-1, described or not; not of 2.3's
+  /// UTF-16, nor a `TXXX` of a value, nor a text frame of an empty one.
   /// Chapters, where there are any. A picture of a MIME type outside
   /// FFmpeg's list, case aside; of those it reads, a description ending
-  /// in a space — not one of a space within, nor an empty one.
+  /// in a space — not one of a space within, nor an empty one. Of two
+  /// frames of a kind, the first is named.
   #[test]
   fn i20_what_mpg123_drops_and_the_pictures_ffmpeg_skips_are_reported() {
     let report = |tag: Id3v2<'_>| {
@@ -4415,6 +4431,8 @@ mod tests {
         TextFrame::new(FrameId::TALB, "album"),
         TextFrame::user_list("custom", values),
       ];
+      // A `TXXX` of an empty value alone ends at its description.
+      let expected = (lost || values == [""]).then_some(Place::Text(1));
       assert_eq!(
         dropped(Id3v2::new().with_text(&user)),
         expected,
@@ -4423,6 +4441,67 @@ mod tests {
       // libmpg123 reads no chapter: its own line.
       let chapters = [Chapter::new(0, 1, &text)];
       assert_eq!(dropped(Id3v2::new().with_chapters(&chapters)), None);
+      let chapters = [Chapter::new(0, 1, &user)];
+      assert_eq!(dropped(Id3v2::new().with_chapters(&chapters)), None);
+    }
+    // A `TXXX` of one empty value: in UTF-8 and ISO-8859-1 no byte after
+    // its description's terminator, and dropped; in UTF-16 its byte order
+    // mark, and handed over.
+    for (version, description, lost) in [
+      (Id3v2Version::V4, "custom", true),
+      (Id3v2Version::V4, "", true),
+      (Id3v2Version::V4, "c\u{fc}stom", true),
+      (Id3v2Version::V3, "custom", true),
+      (Id3v2Version::V3, "", true),
+      (Id3v2Version::V3, "c\u{fc}stom", false),
+    ] {
+      let tag = Id3v2::new().with_version(version);
+      let user = [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::user(description, ""),
+      ];
+      assert_eq!(
+        dropped(tag.with_text(&user)),
+        lost.then_some(Place::Text(1)),
+        "{version:?}, {description:?}"
+      );
+      let valued = [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::user(description, "v"),
+      ];
+      assert_eq!(
+        dropped(tag.with_text(&valued)),
+        None,
+        "{version:?}, {description:?}"
+      );
+      let text = [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::new(FrameId::TIT2, ""),
+      ];
+      assert_eq!(
+        dropped(tag.with_text(&text)),
+        None,
+        "{version:?}, {description:?}"
+      );
+    }
+    // Of two frames it drops values of, the first is named.
+    for text in [
+      [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::user("custom", ""),
+        TextFrame::list(FrameId::TIT2, &["", "x"]),
+      ],
+      [
+        TextFrame::new(FrameId::TALB, "album"),
+        TextFrame::list(FrameId::TIT2, &["", "x"]),
+        TextFrame::user("custom", ""),
+      ],
+    ] {
+      assert_eq!(
+        dropped(Id3v2::new().with_text(&text)),
+        Some(Place::Text(1)),
+        "{text:?}"
+      );
     }
     let text = [TextFrame::new(FrameId::TIT2, "title")];
     let chapters = [Chapter::new(0, 500, &text)];
@@ -4508,7 +4587,8 @@ mod tests {
   /// as FFmpeg's two `sscanf` read it, a sign and white space included —
   /// or with a number past C's `int`, whose `%d` conversion is undefined,
   /// at top level, then in chapters. A number alone within `int`, and a
-  /// `TXXX` of an empty value, are read as written, and not reported.
+  /// `TXXX` of an empty value, FFmpeg reads as written, and none of its
+  /// lines names them; libmpg123 drops such a `TXXX`, its own line (I20).
   #[test]
   fn i11_what_ffmpeg_reads_otherwise_is_reported() {
     for (value, renamed) in [
@@ -4577,11 +4657,16 @@ mod tests {
           },
         },
         Uncarried::Id3v2ChapterUntitled { chapter: 0 },
+        Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(0) },
         Uncarried::Id3v2ChaptersUnread,
       ]
     );
     assert!(tag.gives_text());
-    assert!(report(Id3v2::new().with_text(&text[..3])).is_empty());
+    // Nothing of FFmpeg's: the `TXXX` libmpg123 drops is its own (I20).
+    assert_eq!(
+      report(Id3v2::new().with_text(&text[..3])).uncarried(),
+      [Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(0) }]
+    );
     // Text FFmpeg drops is none to it.
     assert!(!Id3v2::new().with_text(&text[3..4]).gives_text());
     assert!(Id3v2::new().with_text(&text[..1]).gives_text());

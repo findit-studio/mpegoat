@@ -18,7 +18,7 @@
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
 //! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that opens with a number, a key another frame's is read under, a version 2.4 chapter's frame of 128 bytes or more, a chapter of no title |
 //! | [`Uncarried::Id3v2ByteOrderMark`] | at open | a version 2.3 string opening with U+FEFF or U+FFFE, written as the format has it, which libmpg123 takes for a byte order mark |
-//! | [`Uncarried::Id3v2EmptyValuesDropped`], [`Uncarried::Id3v2ChaptersUnread`] | at open | a version 2.4 list opening with an empty value, of which libmpg123 drops it; chapters, which libmpg123's API has no place for |
+//! | [`Uncarried::Id3v2EmptyValuesDropped`], [`Uncarried::Id3v2ChaptersUnread`] | at open | a version 2.4 list opening with an empty value, of which libmpg123 drops it, and a `TXXX` of one empty value but in UTF-16, which it drops whole; chapters, which libmpg123's API has no place for |
 //! | [`Uncarried::Id3v2PictureUnread`], [`Uncarried::Id3v2DescriptionTrimmed`] | at open | a picture of a MIME type outside FFmpeg's list, which FFmpeg skips; a picture's description ending in a space, which FFmpeg drops |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Id3v1Misread`] | at open | an ID3v1 field past ASCII, or ending in a space, or a genre past FFmpeg's list, which FFmpeg reads otherwise where the ID3v2 tag gives it no text |
@@ -528,18 +528,33 @@ pub enum Uncarried {
     /// The frame.
     at: Place,
   },
-  /// A text frame's list, to mpg123: of a version 2.4 tag, a list — a
-  /// text frame's values, or a `TXXX`'s — that opens with an empty value
-  /// and holds a byte after it, written as the format has it, its values
-  /// parted by zeros. libmpg123 drops the zeros a string's bytes open
-  /// with while more than one is left (`INT123_id3_to_utf8`,
-  /// `src/libmpg123/id3.c` 399–405 in mpg123 1.34.1), so hands over the
-  /// list without the empty values it opens with: `second` of the list of
-  /// an empty value and `second`, and one empty value of three. FFmpeg
-  /// reads a list's first value alone, which its own lines name
-  /// ([`Self::Id3v2EmptyText`], [`Self::Id3v2ValuesUnread`]); version
-  /// 2.3 holds no list. The first such frame of the tag's: libmpg123
-  /// reads no chapter ([`Self::Id3v2ChaptersUnread`]).
+  /// A text frame's empty values, to mpg123, written as the format has
+  /// them.
+  ///
+  /// - Of a version 2.4 tag, a list — a text frame's values, or a
+  ///   `TXXX`'s — that opens with an empty value and holds a byte after
+  ///   it, its values parted by zeros. libmpg123 drops the zeros a
+  ///   string's bytes open with while more than one is left
+  ///   (`INT123_id3_to_utf8`, `src/libmpg123/id3.c` 399–405 in mpg123
+  ///   1.34.1), so hands over the list without the empty values it opens
+  ///   with: `second` of the list of an empty value and `second`, and one
+  ///   empty value of three. FFmpeg reads a list's first value alone,
+  ///   which its own lines name ([`Self::Id3v2EmptyText`],
+  ///   [`Self::Id3v2ValuesUnread`]); version 2.3 holds no list.
+  /// - A `TXXX` of one empty value, of version 2.4's UTF-8 or 2.3's
+  ///   ISO-8859-1, which write it as no byte: the frame ends at its
+  ///   description's terminator — no terminator follows a frame's last
+  ///   string, as one after it would make version 2.4's value a list of
+  ///   two. libmpg123 finds no value after the description (`next_text`,
+  ///   418–451, of a string that ends where the frame does) and hands
+  ///   over no `TXXX` of it, its description with it (`process_extra`,
+  ///   723–729). Version 2.3's UTF-16 writes the value's byte order mark,
+  ///   and libmpg123 hands the empty value over; of a text frame other
+  ///   than a `TXXX` it hands one over too. FFmpeg reads the `TXXX` as
+  ///   written.
+  ///
+  /// The first such frame of the tag's: libmpg123 reads no chapter
+  /// ([`Self::Id3v2ChaptersUnread`]).
   Id3v2EmptyValuesDropped {
     /// The frame.
     at: Place,
@@ -751,7 +766,8 @@ impl fmt::Display for Uncarried {
       ),
       Self::Id3v2EmptyValuesDropped { at } => write!(
         f,
-        "the empty values {at} of the ID3v2 tag opens with, to mpg123, which drops them"
+        "the empty values {at} of the ID3v2 tag opens with, to mpg123, which drops them — \
+         of a TXXX of one, the frame"
       ),
       Self::Id3v2ChaptersUnread => f.write_str(
         "the chapters of the ID3v2 tag, to mpg123: written, and handed over by none of its API",

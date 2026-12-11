@@ -634,6 +634,10 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
       track(Originator::Automatic),
     );
     let mut expected = Vec::new();
+    // libmpg123 drops the `TXXX` of an empty value whole (law B14).
+    if value.is_empty() {
+      expected.push(Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(0) });
+    }
     if by_ffmpeg != Heard::Six {
       expected.push(overridden(ffmpeg));
     }
@@ -1411,7 +1415,17 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       Uncarried::Id3v2EmptyText { at: Place::Text(0) },
       Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
       Uncarried::Id3v2GenreRenamed { at: Place::Text(2) },
+      // The empty `mood` FFmpeg reads, and libmpg123 drops (law B14).
+      Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(4) },
     ]
+  );
+  let held = corpus.mpg123_tags(&corpus.put("v2.mp3", &stream));
+  let extra = &held.v2.as_ref().expect("the tag").extra;
+  assert!(
+    extra
+      .iter()
+      .all(|(description, _)| c_string(description) != b"mood"),
+    "{extra:?}"
   );
   // A number alone is the format's way to name ID3v1's genre, and read
   // so; a name, as it is.
@@ -3340,6 +3354,16 @@ fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
 /// ([`Uncarried::Id3v2ValuesUnread`]). A list of two values that are
 /// not empty libmpg123 hands over whole, the two parted by a zero, and
 /// only FFmpeg's loss is named.
+///
+/// And a `TXXX` of one empty value, which ends at its description's
+/// terminator in version 2.4's UTF-8 and 2.3's ISO-8859-1, beside a
+/// title: libmpg123 hands over no `TXXX` of it (`next_text`,
+/// `process_extra`, `id3.c` 418–451, 723–729), and the report names it
+/// ([`Uncarried::Id3v2EmptyValuesDropped`]), described `custom` in
+/// either version, or of no description in 2.4. Described `cüstom` in
+/// 2.3, of UTF-16, the value is its byte order mark, which libmpg123
+/// hands over as the empty value, and nothing is named; nor of the
+/// value `v` in any of them. FFmpeg reads each as written.
 #[test]
 #[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
 fn b14_a_list_libmpg123_drops_the_empty_first_value_of_is_reported() {
@@ -3388,6 +3412,47 @@ fn b14_a_list_libmpg123_drops_the_empty_first_value_of_is_reported() {
       let key = if user { "custom" } else { "artist" };
       let first = Some(values[0].as_bytes()).filter(|first| user || !first.is_empty());
       assert_eq!(read.get(key), first, "{what}, {user}: FFmpeg");
+    }
+  }
+
+  // The review's: a `TXXX` of one empty value beside a title.
+  let title = TextFrame::new(FrameId::TIT2, "Title");
+  for (name, version, description, dropped) in [
+    ("empty-v4", Id3v2Version::V4, "custom", true),
+    ("empty-v3", Id3v2Version::V3, "custom", true),
+    ("empty-v4-nodesc", Id3v2Version::V4, "", true),
+    ("empty-v3-utf16", Id3v2Version::V3, "c\u{fc}stom", false),
+  ] {
+    for value in ["", "v"] {
+      let what = format!("{name}, {value:?}");
+      let text = [title, TextFrame::user(description, value)];
+      let tag = Id3v2::new().with_version(version).with_text(&text);
+      let options = Options::new(Layer::III).with_id3v2(tag);
+      let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      let lost = dropped && value.is_empty();
+      assert_eq!(
+        finished.report().uncarried(),
+        &[Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(1) }][..usize::from(lost)],
+        "{what}"
+      );
+      let file = corpus.put("b14.mp3", &stream);
+      let read = corpus.mpg123_tags(&file);
+      let v2 = read.v2.as_ref().expect("the tag");
+      assert_eq!(v2.fields[0].as_deref(), Some(&b"Title"[..]), "{what}");
+      let extra: Vec<(Vec<u8>, &[u8])> = v2
+        .extra
+        .iter()
+        .map(|(description, text)| (c_string(description), text.as_slice()))
+        .collect();
+      let handed = [(description.as_bytes().to_vec(), value.as_bytes())];
+      assert_eq!(extra, &handed[..usize::from(!lost)], "{what}: libmpg123");
+      let read = corpus.avformat_tags(&file);
+      assert_eq!(read.get("title"), Some(&b"Title"[..]), "{what}");
+      assert_eq!(
+        read.get(description),
+        Some(value.as_bytes()),
+        "{what}: FFmpeg"
+      );
     }
   }
 }
