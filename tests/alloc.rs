@@ -94,6 +94,77 @@ fn watched<R>(work: impl FnOnce() -> R) -> (R, u64, String) {
   (made, ASKED.with(Cell::get), first)
 }
 
+/// A sink over the caller's buffer that appends, as a file opened to
+/// append does: it seeks wherever it is sent, and writes at its end.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct Appending<'a> {
+  buffer: &'a mut [u8],
+  len: usize,
+  at: u64,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Appending<'_> {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    let taken = bytes.len().min(self.buffer.len() - self.len);
+    self.buffer[self.len..self.len + taken].copy_from_slice(&bytes[..taken]);
+    self.len += taken;
+    self.at = self.len as u64;
+    Ok(taken)
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for Appending<'_> {
+  fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+    self.at = match to {
+      std::io::SeekFrom::Start(at) => at,
+      std::io::SeekFrom::Current(by) => self.at.checked_add_signed(by).expect("in the sink"),
+      std::io::SeekFrom::End(by) => (self.len as u64)
+        .checked_add_signed(by)
+        .expect("in the sink"),
+    };
+    Ok(self.at)
+  }
+}
+
+/// A sink over the caller's buffer that fails every write once it has
+/// been sent back: the patch's first byte, at its place. Its error is a
+/// kind alone, which asks for no memory.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct FailsBack<'a> {
+  inner: std::io::Cursor<&'a mut [u8]>,
+  sent_back: bool,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for FailsBack<'_> {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    if self.sent_back {
+      return Err(std::io::ErrorKind::Other.into());
+    }
+    self.inner.write(bytes)
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for FailsBack<'_> {
+  fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+    self.sent_back |= matches!(to, std::io::SeekFrom::Start(_));
+    self.inner.seek(to)
+  }
+}
+
 /// A checksum of the bytes a stream yields, so that the law keeps none.
 fn fold(sum: u64, bytes: &[u8]) -> u64 {
   bytes.iter().fold(sum, |sum, &byte| {
@@ -110,7 +181,10 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 /// and its patch read. Not one request reaches the allocator — so there
 /// is no allocation to fail, on any path, and none that grows with the
 /// stream. The adapter over a sink (with `std`), writing the same stream
-/// into a buffer of the caller's, asks for none either.
+/// into a buffer of the caller's, asks for none either — nor where
+/// `finish` fails: at the tail, of a sink a byte short; at the patch, of
+/// a sink that appends and of one whose write of the patch's first byte
+/// fails; each error handing back the sink and what the stream was.
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
@@ -198,7 +272,7 @@ fn m1_the_writer_allocates_nothing() {
           sum = fold(sum, finished.tail());
           let patched = finished
             .patch()
-            .map(|patch| fold(patch.offset(), patch.bytes()));
+            .map(|patch| (patch.offset(), fold(patch.offset(), patch.bytes())));
           // Nothing to report but a sink that cannot seek, the version
           // 2.3 tag that unsynchronisation changed, and what a reader is
           // known to drop of every such tag: the chapters, to mpg123, and
@@ -271,6 +345,61 @@ fn m1_the_writer_allocates_nothing() {
             "{what}: the adapter's fault asked for memory, first at\n{first}"
           );
           assert_eq!(handed, (mpegoat::io::Stage::Tail, len - 1, len), "{what}");
+
+          // A stream that owes a patch, over a sink that appends: told of
+          // at the patch's first byte, it takes the tail after the byte.
+          // And over one whose write of that byte fails.
+          if sink_kind == Sink::Seekable {
+            let (handed, asked, first) = watched(|| {
+              let appending = Appending {
+                buffer: &mut sink[..],
+                len: 0,
+                at: 0,
+              };
+              let mut writer = SinkWriter::open(appending, &options).expect("opened");
+              for frame in &frames {
+                writer.write_frame(frame).expect("a frame");
+              }
+              writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
+              let error = writer.finish().expect_err("the sink appends");
+              let (stage, moved) = (error.fault().stage(), error.fault().is_moved());
+              let (_, appending, finished) = error.into_parts();
+              (stage, moved, appending.len as u64, finished.len())
+            });
+            assert_eq!(
+              asked, 0,
+              "{what}: the adapter's moved sink asked for memory, first at\n{first}"
+            );
+            assert_eq!(
+              handed,
+              (mpegoat::io::Stage::Patch, true, len + 1, len),
+              "{what}"
+            );
+
+            let (handed, asked, first) = watched(|| {
+              let fails = FailsBack {
+                inner: Cursor::new(&mut sink[..]),
+                sent_back: false,
+              };
+              let mut writer = SinkWriter::open(fails, &options).expect("opened");
+              for frame in &frames {
+                writer.write_frame(frame).expect("a frame");
+              }
+              writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
+              let error = writer.finish().expect_err("the patch's write fails");
+              let fault = error.fault();
+              let (stage, io) = (fault.stage(), fault.io_error().is_some());
+              let (_, fails, finished) = error.into_parts();
+              (stage, io, fails.inner.position(), finished.len())
+            });
+            assert_eq!(
+              asked, 0,
+              "{what}: the adapter's fault at the patch asked for memory, first at\n{first}"
+            );
+            // The sink stands at the patch's place, where its write failed.
+            let at = patched.map(|(at, _)| at).expect("a patch");
+            assert_eq!(handed, (mpegoat::io::Stage::Patch, true, at, len), "{what}");
+          }
         }
       }
     }
