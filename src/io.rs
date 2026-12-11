@@ -46,9 +46,11 @@
 //! that stands one byte on from where the frames end put the byte there:
 //! it gets the tail after it — the file then ends with the ID3v1 tag, as
 //! a tag must, after one stray byte — and `finish` answers the same
-//! fault; the reserved frame is as it was reserved. Any other sink gets
-//! nothing more. Open such a sink with [`SinkWriter::open_unseekable`]:
-//! it is written to, and never back.
+//! fault; the reserved frame is as it was reserved. Should the tail's
+//! write or the flush then fail, `finish` answers that fault all the
+//! same, for it is the one to act on, and the tail may be missing or
+//! partial. Any other sink gets nothing more. Open such a sink with
+//! [`SinkWriter::open_unseekable`]: it is written to, and never back.
 
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -68,7 +70,9 @@ pub enum Stage {
   Head,
   /// Writing a frame, or the reserved Xing frame before the first.
   Frame,
-  /// Writing the tail: the ID3v1 tag.
+  /// Writing the tail: the ID3v1 tag. Of a sink found to append, its
+  /// failure is not the fault answered: the patch's is
+  /// ([`SinkFault::is_moved`]).
   Tail,
   /// Asking where the sink stands, seeking back, writing the patch's first
   /// byte, asking where the sink stands again, writing the rest, and
@@ -136,7 +140,9 @@ impl SinkFault {
   /// patch's first byte, where the sink did not stand one on from the
   /// patch's place: it wrote none of the rest of the patch, and — where
   /// the sink put the byte at the frames' end, as a file opened to append
-  /// does — the tail after the byte.
+  /// does — the tail after the byte. Of such a sink this is the fault
+  /// answered even where writing the tail or flushing failed after it: the
+  /// tail may then be missing or partial.
   pub const fn is_moved(&self) -> bool {
     matches!(self.cause, FaultCause::Moved { .. })
   }
@@ -436,13 +442,23 @@ fn end<W: Write>(
       return Err(moved(at.saturating_add(1), found));
     }
   }
-  if !tail.is_empty() {
+  let written = if tail.is_empty() {
+    Ok(())
+  } else {
     sink
       .write_all(tail)
-      .map_err(|error| SinkFault::io(Stage::Tail, error))?;
+      .map_err(|error| SinkFault::io(Stage::Tail, error))
+  };
+  let flushed = written.and_then(|()| {
+    sink
+      .flush()
+      .map_err(|error| SinkFault::io(Stage::Flush, error))
+  });
+  // A sink that appends is the fault the caller must act on — the patch
+  // is not written, and only a sink opened unseekable is written whole —
+  // whatever then befell the tail or the flush.
+  match appends {
+    Some(moved) => Err(moved),
+    None => flushed,
   }
-  sink
-    .flush()
-    .map_err(|error| SinkFault::io(Stage::Flush, error))?;
-  appends.map_or(Ok(()), Err)
 }

@@ -615,21 +615,36 @@ fn a5_a_moved_sink_is_not_patched() {
 }
 
 /// A sink in memory that appends: it seeks wherever it is sent, and
-/// writes at its end all the same, as a file opened to append does.
+/// writes at its end all the same, as a file opened to append does. It
+/// holds at most `room` bytes, where that is stated — a write past them
+/// takes what fits, and the next fails, as a full disk does — and fails
+/// to flush where `flush_fails`.
 #[derive(Debug, Default)]
 struct Appending {
   held: Vec<u8>,
   at: u64,
+  room: Option<usize>,
+  flush_fails: bool,
 }
 
 impl Write for Appending {
   fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-    self.held.extend_from_slice(bytes);
+    let left = self
+      .room
+      .map_or(bytes.len(), |room| room.saturating_sub(self.held.len()));
+    if left == 0 && !bytes.is_empty() {
+      return Err(io::Error::other("the disk is full"));
+    }
+    let taken = bytes.len().min(left);
+    self.held.extend_from_slice(&bytes[..taken]);
     self.at = self.held.len() as u64;
-    Ok(bytes.len())
+    Ok(taken)
   }
 
   fn flush(&mut self) -> io::Result<()> {
+    if self.flush_fails {
+      return Err(io::Error::other("flush failed"));
+    }
     Ok(())
   }
 }
@@ -828,4 +843,67 @@ fn a7_a_moved_sinks_report_is_handed_back() {
   expected[..patch.len()].copy_from_slice(&support::reserved(patch));
   expected.push(b'!');
   assert!(held == expected);
+}
+
+/// **A8 — a sink found to append is the fault `finish` answers, whatever
+/// befalls the tail after it.** The sink takes the patch's first byte at
+/// its end, so `finish` knows it appends, and writes the tail after the
+/// byte. Where that write then fails — at its first byte, or halfway, as
+/// a full disk fails — or the flush after it does, `finish` still
+/// answers the sink that appends
+/// ([`SinkFault::is_moved`](mpegoat::io::SinkFault::is_moved)), at the
+/// patch's stage, and not the tail's or the flush's fault: the patch is
+/// not written whatever the tail did, and the sink must be opened
+/// unseekable to be written whole. The sink holds the stream with its
+/// frame as reserved, the stray byte, and what it took of the tail — none,
+/// half or all; the error hands back what the stream was.
+#[test]
+fn a8_a_sink_that_appends_is_told_of_whatever_befalls_the_tail() {
+  let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("A8"));
+  let frames = frames(Layer::III, 10);
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let patch = model.patch().expect("a patch");
+  let len = patch.bytes().len();
+  let end = patched.len() - model.tail().len();
+  let tail = model.tail().len();
+  let mut appended = patched[..end].to_vec();
+  appended[..len].copy_from_slice(&support::reserved(patch.bytes()));
+  appended.push(patch.bytes()[0]);
+  appended.extend_from_slice(model.tail());
+
+  for (what, room, flush_fails, kept) in [
+    ("the tail fails", Some(end + 1), false, end + 1),
+    (
+      "half the tail is taken",
+      Some(end + 1 + tail / 2),
+      false,
+      end + 1 + tail / 2,
+    ),
+    ("the flush fails", None, true, end + 1 + tail),
+  ] {
+    let mut sink = Appending {
+      room,
+      flush_fails,
+      ..Appending::default()
+    };
+    let mut writer = SinkWriter::open(&mut sink, &options).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    let error = writer.finish().expect_err("the patch went elsewhere");
+    let fault = error.fault();
+    assert_eq!(fault.stage(), Stage::Patch, "{what}");
+    assert!(fault.is_moved() && !fault.is_after_failure(), "{what}");
+    assert!(fault.io_error().is_none(), "{what}");
+    assert_eq!(
+      fault.to_string(),
+      format!(
+        "Patch: the sink stands at byte {}, and the stream has it at 1",
+        end + 1
+      ),
+      "{what}"
+    );
+    assert_eq!(stated(error.finished()), stated(&model), "{what}");
+    assert!(sink.held == appended[..kept], "{what}");
+  }
 }
