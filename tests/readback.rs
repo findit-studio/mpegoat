@@ -2806,3 +2806,36 @@ fn b7_every_picture_the_format_allows_reads_back() {
     );
   }
 }
+
+/// **B17 — the tags libmpg123 hands over are the file's at its end.**
+/// libmpg123 reads an ID3v2 tag wherever it meets one, and holds the
+/// last: of two streams one after the other, the first tagged with an
+/// artist and the second with a genre, decoded to the track's end
+/// (`MPG123_DONE`), it hands over the genre and no artist — where
+/// stopped at its first decoded byte it would hand over the artist. The
+/// helper every libmpg123 law reads by decodes to the end
+/// ([`Corpus::mpg123_tags`]).
+#[test]
+#[ignore = "requires the ffmpeg CLI and mpg123-tags"]
+fn b17_the_tags_libmpg123_hands_over_are_the_files_at_its_end() {
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let artist = [TextFrame::new(FrameId::TPE1, "Artist")];
+  let genre = [TextFrame::new(FrameId::TCON, "Rock")];
+  let segment = |text: &[TextFrame<'_>], frames: &[Vec<u8>]| {
+    let options = Options::new(Layer::III)
+      .with_sink(Sink::Unseekable)
+      .with_id3v2(Id3v2::new().with_text(text));
+    write(&options, frames.iter().map(Vec::as_slice), |_| {}).0
+  };
+  let mut file = segment(&artist, &frames[..10]);
+  file.extend_from_slice(&segment(&genre, &frames[10..20]));
+  let file = corpus.put("midstream.mp3", &file);
+  let decoded = corpus.mpg123_decoded(&file);
+  assert_eq!(decoded.end, support::MPG123_DONE);
+  assert_eq!(decoded.pcm, 20 * 1152 * 2 * 2);
+  let v2 = corpus.mpg123_tags(&file).v2.expect("a tag");
+  // The title, the artist, the album, the year, the genre, the comment.
+  assert_eq!(v2.fields[1], None, "the first segment's artist");
+  assert_eq!(v2.fields[4].as_deref(), Some(&b"Rock"[..]));
+}

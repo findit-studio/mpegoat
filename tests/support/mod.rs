@@ -864,15 +864,35 @@ impl Corpus {
   /// The tags libmpg123's API hands an application of `file` — the
   /// reader the report calls mpg123 — as `mpg123-tags` reads them
   /// (`ci/mpg123-tags.c`, built by `ci/tools.sh` against mpg123 1.34.1's
-  /// static library), having decoded the file to its end. Not the
-  /// `mpg123` program's display of them, which depends on the locale and
-  /// the terminal.
+  /// static library), having decoded the file to the end of its track.
+  /// Not the `mpg123` program's display of them, which depends on the
+  /// locale and the terminal.
   ///
   /// # Panics
   ///
   /// Where `mpg123-tags` is not installed: a law that asks for it never
-  /// passes without running.
+  /// passes without running. And where decoding ends otherwise than at
+  /// the track's end (`MPG123_DONE`): the tags are those of the whole
+  /// file only there.
   pub fn mpg123_tags(&self, file: &Path) -> Mpg123Tags {
+    let (tags, decoded) = self.mpg123_read(file);
+    assert_eq!(
+      decoded.end, MPG123_DONE,
+      "libmpg123 ends {file:?} short of the track's end, after {} bytes",
+      decoded.pcm
+    );
+    tags
+  }
+
+  /// What libmpg123's API decodes of `file` (`mpg123-tags`): how decoding
+  /// ended, and the bytes of audio, 16-bit, the channels interleaved —
+  /// whether or not it reached the end of the track.
+  pub fn mpg123_decoded(&self, file: &Path) -> Mpg123Decoded {
+    self.mpg123_read(file).1
+  }
+
+  /// `mpg123-tags`' reading of `file`.
+  fn mpg123_read(&self, file: &Path) -> (Mpg123Tags, Mpg123Decoded) {
     let output = Command::new("mpg123-tags")
       .current_dir(self.dir.path())
       .arg(file)
@@ -938,7 +958,89 @@ impl Corpus {
         })
         .collect(),
     });
-    Mpg123Tags { v1, v2 }
+    let decoded = Mpg123Decoded {
+      end: read["end"].as_i64().expect("an end"),
+      pcm: read["pcm"].as_u64().expect("a count") as usize,
+    };
+    (Mpg123Tags { v1, v2 }, decoded)
+  }
+
+  /// What libavformat's API hands an application of `file` once
+  /// `avformat_open_input` has opened it — the reader the report calls
+  /// FFmpeg — as `avformat-tags` reads it (`ci/avformat-tags.c`, built by
+  /// `ci/tools.sh` against FFmpeg 9.0.1's static libraries): the
+  /// metadata, the chapters, each stream's metadata, an attached
+  /// picture's bytes and the replay gain the stream's coded side data
+  /// holds, which FFprobe does not print.
+  ///
+  /// # Panics
+  ///
+  /// Where `avformat-tags` is not installed: a law that asks for it never
+  /// passes without running.
+  pub fn avformat_tags(&self, file: &Path) -> AvTags {
+    let output = Command::new("avformat-tags")
+      .current_dir(self.dir.path())
+      .arg(file)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| {
+        panic!("this law requires avformat-tags (ci/tools.sh), and it does not run: {error}")
+      });
+    assert!(
+      output.status.success(),
+      "avformat-tags fails on {file:?}: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let read: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let bytes = |value: &serde_json::Value| -> Vec<u8> {
+      value
+        .as_array()
+        .expect("bytes")
+        .iter()
+        .map(|byte| u8::try_from(byte.as_u64().expect("a byte")).expect("a byte"))
+        .collect()
+    };
+    let dictionary = |value: &serde_json::Value| -> Vec<(Vec<u8>, Vec<u8>)> {
+      value
+        .as_array()
+        .expect("a dictionary")
+        .iter()
+        .map(|entry| (bytes(&entry[0]), bytes(&entry[1])))
+        .collect()
+    };
+    let number = |value: &serde_json::Value| value.as_i64().expect("a number");
+    AvTags {
+      open: number(&read["open"]),
+      metadata: dictionary(&read["metadata"]),
+      chapters: read["chapters"]
+        .as_array()
+        .expect("chapters")
+        .iter()
+        .map(|chapter| AvChapter {
+          start: number(&chapter["start"]),
+          end: number(&chapter["end"]),
+          time_base: (number(&chapter["num"]), number(&chapter["den"])),
+          metadata: dictionary(&chapter["metadata"]),
+        })
+        .collect(),
+      streams: read["streams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .map(|stream| AvStream {
+          attached: stream["attached"] == 1,
+          codec: bytes(&stream["codec"]),
+          metadata: dictionary(&stream["metadata"]),
+          picture: bytes(&stream["picture"]),
+          replay_gain: stream["replaygain"].as_object().map(|gain| AvReplayGain {
+            track_gain: number(&gain["track_gain"]),
+            track_peak: number(&gain["track_peak"]),
+            album_gain: number(&gain["album_gain"]),
+            album_peak: number(&gain["album_peak"]),
+          }),
+        })
+        .collect(),
+    }
   }
 
   /// The audio of `file` as mpg123 decodes it, with `args`: 16-bit
@@ -1035,6 +1137,112 @@ pub struct Mpg123Picture {
   pub mime_type: Vec<u8>,
   /// Its data.
   pub data: Vec<u8>,
+}
+
+/// `mpg123_read`'s code of the track's end (`MPG123_DONE`, `mpg123.h` in
+/// mpg123 1.34.1).
+pub const MPG123_DONE: i64 = -12;
+
+/// What libmpg123's API decodes of a file ([`Corpus::mpg123_decoded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mpg123Decoded {
+  /// The code decoding ended with: [`MPG123_DONE`] at the track's end.
+  pub end: i64,
+  /// The bytes of audio decoded: 16-bit samples, the channels
+  /// interleaved.
+  pub pcm: usize,
+}
+
+/// What libavformat's API hands an application of a file
+/// ([`Corpus::avformat_tags`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvTags {
+  /// What `avformat_open_input` answered: zero, or an error below it of a
+  /// file it opened nothing of.
+  pub open: i64,
+  /// The file's metadata, key and value, in the dictionary's order.
+  pub metadata: Vec<(Vec<u8>, Vec<u8>)>,
+  /// The chapters.
+  pub chapters: Vec<AvChapter>,
+  /// The streams: the audio, then each attached picture.
+  pub streams: Vec<AvStream>,
+}
+
+impl AvTags {
+  /// The value of the file's metadata under `key`, the first.
+  pub fn get(&self, key: &str) -> Option<&[u8]> {
+    lookup(&self.metadata, key)
+  }
+
+  /// The attached pictures' streams, in order.
+  pub fn pictures(&self) -> impl Iterator<Item = &AvStream> {
+    self.streams.iter().filter(|stream| stream.attached)
+  }
+}
+
+/// The value of `dictionary` under `key`, the first, case as written.
+fn lookup<'d>(dictionary: &'d [(Vec<u8>, Vec<u8>)], key: &str) -> Option<&'d [u8]> {
+  dictionary
+    .iter()
+    .find(|(held, _)| held == key.as_bytes())
+    .map(|(_, value)| value.as_slice())
+}
+
+/// A chapter as libavformat hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvChapter {
+  /// Its start, in its time base.
+  pub start: i64,
+  /// Its end.
+  pub end: i64,
+  /// Its time base: a numerator and a denominator.
+  pub time_base: (i64, i64),
+  /// Its metadata.
+  pub metadata: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl AvChapter {
+  /// The value of its metadata under `key`, the first.
+  pub fn get(&self, key: &str) -> Option<&[u8]> {
+    lookup(&self.metadata, key)
+  }
+}
+
+/// A stream as libavformat hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvStream {
+  /// Whether it is an attached picture.
+  pub attached: bool,
+  /// Its codec's name.
+  pub codec: Vec<u8>,
+  /// Its metadata.
+  pub metadata: Vec<(Vec<u8>, Vec<u8>)>,
+  /// An attached picture's bytes: its packet; empty of any other stream.
+  pub picture: Vec<u8>,
+  /// The replay gain of its coded side data, where it has one.
+  pub replay_gain: Option<AvReplayGain>,
+}
+
+impl AvStream {
+  /// The value of its metadata under `key`, the first.
+  pub fn get(&self, key: &str) -> Option<&[u8]> {
+    lookup(&self.metadata, key)
+  }
+}
+
+/// `AVReplayGain`, as a stream's coded side data holds it: gains in
+/// hundred-thousandths of a decibel, `i32::MIN` where unknown; peaks in
+/// hundred-thousandths of full scale, zero where unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvReplayGain {
+  /// The track's gain.
+  pub track_gain: i64,
+  /// The track's peak.
+  pub track_peak: i64,
+  /// The album's gain.
+  pub album_gain: i64,
+  /// The album's peak.
+  pub album_peak: i64,
 }
 
 /// One of the corpus's sources: a signal, and how libmp3lame codes it.

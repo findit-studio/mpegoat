@@ -7,7 +7,8 @@
  * ci/tools.sh builds it against the libmpg123 it builds, statically, as
  * `mpg123-tags`. For each file, one line of JSON:
  *
- *   {"v1": null | {"title": [bytes], "artist": [...], "album": [...],
+ *   {"end": n, "pcm": n,
+ *    "v1": null | {"title": [bytes], "artist": [...], "album": [...],
  *                  "year": [...], "comment": [...], "genre": n},
  *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
  *                  "genre", "comment": likewise,
@@ -23,8 +24,15 @@
  * counts a closing zero, which is left out). The pictures it holds where
  * asked to (`MPG123_PICTURE`): each one's type, its description as UTF-8,
  * its MIME type and its data. Bytes as numbers, so no text is converted
- * on the way. The file is decoded to its end first, as an application
- * that plays it does: the tags are those the library has read by then. */
+ * on the way.
+ *
+ * The file is decoded first, as an application that plays it does —
+ * through the format changes `mpg123_read` announces (`MPG123_NEW_FORMAT`,
+ * on the first frame and wherever the stream changes), to what ends it:
+ * `end` is that code, `MPG123_DONE` (-12) where the track ended, and
+ * `pcm` the bytes decoded. The tags are those the library has read by
+ * then: of a tag after the first audio, only once decoding has passed
+ * it. */
 #include <mpg123.h>
 #include <stdio.h>
 
@@ -62,16 +70,19 @@ int main(int argc, char **argv) {
       return 1;
     }
     unsigned char buf[16384];
-    size_t done;
-    while (mpg123_read(mh, buf, sizeof buf, &done) == MPG123_OK) {
-    }
+    size_t done, pcm = 0;
+    int end;
+    do {
+      end = mpg123_read(mh, buf, sizeof buf, &done);
+      pcm += done;
+    } while (end == MPG123_OK || end == MPG123_NEW_FORMAT);
     mpg123_id3v1 *v1;
     mpg123_id3v2 *v2;
     if (mpg123_id3(mh, &v1, &v2) != MPG123_OK) {
       fprintf(stderr, "%s: %s\n", argv[a], mpg123_strerror(mh));
       return 1;
     }
-    printf("{\"v1\":");
+    printf("{\"end\":%d,\"pcm\":%zu,\"v1\":", end, pcm);
     if (v1) {
       putchar('{');
       field("title", v1->title, sizeof v1->title, 1);

@@ -1,8 +1,10 @@
 #!/bin/bash
 # Builds the tools the `#[ignore]`d laws hold this crate's files against:
 # the `lame` CLI and libmp3lame, then the `ffmpeg` and `ffprobe` CLIs over
-# that libmp3lame, the `mpg123` CLI, and `mpg123-tags` (`ci/mpg123-tags.c`):
-# the tags libmpg123's API hands an application. Into one prefix.
+# that libmp3lame, `avformat-tags` (`ci/avformat-tags.c`): what
+# libavformat's API hands an application, the `mpg123` CLI, and
+# `mpg123-tags` (`ci/mpg123-tags.c`): the tags libmpg123's API hands an
+# application. Into one prefix.
 #
 # The laws compare bytes with what these tools write, so the versions are
 # part of the laws. A package manager's FFmpeg moves with every release,
@@ -21,7 +23,8 @@ if [ "$#" -ne 1 ]; then
 fi
 mkdir -p "$1"
 PREFIX="$(cd "$1" && pwd)"
-# This script's directory, where `mpg123-tags.c` lies.
+# This script's directory, where `avformat-tags.c` and `mpg123-tags.c`
+# lie.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 LAME_VERSION="4.0"
@@ -156,6 +159,19 @@ tar -xjf "$work/mpg123.tar.bz2" -C "$work"
 # library built above, so it is that version's.
 "${CC:-cc}" -O2 -I"$PREFIX/include" "$HERE/mpg123-tags.c" "$PREFIX/lib/libmpg123.a" -lm \
   -o "$PREFIX/bin/mpg123-tags"
+
+# And as libavformat's API hands them, linked against the static FFmpeg
+# libraries built above: each library's own flags, as its pkg-config file
+# states them — a static build lists there what it needs, frameworks on
+# macOS among them — in the order they link, read without pkg-config.
+libs=""
+for lib in libavformat libavcodec libswresample libavutil; do
+  libs="$libs $(sed -n 's/^Libs: -L${libdir} *//p' "$PREFIX/lib/pkgconfig/$lib.pc")"
+done
+# Word-split on purpose: the flags are many.
+# shellcheck disable=SC2086
+"${CC:-cc}" -O2 -I"$PREFIX/include" "$HERE/avformat-tags.c" -L"$PREFIX/lib" $libs \
+  -o "$PREFIX/bin/avformat-tags"
 
 "$PREFIX/bin/lame" --version | head -n 1
 "$PREFIX/bin/ffmpeg" -hide_banner -version | head -n 1

@@ -163,13 +163,14 @@ jobs:
       run: cargo hack test --feature-powerset --exclude-no-default-features --exclude-features loom
 
   # The laws that hold the writer's files against FFmpeg's, LAME's and
-  # mpg123's readings (F*, E*, R3) need the `ffmpeg`, `ffprobe`, `lame` and
-  # `mpg123` programs, and `mpg123-tags` (libmpg123's API, ci/mpg123-tags.c),
-  # which a machine may not have: they are `#[ignore]`d, so the `test` job
-  # above counts them as ignored and passes none of them unrun. Here the
-  # tools are built, pinned by version and checksum (ci/tools.sh), and the
-  # ignored laws are asked for: a tool that does not run fails them by
-  # name.
+  # mpg123's readings (F*, E*, B*, R3) need the `ffmpeg`, `ffprobe`, `lame`
+  # and `mpg123` programs, `avformat-tags` (libavformat's API,
+  # ci/avformat-tags.c) and `mpg123-tags` (libmpg123's API,
+  # ci/mpg123-tags.c), which a machine may not have: they are `#[ignore]`d,
+  # so the `test` job above counts them as ignored and passes none of them
+  # unrun. Here the tools are built, pinned by version and checksum
+  # (ci/tools.sh), and the ignored laws are asked for: a tool that does not
+  # run fails them by name.
   differential:
     name: differential
     strategy:
@@ -204,7 +205,7 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.tools.outputs.prefix }}
-        key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/tools.sh', 'ci/mpg123-tags.c') }}
+        key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/tools.sh', 'ci/mpg123-tags.c', 'ci/avformat-tags.c') }}
     # No exact match restored: build them. (There are no fallback keys, so
     # the matched key is the primary one or empty.)
     - name: Build the pinned tools
@@ -230,7 +231,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        for tool in ffmpeg ffprobe lame mpg123 mpg123-tags; do command -v "$tool"; done
+        for tool in ffmpeg ffprobe lame mpg123 mpg123-tags avformat-tags; do command -v "$tool"; done
         ffmpeg -hide_banner -version | head -n 1
         ffprobe -hide_banner -version | head -n 1
         lame --version | head -n 1
