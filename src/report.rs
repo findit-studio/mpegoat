@@ -54,7 +54,12 @@ pub enum Reader {
   /// metadata holds it as written, and of which nothing is reported.
   Ffmpeg,
   /// mpg123 1.34.1: libmpg123, as its API hands an application the
-  /// tags, the decoded samples, the replay gain and the gapless trim. Not
+  /// tags, the decoded samples, the replay gain and the gapless trim, and
+  /// the track's length it states after `mpg123_scan` or decoding to the
+  /// end. Not its guess of the length before either (`mpg123_length64`),
+  /// which of a layer I or II stream — of no Info frame, which it reads of
+  /// layer III alone — is by the file's size, and of which nothing is
+  /// reported. Not
   /// the `mpg123` program's display of the tags (`-t`, `--long-tag`),
   /// which rewrites their text by the locale and by whether its output
   /// is a terminal (`check_locale`, `utf8outstr`, `src/local.c`), and of

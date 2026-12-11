@@ -27,7 +27,8 @@ use mpegoat::{
 };
 use serde_json::Value;
 use support::{
-  ChapterSizes, Corpus, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES, header, silent, write,
+  ChapterSizes, Corpus, Mpg123Length, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES, header,
+  silent, write,
 };
 
 /// The samples of each channel FFmpeg decodes `file` to.
@@ -3795,4 +3796,115 @@ fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
   let heard = heard.expect("the first case");
   assert_eq!(heard.len(), 64);
   assert!(heard.iter().all(|frame| frame.bytes == 384 * 2));
+}
+
+/// **B20 — the length libmpg123 states of a stream is the samples
+/// written: of layer III as soon as it opens, by the writer's Info frame;
+/// of layer I and II after a scan, or decoding to the end — and before
+/// either, a guess by the file's size the report does not name.**
+/// libmpg123 reads an Info frame of layer III alone (`parse.c` 618 in
+/// mpg123 1.34.1), and of a stream it reads none of, `mpg123_length64`
+/// "will guess based on file size if neither Info frame nor scan data
+/// are present" (`mpg123.h`): the file's size by the first frame's
+/// length, so of frames padded otherwise than the first, off — by 7, 1
+/// and 58 samples below. `mpg123_scan`
+/// stores "an accurate length value", and so does decoding to the
+/// track's end. No writer gives libmpg123 a layer I or II stream's length
+/// before a scan, and the guess is the reader's estimate, not a reading
+/// of anything written: nothing is reported of it. Of frames of silence,
+/// each judged by libmpg123's API at open, after a scan and after
+/// decoding:
+///
+/// - free format layer II of one channel, the first frame padded and the
+///   three after it not, into a sink that seeks: a guess of 4601 samples,
+///   of 4608;
+/// - free format layer II, joint stereo, the second of two frames padded,
+///   into one that does not: 2305, of 2304;
+/// - layer II at 192 kbit/s and 44.1 kHz, of two channels, padded by
+///   turns: 73786, of 73728;
+/// - layer III at 128 kbit/s and 44.1 kHz, FFmpeg's encoder named and a
+///   delay and a padding stated: at open, by the writer's Info frame, the
+///   frames' samples less the delay and the padding.
+#[test]
+#[ignore = "requires mpg123-tags"]
+fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
+  let corpus = Corpus::new();
+  let free = |mode: u8, padded: bool, len: usize| {
+    let mut frame = vec![0; len];
+    frame[..4].copy_from_slice(&[0xFF, 0xFD, (padded as u8) << 1, mode << 6]);
+    frame
+  };
+  let (mono, joint) = (3, 1);
+  // Of the bit rate of `index` in the layer's table, at 44.1 kHz (index
+  // 0).
+  let standard = |layer: Layer, index: u32, padded: bool| {
+    silent(header(
+      Version::Mpeg1,
+      layer,
+      index,
+      0,
+      padded,
+      ChannelMode::Stereo,
+    ))
+  };
+  let (delay, padding) = (576, 1105);
+  // Each case: its frames, the sink, the report, and the length
+  // libmpg123 states at open.
+  type Case<'a> = (&'a str, Layer, Vec<Vec<u8>>, Sink, &'a [Uncarried], i64);
+  #[rustfmt::skip]
+  let cases: [Case<'_>; 4] = [
+    (
+      "free format layer II, the first of four frames padded",
+      Layer::II,
+      vec![free(mono, true, 547), free(mono, false, 546), free(mono, false, 546), free(mono, false, 546)],
+      Sink::Seekable, &[Uncarried::FreeFormat, Uncarried::ShortStream { frames: 4 }], 4601,
+    ),
+    (
+      "free format layer II, the second of two frames padded",
+      Layer::II, vec![free(joint, false, 964), free(joint, true, 965)],
+      Sink::Unseekable, &[Uncarried::FreeFormat, Uncarried::ShortStream { frames: 2 }], 2305,
+    ),
+    (
+      "layer II at 192 kbit/s, padded by turns",
+      Layer::II, (0..64).map(|index| standard(Layer::II, 10, index % 2 == 1)).collect(),
+      Sink::Seekable, &[], 73786,
+    ),
+    (
+      "layer III at 128 kbit/s, a delay and a padding stated",
+      Layer::III, (0..20).map(|index| standard(Layer::III, 9, index % 2 == 1)).collect(),
+      Sink::Seekable, &[], 20 * 1152 - delay - padding,
+    ),
+  ];
+  for (name, layer, frames, sink, reported, opened) in &cases {
+    let options = Options::new(*layer).with_sink(*sink);
+    let options = match layer {
+      Layer::III => options.with_encoder(Encoder::LAVF),
+      _ => options,
+    };
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+      if *layer == Layer::III {
+        writer.set_gapless(Gapless::new(delay as u32, padding as u32).unwrap());
+      }
+    });
+    assert!(stream.ends_with(&frames.concat()), "{name}");
+    assert_eq!(finished.report().uncarried(), *reported, "{name}");
+    let file = corpus.put("b20.mp2", &stream);
+    let decoded = corpus.mpg123_decoded(&file);
+    let channels = if frames[0][3] >> 6 == 3 { 1 } else { 2 };
+    let written = match layer {
+      Layer::III => frames.len() as i64 * 1152 - delay - padding,
+      _ => frames.len() as i64 * 1152,
+    };
+    assert_eq!(decoded.end, support::MPG123_DONE, "{name}");
+    assert_eq!((decoded.pcm / (2 * channels)) as i64, written, "{name}");
+    assert_eq!(
+      decoded.length,
+      Mpg123Length {
+        opened: *opened,
+        scanned: Some(written),
+        decoded: written,
+      },
+      "{name}"
+    );
+  }
 }
