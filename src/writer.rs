@@ -491,8 +491,8 @@ impl Finished {
     }
   }
 
-  /// The patch to write at its offset once the tail is written: the one
-  /// seek back. `None` for a stream with no Xing frame.
+  /// The patch to write at its offset, before the tail or after it: the
+  /// one seek back. `None` for a stream with no Xing frame.
   pub const fn patch(&self) -> Option<&Patch> {
     self.patch.as_ref()
   }

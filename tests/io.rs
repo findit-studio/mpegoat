@@ -311,7 +311,7 @@ fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
 /// through every later frame and `finish`, which answer that an earlier
 /// write failed; and what the sink holds is a prefix of the stream with
 /// its Xing frame still as reserved, unless the failure came after the
-/// patch was written.
+/// patch was written. The end is the patch, a byte first, then the tail.
 #[test]
 fn a3_a_sinks_fault_is_named_and_never_written_over() {
   let text = [TextFrame::new(FrameId::TIT2, "A3")];
@@ -337,15 +337,24 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
   assert!(*held.borrow() == patched);
   let clean = asked.borrow().clone();
 
-  // The stage each request belongs to, by where the stream's bytes lie.
+  // The stage each request belongs to, by where the stream's bytes lie:
+  // a write between the seek back and the seek to where the frames end is
+  // the patch's.
+  let end = (patched.len() - model.tail().len()) as u64;
   let mut written = 0;
+  let mut back = false;
   let stages: Vec<Stage> = clean
     .iter()
     .enumerate()
     .map(|(index, asked)| match *asked {
       Asked::Seek(_) if index == 0 => Stage::Open,
       Asked::Flush => Stage::Flush,
+      Asked::Seek(SeekFrom::Start(at)) => {
+        back = at != end;
+        Stage::Patch
+      }
       Asked::Seek(_) => Stage::Patch,
+      Asked::Write(_) if back => Stage::Patch,
       Asked::Write(len) => {
         let at = written;
         written += len;
@@ -371,19 +380,19 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
       "no request of {stage:?} in {clean:?}"
     );
   }
-  // The end: where the sink stands, the tail, and the one seek back —
-  // there, the bytes, where the sink stands after them, and to the end
-  // again.
-  let end = patched.len() as u64;
+  // The end: where the sink stands, and the one seek back — there, the
+  // patch's first byte, where the sink stands after it, the rest — then
+  // to where the frames end again, and the tail.
   assert_eq!(
-    clean[clean.len() - 7..],
+    clean[clean.len() - 8..],
     [
       Asked::Seek(SeekFrom::Current(0)),
-      Asked::Write(model.tail().len()),
       Asked::Seek(SeekFrom::Start(head as u64)),
-      Asked::Write(patch.bytes().len()),
+      Asked::Write(1),
       Asked::Seek(SeekFrom::Current(0)),
+      Asked::Write(patch.bytes().len() - 1),
       Asked::Seek(SeekFrom::Start(end)),
+      Asked::Write(model.tail().len()),
       Asked::Flush,
     ]
   );
@@ -447,8 +456,8 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
     assert_eq!(*asked.borrow(), clean[..=fails], "{what}");
     // And what it holds is the stream as far as it got.
     let held = held.borrow();
-    // The last three requests follow the patch: where the sink stands,
-    // the seek to the end, and the flush.
+    // The last three requests follow the patch: the seek to where the
+    // frames end, the tail, and the flush.
     let after_patch = fails >= clean.len() - 3;
     let whole = if after_patch { &patched } else { &reserved };
     assert!(
@@ -638,60 +647,80 @@ impl Seek for Appending {
   }
 }
 
-/// **A6 — a sink that takes the seek and writes elsewhere is told of, and
-/// never finished in silence.** A file opened to append seeks wherever it
-/// is sent and writes at its end. Opened empty it stands, all the way to
-/// the patch, where a file opened to write would; then the patch's bytes
-/// go after the stream's end, and the reserved frame stays as it was
-/// reserved. `finish` asks where the sink stands once the patch is
-/// written, finds it past the patch's end, and answers so
+/// **A6 — a sink that takes the seek and writes elsewhere is told of
+/// after one byte, and never finished in silence.** A file opened to
+/// append seeks wherever it is sent and writes at its end. Opened empty it
+/// stands, all the way to the patch, where a file opened to write would.
+/// `finish` writes the patch's first byte alone — the byte already there
+/// — and asks where the sink stands: one byte on from where the frames
+/// end. The sink gets none of the rest of the patch, and the ID3v1 tag
+/// after the byte, so the tag still ends the file; the reserved frame
+/// stays as it was reserved; and `finish` answers so
 /// ([`SinkFault::is_moved`](mpegoat::io::SinkFault::is_moved)) at the
 /// patch's stage — rather than `Ok`, and a file whose Xing frame says
-/// nothing. So for a sink in memory that appends, and for a file.
+/// nothing — and hands back what the stream was, its report whole among
+/// it. So for a sink in memory that appends, and for a file.
 ///
 /// Opened as what it is — a sink written to and never back — the same
 /// file is a whole stream with no Xing frame, and the report says what
 /// that leaves out.
 #[test]
 fn a6_a_sink_that_appends_is_told_of() {
-  let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("A6"));
+  let options = Options::new(Layer::III)
+    .with_encoder(Encoder::LAVF)
+    .with_id3v1(Id3v1::new().with_title("A6"));
+  let gapless = Gapless::new(576, 100).expect("a delay and padding");
   let frames = frames(Layer::III, 10);
-  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+    writer.set_gapless(gapless);
+  });
   let patch = model.patch().expect("a patch");
   let len = patch.bytes().len();
+  let end = patched.len() - model.tail().len();
   // What an appending sink holds once `finish` has answered: the stream
-  // with its frame still as reserved, and the patch's bytes after it.
-  let mut appended = patched.clone();
+  // with its frame still as reserved, the patch's first byte, and the
+  // tail after it.
+  let mut appended = patched[..end].to_vec();
   appended[4..len].fill(0);
-  appended.extend_from_slice(patch.bytes());
+  appended.push(patch.bytes()[0]);
+  appended.extend_from_slice(model.tail());
+  assert_eq!(appended.len() as u64, model.len() + 1);
 
-  let moved = |fault: &mpegoat::io::SinkFault, what: &str| {
+  // Of either sink.
+  let moved = |error: (&mpegoat::io::SinkFault, &Finished), what: &str| {
+    let (fault, finished) = error;
     assert_eq!(fault.stage(), Stage::Patch, "{what}");
     assert!(fault.is_moved() && !fault.is_after_failure(), "{what}");
     assert!(fault.io_error().is_none(), "{what}");
-    // Where the patch ends, and where the sink stood instead.
+    // One byte on from the patch's place, and where the sink stood
+    // instead: one byte on from where the frames end.
     assert_eq!(
       fault.to_string(),
       format!(
-        "Patch: the sink stands at byte {}, and the stream has it at {len}",
-        appended.len()
+        "Patch: the sink stands at byte {}, and the stream has it at 1",
+        end + 1
       ),
+      "{what}"
+    );
+    // The report whole: with the line only `finish` learns of.
+    assert_eq!(stated(finished), stated(&model), "{what}");
+    assert!(
+      finished
+        .report()
+        .uncarried()
+        .contains(&Uncarried::PaddingBelowDecoderDelay { padding: 100 }),
       "{what}"
     );
   };
 
   let mut sink = Appending::default();
   let mut writer = SinkWriter::open(&mut sink, &options).expect("opened");
+  writer.set_gapless(gapless);
   for frame in &frames {
     writer.write_frame(frame).expect("a frame");
   }
-  moved(
-    writer
-      .finish()
-      .expect_err("the patch went elsewhere")
-      .fault(),
-    "in memory",
-  );
+  let error = writer.finish().expect_err("the patch went elsewhere");
+  moved((error.fault(), error.finished()), "in memory");
   assert!(sink.held == appended);
 
   // POSIX states it of a file opened with `O_APPEND`: the offset is set
@@ -708,16 +737,12 @@ fn a6_a_sink_that_appends_is_told_of() {
         .expect("a file opened to append")
     };
     let mut writer = SinkWriter::open(open(), &options).expect("opened");
+    writer.set_gapless(gapless);
     for frame in &frames {
       writer.write_frame(frame).expect("a frame");
     }
-    moved(
-      writer
-        .finish()
-        .expect_err("the patch went elsewhere")
-        .fault(),
-      "a file",
-    );
+    let error = writer.finish().expect_err("the patch went elsewhere");
+    moved((error.fault(), error.finished()), "a file");
     assert!(std::fs::read(&path).expect("read") == appended);
 
     // Written to and never back: a whole stream, and the loss by name.
@@ -728,7 +753,8 @@ fn a6_a_sink_that_appends_is_told_of() {
       [
         Uncarried::FrameCount,
         Uncarried::SeekTable,
-        Uncarried::AudioChecksum
+        Uncarried::AudioChecksum,
+        Uncarried::Encoder
       ]
     );
     for frame in &frames {
