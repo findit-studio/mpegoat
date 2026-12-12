@@ -12,7 +12,7 @@ use std::{
 
 use mpegoat::{
   ChannelMode, Chapter, Finished, FrameHeader, FrameId, Id3v2, Id3v2Version, Layer, Options,
-  Picture, PictureType, TextFrame, Version, Writer,
+  Picture, PictureType, TextFrame, Uncarried, Version, Writer,
 };
 
 /// The header of a frame of `version` and `layer`, at the bit rate and
@@ -323,6 +323,100 @@ pub fn symphonia_seek(stream: &[u8], frames: u64, samples: u64) -> SymphoniaSeek
     actual: seeked.actual_ts.get(),
     packet: packet.data,
   }
+}
+
+/// The length FFmpeg gives the frame of `header`, by its own tables, or
+/// `None` where it reads no frame there — of free format among them
+/// (`ff_mpa_check_header` and `avpriv_mpegaudio_decode_header`,
+/// `libavcodec/mpegaudiodecheader.{h,c}` in FFmpeg 9.0.1).
+pub fn ffmpeg_frame_len(header: u32) -> Option<usize> {
+  const KBPS: [[[usize; 15]; 3]; 2] = [
+    [
+      [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+      ],
+      [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+      ],
+      [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+      ],
+    ],
+    [
+      [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+      ],
+      [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+      [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ],
+  ];
+  let layer = 4 - ((header >> 17) & 3) as usize;
+  let index = ((header >> 12) & 15) as usize;
+  let rate = ((header >> 10) & 3) as usize;
+  if header & 0xFFE0_0000 != 0xFFE0_0000 || layer == 4 || index == 15 || rate == 3 || index == 0 {
+    return None;
+  }
+  let (lsf, mpeg25) = match header & (1 << 20) {
+    0 => (1, 1),
+    _ => (((header >> 19) & 1 == 0) as usize, 0),
+  };
+  let sample_rate = [44_100, 48_000, 32_000][rate] >> (lsf + mpeg25);
+  let kbps = KBPS[lsf][layer - 1][index];
+  let padding = ((header >> 9) & 1) as usize;
+  Some(match layer {
+    1 => (kbps * 12_000 / sample_rate + padding) * 4,
+    2 => kbps * 144_000 / sample_rate + padding,
+    _ => kbps * 144_000 / (sample_rate << lsf) + padding,
+  })
+}
+
+/// What the report says of FFmpeg's probe of the file `stream`, written
+/// out here of its bytes as FFmpeg reads them (`av_probe_input_format3`,
+/// `libavformat/format.c` 156–236, and `mp3_read_probe`,
+/// `libavformat/mp3dec.c` 68–131, in FFmpeg 9.0.1): of its first 1 MiB,
+/// past each ID3v2 tag it reads more than 16 bytes beyond, from the first
+/// byte not zero, the frames it chains — each at the last's length on, to
+/// the first it reads no header of or finds more than two runs of four
+/// bytes alike its header in (`MP3_MASK`), reading those runs to four
+/// bytes short of its end. Fewer than seven are reported, but beside a
+/// tag of 1 MiB or more, which it scores 48 by.
+pub fn probe_report(stream: &[u8]) -> Option<Uncarried> {
+  const MASK: u32 = 0xFFFE_0CCF;
+  if stream.is_empty() {
+    return None;
+  }
+  let mut read = &stream[..stream.len().min(1 << 20)];
+  while read.len() > 10 && read.starts_with(b"ID3") {
+    let footer = if read[5] & 0x10 != 0 { 10 } else { 0 };
+    let len = 10 + unsafe_size(&read[6..10]) + footer;
+    if read.len() <= len + 16 {
+      return (len < 1 << 20).then_some(Uncarried::LowProbeScore { chained: 0 });
+    }
+    read = &read[len..];
+  }
+  let run = |at: usize| u32::from_be_bytes([read[at], read[at + 1], read[at + 2], read[at + 3]]);
+  let end = read.len().saturating_sub(4);
+  let mut at = read.iter().take(end).take_while(|&&byte| byte == 0).count();
+  let mut chained = 0;
+  while at < end && chained < 7 {
+    let header = run(at);
+    let Some(len) = ffmpeg_frame_len(header) else {
+      break;
+    };
+    let available = len.min(end - at);
+    let alike = (at + 4..at + available)
+      .filter(|&next| run(next) & MASK == header & MASK)
+      .count();
+    if alike > 2 {
+      break;
+    }
+    chained += 1;
+    if available < len {
+      break;
+    }
+    at += len;
+  }
+  (chained < 7).then_some(Uncarried::LowProbeScore { chained })
 }
 
 /// Twenty-eight bits of four bytes of seven.

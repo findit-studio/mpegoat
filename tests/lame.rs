@@ -689,7 +689,9 @@ fn e3_lames_own_id3v2_tag_frame_by_frame() {
 /// the source's and no more. Into a sink that cannot seek the frames are
 /// written alone, the fields of the Xing frame reported, and mpg123
 /// decodes every frame. FFmpeg decodes no sample of any of the three
-/// files: the line the report names.
+/// files, and its probe chains no frame of them, whose headers it reads
+/// none of — taken for MPEG audio by the name alone, and of no name or
+/// over a pipe for nothing: the lines the report names.
 #[test]
 #[ignore = "requires the lame, ffmpeg and mpg123 CLIs"]
 fn e4_lames_free_format_frames_are_carried() {
@@ -712,7 +714,11 @@ fn e4_lames_free_format_frames_are_carried() {
   let (written, finished) = write(&options, audio.iter().copied(), |writer| {
     writer.set_gapless(gapless)
   });
-  assert_eq!(finished.report().uncarried(), [Uncarried::FreeFormat]);
+  let unprobed = Uncarried::LowProbeScore { chained: 0 };
+  assert_eq!(
+    finished.report().uncarried(),
+    [Uncarried::FreeFormat, unprobed]
+  );
   let ours = Parsed::read(&written);
   let own = ours.xing().expect("a Xing frame");
   let own_frame = ours.frames[0];
@@ -753,6 +759,7 @@ fn e4_lames_free_format_frames_are_carried() {
         delay: gapless.delay(),
         padding: gapless.padding()
       },
+      unprobed,
     ]
   );
   let raw_path = corpus.put("raw-free.mp3", &raw);

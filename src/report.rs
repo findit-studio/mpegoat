@@ -33,6 +33,7 @@
 //! | [`Uncarried::ReplayGainOverridden`] | at `finish` | a gain written beside an ID3v2 `TXXX` replay gain, which FFmpeg or mpg123 takes in its place |
 //! | [`Uncarried::ReplayGainPeakUnread`] | at `finish` | a peak written, which mpg123 does not read, nor FFmpeg beside no gain, nor below 42 of 2²³, which FFmpeg reads as 0, unknown |
 //! | [`Uncarried::ReplayGainCut`] | at `finish` | a gain stated in hundred-thousandths of a decibel past its tenth, written cut to the tenth |
+//! | [`Uncarried::LowProbeScore`] | at `finish` | a file FFmpeg's probe chains fewer than seven frames of from where the audio starts — a stream of fewer, or of free format, or of a frame among its first seven holding more than two runs of four bytes alike its header — or whose seventh lies past the 1 MiB it reads, which FFmpeg may take for another format, by name or not |
 //! | [`Uncarried::ShortStream`] | at `finish` | a file that ends before FFmpeg finds two consecutive frames alike — of fewer than two frames, of frames each unlike the next, or of free format — of which FFmpeg opens no stream |
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
@@ -273,6 +274,43 @@ pub enum Uncarried {
     track: i16,
     /// Of the album's.
     album: i16,
+  },
+  /// The file, to FFmpeg: one it may take for another format, and so read
+  /// none of its audio and none of its tags — by its name or not, read
+  /// from a path or a pipe. Before it opens a file, FFmpeg asks every
+  /// format's probe for a score, of the bytes from where the audio starts,
+  /// after an ID3v2 tag, to 1 MiB. MPEG audio's chains frames, each a
+  /// frame's length after the last, to the first it reads no header of —
+  /// a free format frame's — or finds more than two runs of four bytes
+  /// alike its header in, in `MP3_MASK` ([`Self::FramesSkipped`]); of
+  /// seven chained from where the audio starts, the Xing frame among
+  /// them, it scores 52, and FFmpeg takes the file for MPEG audio at
+  /// once. Of fewer it scores 25 at most — 25 of four to six that fill
+  /// more than half the bytes, 1 of fewer — no more than FFmpeg asks a
+  /// format to pass before the file's end, so it picks at the end, by the
+  /// highest score of every format's, and of two alike none
+  /// (`mp3_read_probe`, `libavformat/mp3dec.c` 68–131, and
+  /// `av_probe_input_format3` and `av_probe_input_buffer2`,
+  /// `libavformat/format.c` 156–346, in FFmpeg 9.0.1). Other formats'
+  /// probes score bytes of the frames and of an ID3v1 tag: MPEG-TS's 2 of
+  /// a file of 204 bytes or more holding a `0x47` byte it counts — the
+  /// `G` of `TAG` among them — and H.266's 12 of some of LAME's frames,
+  /// each over MPEG audio's 1, which FFmpeg then opens as that format, of
+  /// no sample. The name lends MPEG audio's probe little: a score of 1 at
+  /// least, or 24 beside an ID3v2 tag of more than half the bytes. Where
+  /// the score is 25, no other format's probe was seen to reach it; the
+  /// writer does not model the others', and reports every stream FFmpeg
+  /// picks at the file's end, as FFmpeg itself warns of it (`detected
+  /// only with low score`). Of an ID3v2 tag of 1 MiB or more, which is
+  /// all the probe reads, MPEG audio's scores 48, by the tag, and FFmpeg
+  /// takes it at once; of one within 16 bytes short of 1 MiB, it scores
+  /// it 24. mpg123 reads no format's probe, and decodes every frame of
+  /// such a stream as of a longer one. A file of no byte reports nothing.
+  LowProbeScore {
+    /// The frames FFmpeg's probe chains from where the audio starts, the
+    /// Xing frame among them, within the 1 MiB it reads: fewer than seven
+    /// but for one whose seventh lies past it.
+    chained: u64,
   },
   /// The file, to FFmpeg: one its demuxer opens no stream of, and reads
   /// nothing of, its tags with it. It looks for two consecutive frames
@@ -743,6 +781,12 @@ impl fmt::Display for Uncarried {
         "the replay gain's hundred-thousandths of a decibel past its tenth: {track} of the \
          track's, {album} of the album's, written cut toward zero"
       ),
+      Self::LowProbeScore { chained } => write!(
+        f,
+        "the file, to FFmpeg's probe: {chained} frames chained from where the audio starts, \
+         fewer than the seven within 1 MiB it takes MPEG audio by at once, and so picked at its \
+         end, by a score of 25 at most, against every other format's"
+      ),
       Self::ShortStream { frames } => write!(
         f,
         "the stream, to FFmpeg: {frames} frames, ending before two consecutive frames alike, \
@@ -858,8 +902,8 @@ impl Report {
   /// carried, not heeded and past the stream, the padding below the
   /// decoder's delay, the count not heeded, the replay gain not carried,
   /// not heeded and raised, overridden and its peak unread to each of the
-  /// two readers, and cut; the short stream, the frames skipped, free
-  /// format, unsynced — twenty-one; the ID3v2 tag not carried, misread,
+  /// two readers, and cut; the probe's low score, the short stream, the
+  /// frames skipped, free format, unsynced — twenty-two; the ID3v2 tag not carried, misread,
   /// skipped, its empty text, its list, its genre, its shared key, its
   /// misread chapter, its untitled one, its string opening with a byte
   /// order mark's character, its list's empty values dropped, its
@@ -869,7 +913,7 @@ impl Report {
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 53;
+  const LINES: usize = 54;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

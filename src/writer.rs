@@ -112,6 +112,17 @@
 //! every frame, but of a single frame without a Xing frame — a sink
 //! that cannot seek — nothing.
 //!
+//! Before its demuxer, FFmpeg's probe takes a file for MPEG audio at
+//! once only where it chains seven frames from where the audio starts,
+//! the Xing frame among them, within the 1 MiB it reads (`mp3_read_probe`,
+//! `libavformat/mp3dec.c` 68–131 in FFmpeg 9.0.1). Of fewer it picks a
+//! format at the file's end, by every format's score, and can take the
+//! file for another — by its name or not, and over a pipe. `finish`
+//! reports it ([`Uncarried::LowProbeScore`]), of the frames as the probe
+//! reads them: a frame among the first seven holding more than two runs
+//! of four bytes alike its header ends the chain, so the writer reads
+//! those frames' bytes for them, and no others.
+//!
 //! A delay and padding stated ([`Writer::set_gapless`]) are held to the
 //! stream at `finish`: more of them than its frames' samples are written
 //! as none and reported ([`Uncarried::GaplessPastStream`]); a padding
@@ -656,6 +667,157 @@ struct Opening {
   pair: Option<u64>,
 }
 
+/// The frames FFmpeg's probe takes a file for MPEG audio by, surely:
+/// seven, chained from where the audio starts, score 52. Of fewer it
+/// scores 25 at most (`mp3_read_probe`, `libavformat/mp3dec.c` 68–131 in
+/// FFmpeg 9.0.1) — no more than the 25 it asks a format to pass before
+/// the file's end (`AVPROBE_SCORE_RETRY`, `av_probe_input_buffer2`,
+/// `libavformat/format.c` 289–333) — and so it picks a format only at the
+/// end, by the highest score of any, by name or not.
+const PROBED: u8 = 7;
+
+/// The bytes FFmpeg's probe reads of a file at most (`PROBE_BUF_MAX`,
+/// `libavformat/internal.h` 34 in FFmpeg 9.0.1): 1 MiB, the ID3v2 tag
+/// among them.
+const PROBE_MAX: u64 = 1 << 20;
+
+/// The four-byte runs of `bytes` alike the header `masked` in
+/// [`MP3_MASK`]: what FFmpeg's probe counts of a frame's bytes after its
+/// header, and chains no frame of more than two of.
+fn emulated(masked: u32, bytes: &[u8]) -> u32 {
+  bytes
+    .windows(4)
+    .filter(|run| u32::from_be_bytes([run[0], run[1], run[2], run[3]]) & MP3_MASK == masked)
+    .count() as u32
+}
+
+/// A frame FFmpeg's probe has read the header of, and is yet to chain:
+/// the runs alike its header it counts start after the header, to the
+/// frame's last byte — reading on into the next three bytes, of the next
+/// frame or the ID3v1 tag — or to four bytes before the file's end.
+#[derive(Debug, Clone, Copy)]
+struct Unchained {
+  /// Its header, under the mask.
+  masked: u32,
+  /// The runs alike it that start after its header and before its last
+  /// four bytes.
+  alike: u32,
+  /// Its last four bytes.
+  last: [u8; 4],
+}
+
+impl Unchained {
+  /// `frame`, of `header`: of a table's bit rate, so longer than eight
+  /// bytes.
+  fn of(header: FrameHeader, frame: &[u8]) -> Self {
+    let masked = header.bits() & MP3_MASK;
+    let len = frame.len();
+    let mut last = [0u8; 4];
+    last.copy_from_slice(&frame[len - 4..]);
+    Self {
+      masked,
+      alike: emulated(masked, &frame[4..len - 1]),
+      last,
+    }
+  }
+
+  /// Whether the probe chains it, followed by the three bytes `next`, or
+  /// by the file's end.
+  fn chains(self, next: Option<[u8; 3]>) -> bool {
+    let across = next.map_or(0, |next| {
+      let mut run = [0u8; 7];
+      run[..4].copy_from_slice(&self.last);
+      run[4..].copy_from_slice(&next);
+      emulated(self.masked, &run)
+    });
+    self.alike + across <= 2
+  }
+}
+
+/// FFmpeg's probe of where the audio starts (`mp3_read_probe`): the
+/// frames it chains, each a frame's length after the last, to the first
+/// it reads no header of — a free format frame's — or finds more than two
+/// runs alike its header in — kept frame by frame, to [`PROBED`].
+#[derive(Debug, Clone, Copy)]
+struct Probe {
+  /// The frames chained, the Xing frame not among them.
+  chained: u8,
+  /// The last frame, while the chain runs.
+  last: Option<Unchained>,
+  /// Whether a frame ended the chain.
+  ended: bool,
+  /// Where each of the first seven frames starts, from the first.
+  at: [u64; PROBED as usize],
+}
+
+impl Probe {
+  /// Takes `frame`, of `header`, the stream's `index`th from naught,
+  /// starting `at` bytes after the first.
+  fn take(&mut self, header: FrameHeader, frame: &[u8], index: u64, at: u64) {
+    if let Some(start) = self.at.get_mut(index as usize) {
+      *start = at;
+    }
+    if self.ended || self.chained >= PROBED {
+      return;
+    }
+    let bytes = header.to_bytes();
+    if let Some(last) = self.last.take() {
+      if !last.chains(Some([bytes[0], bytes[1], bytes[2]])) {
+        self.ended = true;
+        return;
+      }
+      self.chained += 1;
+    }
+    if header.bit_rate_index() == 0 {
+      self.ended = true;
+    } else if self.chained < PROBED {
+      self.last = Some(Unchained::of(header, frame));
+    }
+  }
+
+  /// The frames the probe chains of the file, to [`PROBED`]: the Xing
+  /// frame `xing` first, where there is one, before the stream's first
+  /// frame, of `first`; and the frames, before the three bytes `tail` —
+  /// the ID3v1 tag's — or the file's end; each starting within the bytes
+  /// it reads after an ID3v2 tag of `head_len` bytes.
+  fn chained(
+    self,
+    head_len: u64,
+    xing: Option<&XingFrame>,
+    first: Option<FrameHeader>,
+    tail: Option<[u8; 3]>,
+  ) -> u8 {
+    // The probe skips the tag only where it reads more than 16 bytes past
+    // it; it reads the frames from four bytes short of its end.
+    if head_len.saturating_add(16) >= PROBE_MAX {
+      return 0;
+    }
+    let reach = PROBE_MAX - head_len - 4;
+    let audio = self.chained + self.last.is_some_and(|last| last.chains(tail)) as u8;
+    let (chained, before) = match xing {
+      None => (audio, 0),
+      Some(xing) if xing.header().bit_rate_index() == 0 => (0, 0),
+      Some(xing) => {
+        let next = first.map(|first| {
+          let bytes = first.to_bytes();
+          [bytes[0], bytes[1], bytes[2]]
+        });
+        match Unchained::of(xing.header(), xing.as_bytes()).chains(next) {
+          true => (audio.saturating_add(1).min(PROBED), xing.len() as u64),
+          false => (0, 0),
+        }
+      }
+    };
+    // The Xing frame starts at naught; each frame after it.
+    let within = |index: u8| match (before, index) {
+      (0, index) => self.at[index as usize] < reach,
+      (_, 0) => true,
+      (_, index) => before + self.at[index as usize - 1] < reach,
+    };
+    (0..chained).take_while(|&index| within(index)).count() as u8
+  }
+}
+
 /// An MPEG audio elementary stream, being written (see
 /// [the module](self)).
 pub struct Writer {
@@ -679,6 +841,7 @@ pub struct Writer {
   audio_len: u64,
   samples: u64,
   opening: Opening,
+  probe: Probe,
   /// The bytes of each frame of a free format stream but for its padding:
   /// its first frame's; zero in a stream of the table's bit rates.
   free_len: u64,
@@ -788,6 +951,12 @@ impl Writer {
         last: 0,
         last_at: 0,
         pair: None,
+      },
+      probe: Probe {
+        chained: 0,
+        last: None,
+        ended: false,
+        at: [0; PROBED as usize],
       },
       free_len: 0,
       free_tail: [0; 3],
@@ -1029,6 +1198,7 @@ impl Writer {
     }
     opening.last = masked;
     opening.last_at = self.audio_len;
+    self.probe.take(header, frame, self.frames, self.audio_len);
     self.frames = self.frames.saturating_add(1);
     self.samples = self.samples.saturating_add(header.samples() as u64);
     self.audio_len = self.audio_len.saturating_add(frame.len() as u64);
@@ -1061,6 +1231,7 @@ impl Writer {
       audio_len,
       samples,
       opening,
+      probe,
       vbr,
       audio_crc,
       gapless,
@@ -1215,6 +1386,20 @@ impl Writer {
     }
     if id3v1.is_some() {
       len = len.saturating_add(ID3V1_LEN as u64);
+    }
+    // FFmpeg takes the file for MPEG audio surely where its probe chains
+    // seven frames from where the audio starts, after the ID3v2 tag, the
+    // seventh's header within the 1 MiB it reads; or where the tag is all
+    // it reads, a tag of 1 MiB or more, which it takes for MPEG audio's
+    // by a score of 48. Otherwise it picks at the file's end, by a score
+    // of 25 at most, against every other format's.
+    let xing = patch.as_ref().map(|patch| &patch.frame);
+    let tail = id3v1.map(|tag| [tag[0], tag[1], tag[2]]);
+    let chained = probe.chained(head_len, xing, first, tail);
+    if len > 0 && chained < PROBED && head_len < PROBE_MAX {
+      report.push(Uncarried::LowProbeScore {
+        chained: chained as u64,
+      });
     }
     // Where FFmpeg opens the stream: at the first two frames alike, the
     // frames before them skipped; at none, where the file ends within its

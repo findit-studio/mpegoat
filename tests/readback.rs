@@ -172,7 +172,14 @@ fn b2_the_trim_readers_make_is_the_one_stated_or_reported() {
     let short = Uncarried::PaddingBelowDecoderDelay {
       padding: padding as u16,
     };
-    let expected = match finished.report().uncarried() {
+    // Two frames and the Xing frame are too few for FFmpeg's probe to be
+    // sure of (B22), which reads them by the name.
+    let (report, unsure) = match finished.report().uncarried().split_last() {
+      Some((Uncarried::LowProbeScore { chained: 3 }, rest)) => (rest, true),
+      _ => (finished.report().uncarried(), false),
+    };
+    assert_eq!(unsure, count < 6, "{what}");
+    let expected = match report {
       [] if padding == 0 => total - delay as i64 - 529,
       [] => stated,
       [line] if *line == past => {
@@ -1139,7 +1146,8 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
 /// frames of 1306 bytes it opens beside their Xing frame, which takes the
 /// file past the search, and not without — the report names the stream
 /// short exactly there. A file of a tag and no frame FFprobe does not
-/// open either, and reported; a file of no byte reports nothing.
+/// open either, and reported — its probe chaining no frame of it (B22)
+/// as well; a file of no byte reports nothing.
 #[test]
 #[ignore = "requires the ffmpeg, ffprobe and mpg123 CLIs"]
 fn b5_a_file_ffmpeg_will_not_open_is_reported() {
@@ -1170,7 +1178,10 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
   let (stream, finished) = write(&tagged, [], |_| {});
   assert_eq!(
     finished.report().uncarried(),
-    [Uncarried::ShortStream { frames: 0 }]
+    [
+      Uncarried::LowProbeScore { chained: 0 },
+      Uncarried::ShortStream { frames: 0 }
+    ]
   );
   assert!(corpus.opens(&corpus.put("tag.mp3", &stream)).is_err());
   let (stream, finished) = write(&Options::new(Layer::III), [], |_| {});
@@ -3848,6 +3859,8 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
     ))
   };
   let (delay, padding) = (576, 1105);
+  // A free format stream's headers FFmpeg's probe reads none of (B22).
+  const UNPROBED: Uncarried = Uncarried::LowProbeScore { chained: 0 };
   // Each case: its frames, the sink, the report, and the length
   // libmpg123 states at open.
   type Case<'a> = (&'a str, Layer, Vec<Vec<u8>>, Sink, &'a [Uncarried], i64);
@@ -3857,12 +3870,12 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
       "free format layer II, the first of four frames padded",
       Layer::II,
       vec![free(mono, true, 547), free(mono, false, 546), free(mono, false, 546), free(mono, false, 546)],
-      Sink::Seekable, &[Uncarried::FreeFormat, Uncarried::ShortStream { frames: 4 }], 4601,
+      Sink::Seekable, &[Uncarried::FreeFormat, UNPROBED, Uncarried::ShortStream { frames: 4 }], 4601,
     ),
     (
       "free format layer II, the second of two frames padded",
       Layer::II, vec![free(joint, false, 964), free(joint, true, 965)],
-      Sink::Unseekable, &[Uncarried::FreeFormat, Uncarried::ShortStream { frames: 2 }], 2305,
+      Sink::Unseekable, &[Uncarried::FreeFormat, UNPROBED, Uncarried::ShortStream { frames: 2 }], 2305,
     ),
     (
       "layer II at 192 kbit/s, padded by turns",
