@@ -3910,28 +3910,39 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 }
 
 /// **B21 — a stream the patch never reaches reads back the samples
-/// written, in both readers: of every version, one channel and two, a
-/// constant bit rate and a variable one, a CRC after each header or none,
-/// and free format in libmpg123.** Its Xing frame stays as reserved — an
-/// `Info` frame that states its own bytes alone — in three files: one
-/// opened to append, which takes the patch's first byte after the frames
-/// and the ID3v1 tag after it; one another handle wrote a byte to before
-/// `finish`, which writes nothing more; and one cut before `finish`, its
-/// sink taken back without it. Of each, libmpg123's API decodes each
-/// frame at the offset it was written at, and none other, to the samples
-/// it decodes of the frames written whole with no Xing frame — the
-/// samples written — to the track's end, and states that many as the
-/// length after a scan and after decoding; FFmpeg decodes the same
-/// samples as of those frames — skipping the Xing frame as junk where its
-/// header differs from theirs in what FFmpeg compares, and by its tag
-/// alone of the three streams alike it, of each version; and of the file
-/// that appends, both read
-/// the ID3v1 tag. The time each states before that is its estimate, and
-/// is printed, not held: libmpg123's guess by the file's size, FFmpeg's
-/// by the bit rate — of a file whose Xing frame states fewer bytes than
-/// the file holds by over a sixteenth, by the path it takes for a
-/// concatenated file. FFmpeg decodes no free format stream
-/// ([`Uncarried::FreeFormat`]).
+/// written, in both readers, by every path they read a file by: of every
+/// version, one channel and two, a constant bit rate and a variable one,
+/// a CRC after each header or none, and free format in libmpg123.** Its
+/// Xing frame stays as reserved — an `Info` frame of no flag and no
+/// count, its original bit set against the first frame's — in three
+/// files: one opened to append, which takes the patch's first byte after
+/// the frames and the ID3v1 tag after it; one another handle wrote a byte
+/// to before `finish`, which writes nothing more; and one cut before
+/// `finish`, its sink taken back without it. Of every stream, the
+/// reserved header differs from the first frame's in what FFmpeg compares
+/// (`MP3_MASK`), and the patch's is the reserved one but for the original
+/// bit: of the streams alike the Xing frame's header, the first frame's
+/// like in what FFmpeg compares.
+///
+/// Of each file, libmpg123's API decodes each frame at the offset it was
+/// written at, and none other, to the samples it decodes of the frames
+/// written whole with no Xing frame — the samples written — to the
+/// track's end, and states that many as the length after a scan and after
+/// decoding. So it does read as a stream — by its path, over a pipe, and
+/// fed — stating, before it decodes, no length over a pipe, where it
+/// stands fed, and by its path a guess by the file's size (printed, not
+/// held); and it warns of nothing it does not of the frames written
+/// whole, but of the stray byte before the ID3v1 tag. Over a pipe it
+/// fails on free format, as of the frames written whole. FFmpeg decodes
+/// the same samples as of those frames, of the file named with its
+/// extension and with none; of the file that appends, both read the ID3v1
+/// tag. Seeking to about a quarter, a half and nine tenths of the stream,
+/// by its default seek and its fast one, FFmpeg lands within a tenth of
+/// the stream of the target, and hands over a time within a tenth of the
+/// stream of where it landed — by the default seek, exactly where it
+/// landed, the start of the frame the target falls in. The duration it
+/// states is its estimate by the bit rate: printed, not held. FFmpeg
+/// decodes no free format stream ([`Uncarried::FreeFormat`]).
 #[test]
 #[cfg(feature = "std")]
 #[ignore = "requires the ffmpeg, ffprobe and lame CLIs, mpg123-tags and avformat-tags"]
@@ -4070,7 +4081,8 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       .finish()
       .expect_err("the sink appends");
     assert!(error.fault().is_moved(), "{name}: {error}");
-    let reserved = error.finished().patch().expect("a patch").bytes().len();
+    let patch = error.finished().patch().expect("a patch").bytes().to_vec();
+    let reserved = patch.len();
     let tail = error.finished().tail().len();
     let other = open("moved", false);
     let mut another = other.try_clone().expect("a second handle");
@@ -4083,19 +4095,32 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 
     // FFmpeg takes a stream from the first two frames in a row whose
     // headers agree in all but the bit rate, the padding and the CRC's bit
-    // (`MP3_MASK`, `mpegaudiodecheader.h` 33, `mp3dec.c` 425): a frame
-    // that differs from the next in its channel mode, its copyright,
-    // original or emphasis bits it skips as junk, whatever it holds. Of
-    // these streams the Xing frame differs so from the frames — LAME's
-    // joint stereo, or its original bit — and of the streams alike it,
-    // FFmpeg skips it by its tag alone.
+    // (`MP3_MASK`, `mpegaudiodecheader.h` 33, `mp3dec.c` 425), and skips
+    // what is before them as junk. As reserved, the Xing frame's original
+    // bit is set against the first frame's, so it is never that frame's
+    // like; patched, it is the Xing frame's own header, of no original
+    // bit — of the streams alike it, the first frame's like, where only
+    // the reservation's bit keeps FFmpeg from decoding it.
     const MP3_MASK: u32 = 0xFFFE_0CCF;
+    let word = |bytes: &[u8]| u32::from_be_bytes(*bytes.first_chunk().unwrap());
     let cut = std::fs::read(path("cut")).expect("the file");
-    let alike = (u32::from_be_bytes(*cut.first_chunk().unwrap())
-      ^ u32::from_be_bytes(*frames[0].first_chunk().unwrap()))
-      & MP3_MASK
-      == 0;
-    assert_eq!(alike, name.starts_with("alike"), "{name}");
+    let (as_reserved, as_patched, first_word) = (word(&cut), word(&patch), word(&frames[0]));
+    assert_ne!((as_reserved ^ first_word) & MP3_MASK, 0, "{name}");
+    assert_eq!(as_patched, as_reserved & !0x04, "{name}");
+    assert_eq!(
+      (as_patched ^ first_word) & MP3_MASK == 0,
+      name.starts_with("alike"),
+      "{name}"
+    );
+
+    // The frames written whole, as libmpg123 reads them as a stream: by
+    // their path, over a pipe, and fed. Of free format, over a pipe it
+    // fails ("Cannot look for freeformat frame size with non-seekable and
+    // non-buffered stream").
+    let streamed = corpus.mpg123_streams(&plain);
+    let free = first.bit_rate_index() == 0;
+    assert_eq!(streamed.pipe.end == support::MPG123_ERR, free, "{name}");
+    let samples_per_frame = first.samples() as i64;
 
     let audio = frames.iter().map(Vec::len).sum::<usize>();
     let offsets: Vec<u64> = frames
@@ -4144,6 +4169,72 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         "{what}"
       );
 
+      // libmpg123 read as a stream — by its path, over a pipe, and fed,
+      // of its default flags: the frames written, where they were
+      // written, to the samples written, and at the track's end, or where
+      // the feed is spent, the samples written as the length. Before, over
+      // a pipe it knows no length (`MPG123_ERR`); fed, it states where it
+      // stands, 0; by its path, it guesses by the file's size (printed).
+      // Of free format, over a pipe it fails, as of the frames written
+      // whole.
+      let read = corpus.mpg123_streams(&file);
+      for (how, read, whole, end) in [
+        ("path", &read.path, &streamed.path, support::MPG123_DONE),
+        ("pipe", &read.pipe, &streamed.pipe, support::MPG123_DONE),
+        (
+          "feed",
+          &read.feed,
+          &streamed.feed,
+          support::MPG123_NEED_MORE,
+        ),
+      ] {
+        if free && how == "pipe" {
+          assert_eq!(read.end, support::MPG123_ERR, "{what}, {how}");
+          continue;
+        }
+        assert_eq!(
+          (read.opened, read.end, read.pcm),
+          (0, end, pcm),
+          "{what}, {how}"
+        );
+        assert!(
+          support::mpg123_read_right(&read.frames, &offsets),
+          "{what}, {how}: {read:?}"
+        );
+        assert_eq!(
+          support::mpg123_audio(&read.frames),
+          support::mpg123_audio(&whole.frames),
+          "{what}, {how}"
+        );
+        assert_eq!(read.length.1, samples, "{what}, {how}");
+      }
+      if !free {
+        assert!(
+          [support::MPG123_ERR, samples].contains(&read.pipe.length.0),
+          "{what}: {:?}",
+          read.pipe.length
+        );
+      }
+      assert!(
+        [0, samples].contains(&read.feed.length.0),
+        "{what}: {:?}",
+        read.feed.length
+      );
+      // And says nothing of it it does not say of the frames written
+      // whole, but of the byte the probe left before the ID3v1 tag: of
+      // no Xing frame whose bytes are off the file's.
+      let stray = format!(
+        "Note: Illegal Audio-MPEG-Header 0xff544147 at offset {}.\n\
+         Note: Trying to resync...\n\
+         Note: Hit end of (available) data during resync.\n",
+        reserved + audio
+      );
+      let said = read.warnings.replace(&stray, "");
+      assert!(!said.contains("Xing"), "{what}: {said}");
+      if !free {
+        assert_eq!(said, streamed.warnings, "{what}");
+      }
+
       // FFmpeg: the same samples, and the tag.
       let mut duration = String::from("none: free format");
       if let Some(ffmpeg_pcm) = &ffmpeg_pcm {
@@ -4151,17 +4242,62 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         let read = corpus.avformat_tags(&file);
         assert_eq!(read.get("title"), tagged.then_some(&b"B21"[..]), "{what}");
         let probed = corpus.probe(&["-show_entries", "format=duration"], &file);
-        let concatenated = corpus
-          .warnings(&file)
-          .contains("invalid concatenated file detected");
         duration = format!(
-          "{} s, concatenated: {concatenated}",
+          "{} s",
           probed["format"]["duration"].as_str().unwrap_or("none")
         );
+        // Named with no extension, the file is found by its bytes alone,
+        // the reserved frame first of them, to the same samples.
+        let bare = corpus.path(&what.replace(", ", "-"));
+        std::fs::copy(&file, &bare).expect("a copy");
+        assert!(corpus.decode(&bare) == *ffmpeg_pcm, "{what}, no extension");
+
+        // Seeking as an application does, to about a quarter, a half and
+        // nine tenths of the stream: by FFmpeg's default seek, through the
+        // index it reads from the stream's start, and its fast one
+        // (`AVFMT_FLAG_FAST_SEEK`), which places the target by the file's
+        // size where no Xing frame states the stream's bytes. The audio
+        // decoded after either stands — as the frames of it found at one
+        // place only of the audio decoded of the frames written whole
+        // place it — within a tenth of the stream of the target, and the
+        // time FFmpeg hands over with each such frame within a tenth of
+        // the stream of where it stands. By the default seek, that time is
+        // exact, and the audio starts at the start of the frame the target
+        // falls in.
+        let near = samples / 10;
+        for fast in [false, true] {
+          let mut landed = Vec::new();
+          for share in [25, 50, 90] {
+            let target = samples * share / 100;
+            let seek = corpus.avformat_seek(&file, &plain, fast, target);
+            let placed = seek.placed();
+            let said = format!("{what}: fast {fast}, to {target}: {seek:?}");
+            assert_eq!(seek.seek, 0, "{said}");
+            let Some(&(start, _)) = placed.first() else {
+              panic!("{said}: no frame decoded stands at one place only")
+            };
+            assert!(placed.iter().all(|&(at, _)| at == start), "{said}");
+            assert!((start - target).abs() <= near, "{said}");
+            assert!(placed.iter().all(|&(_, off)| off.abs() <= near), "{said}");
+            if !fast {
+              assert!(placed.iter().all(|&(_, off)| off == 0), "{said}");
+              assert!(
+                target - samples_per_frame < start && start <= target,
+                "{said}"
+              );
+            }
+            landed.push((start - target, placed[0].1));
+          }
+          duration.push_str(&format!(
+            "; {} seek, as (landed - target, time - landed): {landed:?}",
+            if fast { "fast" } else { "default" }
+          ));
+        }
       }
       eprintln!(
-        "B21 {what}: {samples} samples written; libmpg123 {:?}; FFmpeg {duration}",
-        decoded.length
+        "B21 {what}: {samples} samples written; libmpg123 {:?}, as a stream before decoding: \
+         by its path {}, over a pipe {}, fed {}; FFmpeg {duration}",
+        decoded.length, read.path.length.0, read.pipe.length.0, read.feed.length.0
       );
     }
   }

@@ -43,7 +43,7 @@
 //! |---|---|---|---|
 //! | the tag CRC's reach | the frame's first 190 bytes, whatever the stream (465): on past the field's own place, still zero, and past the end of a frame shorter than that | every byte before the field: 190 for MPEG-1's two channels, 175 for its one and for the lower sampling frequencies' two, 167 for their one | LAME's rule (`PutLameVBR`), which LAME's own files keep (the law E1), and the one FFmpeg's own reader checks (`mp3_parse_info_tag`, `mp3dec.c` 289–296): on any other stream than MPEG-1 stereo FFmpeg's writer fails its own reader's check, which then drops the replay gain and the encoder's name |
 //! | the frame's bit rate | the nearest to the codec parameters' bit rate, raised until the tag fits (194–220) | the same where the caller states that rate ([`Options::with_bit_rate`](crate::Options::with_bit_rate)); else the first audio frame's, raised until the tag fits | the writer is handed frames, not codec parameters; the two agree on every constant bit rate stream |
-//! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | an `Info` tag of the bytes flag alone, stating the frame's own bytes, and zeros: no count of frames, no table | a stream never patched — over a sink that appends or was moved, or cut before `finish` — reads back, in libmpg123 and in FFmpeg, the frames written: FFmpeg's reader skips a tag frame only of a count of frames or bytes (`mp3dec.c` 350), and decodes a tag of zero counts as a frame of silence where the next frame's header agrees with its own in channel mode, copyright, original and emphasis (`MP3_MASK`, 425); and it states no count it does not have |
+//! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | an `Info` tag of no flag, and zeros: no count of frames or bytes, no table; its header's original bit set against the first frame's | a stream never patched — over a sink that appends or was moved, or cut before `finish` — reads back, in libmpg123 and in FFmpeg, the frames written, on every path they read by: FFmpeg's reader skips a tag frame only of a count (`mp3dec.c` 350), and decodes a tag of zero counts as a frame of silence where the next frame's header agrees with its own in channel mode, copyright, original and emphasis (`MP3_MASK`, 425) — which the original bit never lets it; and a count of bytes would be false, and taken for the file's length or size (`XingFrame::reserve_len`) |
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes; a name with a zero before a byte that is not refused by name ([`LameRefusal::EncoderNul`]) | the writer is no part of libavformat, and names nothing the caller did not; FFmpeg's reader hands the string over to its first zero (`mp3dec.c` 296), and would drop the rest |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
 //! | a first packet's skip below 529 samples | a delay of zero (372) | refused by name ([`LameRefusal::Skip`]) | the tag counts the delay from the decoder's 529, and readers drop `delay + 529`: written as zero, it drops audio the packet kept |
@@ -828,8 +828,9 @@ pub(crate) struct Fields {
 }
 
 /// The Xing frame: reserved before the first audio frame as an `Info`
-/// frame that states its own bytes alone, filled in once the stream is
-/// whole.
+/// frame that states no count, its header's original bit set against the
+/// first frame's ([`Self::reserve_len`]), and filled in once the stream
+/// is whole.
 #[derive(Debug, Clone)]
 pub(crate) struct XingFrame {
   /// The frame's header, which its first four bytes are.
@@ -860,8 +861,9 @@ impl XingFrame {
   /// keeps ([`Self::free`]).
   const MODE_BITS: u32 = 3 << 6;
 
-  /// The tag's flags as reserved: the bytes alone ([`Self::reserve_len`]).
-  const BYTES_ALONE: u32 = 0x0000_0002;
+  /// The original bit: the one the reserved frame's header sets against
+  /// the stream's first frame's ([`Self::reserve_len`]).
+  const ORIGINAL: u32 = 1 << 2;
 
   /// The header of the Xing frame of the stream `first` opens: of its
   /// version, sample rate and channel count, at the lowest bit rate that
@@ -888,9 +890,10 @@ impl XingFrame {
     })
   }
 
-  /// The frame reserved, of `header` ([`Self::reserve_len`]).
-  pub(crate) fn reserve(header: FrameHeader) -> Option<Self> {
-    Self::reserve_len(header, header.frame_len()? as u64)
+  /// The frame reserved, of `header`, before the stream's first frame
+  /// `first` ([`Self::reserve_len`]).
+  pub(crate) fn reserve(header: FrameHeader, first: FrameHeader) -> Option<Self> {
+    Self::reserve_len(header, header.frame_len()? as u64, first)
   }
 
   /// The Xing frame of the free format stream `first` opens, whose frames
@@ -911,40 +914,58 @@ impl XingFrame {
   pub(crate) fn free(first: FrameHeader, len: u64) -> Option<Self> {
     let base = first.bits() & (Self::KEPT | Self::MODE_BITS);
     let header = FrameHeader::from_bits(base | Self::LAYER3_UNPROTECTED).ok()?;
-    Self::reserve_len(header, len)
+    Self::reserve_len(header, len, first)
   }
 
-  /// The frame reserved, of `header` and `len` bytes: an `Info` tag of
-  /// the bytes flag alone, stating the frame's own `len` — no count of
-  /// frames, no table, no LAME extension — and zeros elsewhere, the side
-  /// information among them.
+  /// The frame reserved, of `header` and `len` bytes, before the
+  /// stream's first frame `first`: an `Info` tag of no flag — no count of
+  /// frames or bytes, no table, no LAME extension — and zeros elsewhere,
+  /// the side information among them; and its header's original bit set
+  /// against `first`'s.
   ///
   /// It is what a stream never patched holds — one finished over a sink
   /// that appends or was moved, or cut before `finish` — and both readers
-  /// take it for the tag frame it is, and decode none of it: libmpg123
-  /// any `Info` frame of layer III (`check_lame_tag`,
-  /// `src/libmpg123/parse.c` in mpg123 1.34.1), FFmpeg one that states a
-  /// count of frames or of bytes (`mp3_parse_vbr_tags`,
-  /// `libavformat/mp3dec.c` 350 in FFmpeg 9.0.1), which zeros would not
-  /// — FFmpeg would decode zeros as silence where the frames' headers
-  /// agree with this one's in channel mode, copyright, original and
-  /// emphasis, and skip them as junk only where they do not (`MP3_MASK`,
-  /// `mp3dec.c` 425; law B21).
-  /// They then decode the frames written, no more and no fewer, and state
-  /// the time by an estimate of their own. The bytes it states are those
-  /// of the stream so far, and of no frame it does not have; the patch
-  /// fills in every one of the twelve.
-  fn reserve_len(header: FrameHeader, len: u64) -> Option<Self> {
+  /// decode none of it, on every path they read a file by:
+  ///
+  /// - libmpg123 takes any `Info` frame of layer III for a tag frame
+  ///   (`check_lame_tag`, `src/libmpg123/parse.c` 618 in mpg123 1.34.1),
+  ///   and the writer reserves no frame of another layer.
+  /// - FFmpeg takes a tag frame only of a count of frames or bytes
+  ///   (`mp3_parse_vbr_tags`, `libavformat/mp3dec.c` 350 in FFmpeg
+  ///   9.0.1). Of none, it takes the stream from the first two frames in
+  ///   a row whose headers agree in what it compares (`MP3_MASK`,
+  ///   `mpegaudiodecheader.h` 33; `mp3dec.c` 425) — the original bit
+  ///   among it — and skips what is before them as junk: this frame,
+  ///   whose original bit is never the next frame's.
+  ///
+  /// It states no count, for every count it could state of a stream not
+  /// finished is false, and readers act on one: a count of bytes
+  /// libmpg123 takes for the file's length where it does not know it —
+  /// over a pipe, or fed (`parse.c` 231–232) — and FFmpeg for the file's
+  /// size where it seeks fast (`mp3_seek`, `mp3dec.c` 562–590).
+  ///
+  /// Of the bits FFmpeg compares — the channel mode, the copyright, the
+  /// original and the emphasis bits — the copyright and the original bits
+  /// alone change neither how the frame is decoded nor how long its side
+  /// information is; the original bit is the one set. It is the
+  /// reservation's alone: the patch is the frame whole, its header among
+  /// it, so a finished stream's Xing frame is of `header` as it was. A
+  /// reader that knows no `Info` frame decodes the reservation as one
+  /// frame of silence, as it would of LAME's or FFmpeg's own reservation
+  /// — and so would FFmpeg, were its search for two frames alike ever to
+  /// compare less.
+  ///
+  /// The readers then decode the frames written, no more and no fewer,
+  /// and state the time by an estimate of their own (law B21).
+  fn reserve_len(header: FrameHeader, len: u64, first: FrameHeader) -> Option<Self> {
     let tag_at = 4 + header.side_info_len();
     if len > FRAME_LEN_MAX as u64 || ((tag_at + TAG_LEN) as u64) > len {
       return None;
     }
     let mut bytes = [0u8; FRAME_LEN_MAX];
-    bytes[..4].copy_from_slice(&header.to_bytes());
+    let reserved = (header.bits() & !Self::ORIGINAL) | (!first.bits() & Self::ORIGINAL);
+    bytes[..4].copy_from_slice(&reserved.to_be_bytes());
     bytes[tag_at..tag_at + 4].copy_from_slice(b"Info");
-    bytes[tag_at + 4..tag_at + 8].copy_from_slice(&Self::BYTES_ALONE.to_be_bytes());
-    // Within 32 bits: no longer than `FRAME_LEN_MAX`.
-    bytes[tag_at + 8..tag_at + 12].copy_from_slice(&(len as u32).to_be_bytes());
     Some(Self {
       header,
       bytes,
@@ -970,6 +991,8 @@ impl XingFrame {
 
   /// Fills the frame in (see [the module](self) for each field's place).
   pub(crate) fn fill(&mut self, fields: &Fields) {
+    // The header as it is, its original bit the reservation's no more.
+    self.bytes[..4].copy_from_slice(&self.header.to_bytes());
     let tag_at = self.tag_at;
     let tag = &mut self.bytes[tag_at..tag_at + TAG_LEN];
     tag[..4].copy_from_slice(if fields.vbr { b"Xing" } else { b"Info" });
@@ -1087,23 +1110,31 @@ mod tests {
         for index in start..header.bit_rate_index() {
           assert!((with(index).frame_len().unwrap() as usize) < needed);
         }
-        let frame = XingFrame::reserve(header).expect("reserved");
-        assert_eq!(frame.len(), len);
-        assert_eq!(&frame.as_bytes()[..4], &header.to_bytes());
-        // An `Info` tag of its own bytes alone, and zeros elsewhere.
-        let at = frame.tag_at;
-        let mut tag = [0u8; 12];
-        tag[..4].copy_from_slice(b"Info");
-        tag[4..8].copy_from_slice(&2u32.to_be_bytes());
-        tag[8..].copy_from_slice(&(len as u32).to_be_bytes());
-        assert_eq!(frame.as_bytes()[at..at + 12], tag, "{header:?}");
-        assert!(
-          frame.as_bytes()[4..at]
-            .iter()
-            .chain(&frame.as_bytes()[at + 12..])
-            .all(|&byte| byte == 0),
-          "{header:?}"
-        );
+        // Of a first frame not marked original, and of one marked so.
+        let marked = FrameHeader::from_bits(first.bits() | XingFrame::ORIGINAL).unwrap();
+        for first in [first, marked] {
+          let frame = XingFrame::reserve(header, first).expect("reserved");
+          assert_eq!(frame.len(), len);
+          // The header but for its original bit, set against the first
+          // frame's: so FFmpeg never finds the two alike (`MP3_MASK`).
+          let reserved = u32::from_be_bytes(*frame.as_bytes().first_chunk().unwrap());
+          assert_eq!(
+            reserved ^ header.bits(),
+            !first.bits() & XingFrame::ORIGINAL,
+            "{first:?}"
+          );
+          assert_ne!((reserved ^ first.bits()) & 0xFFFE_0CCF, 0, "{first:?}");
+          // An `Info` tag of no flag, and zeros elsewhere.
+          let at = frame.tag_at;
+          assert_eq!(&frame.as_bytes()[at..at + 4], b"Info", "{header:?}");
+          assert!(
+            frame.as_bytes()[4..at]
+              .iter()
+              .chain(&frame.as_bytes()[at + 4..])
+              .all(|&byte| byte == 0),
+            "{header:?}"
+          );
+        }
       }
     }
     // 3 versions × 3 sample rates × 14 bit rates × 4 modes × 2.
@@ -1111,7 +1142,7 @@ mod tests {
     // The tag's place, by version and channels (`xing_offtbl`).
     let at = |bytes| {
       let first = FrameHeader::parse(bytes).unwrap();
-      XingFrame::reserve(XingFrame::header_for(first, None).unwrap())
+      XingFrame::reserve(XingFrame::header_for(first, None).unwrap(), first)
         .unwrap()
         .tag_at
     };
@@ -1389,19 +1420,30 @@ mod tests {
   }
 
   /// **X5 — a filled frame holds each field at its place, and a tag CRC
-  /// of every byte before it** — every byte of it the fields', whatever
-  /// the frame held as reserved: the same as of a frame reserved of
-  /// zeros.
+  /// of every byte before it** — every byte of it the fields' and the
+  /// header's, whatever the frame held as reserved, its header's original
+  /// bit among it: the same as of a frame reserved of zeros, header and
+  /// all; and its header the Xing frame's own, of whatever first frame.
   #[test]
   fn x5_a_filled_frame_holds_each_field_at_its_place() {
     for (first, tag_at) in [
       ([0xFF, 0xFB, 0x90, 0x64], 36usize),
+      ([0xFF, 0xFB, 0x90, 0x00], 36),
       ([0xFF, 0xFB, 0x90, 0xC4], 21),
       ([0xFF, 0xF3, 0x80, 0x44], 21),
+      ([0xFF, 0xF2, 0x80, 0xC0], 13),
       ([0xFF, 0xE3, 0x80, 0xC4], 13),
     ] {
       let first = FrameHeader::parse(first).unwrap();
-      let mut frame = XingFrame::reserve(XingFrame::header_for(first, None).unwrap()).unwrap();
+      let header = XingFrame::header_for(first, None).unwrap();
+      let mut frame = XingFrame::reserve(header, first).unwrap();
+      // As reserved, the header's original bit is the first frame's
+      // turned over.
+      assert_eq!(
+        frame.as_bytes()[3] ^ header.to_bytes()[3],
+        !first.to_bytes()[3] & 0x04,
+        "{first:?}"
+      );
       let mut toc = [0u8; TOC_ENTRIES];
       for (i, entry) in toc.iter_mut().enumerate() {
         *entry = (i * 2) as u8;
@@ -1424,11 +1466,12 @@ mod tests {
         audio_crc: 0xBEEF,
       };
       let mut zeros = frame.clone();
-      zeros.bytes[4..].fill(0);
+      zeros.bytes.fill(0);
       frame.fill(&fields);
       zeros.fill(&fields);
       assert_eq!(frame.as_bytes(), zeros.as_bytes());
       let bytes = frame.as_bytes();
+      assert_eq!(bytes[..4], header.to_bytes(), "{first:?}");
       let tag = &bytes[tag_at..tag_at + TAG_LEN];
       assert!(
         bytes[4..tag_at].iter().all(|&byte| byte == 0),
@@ -1467,7 +1510,7 @@ mod tests {
       );
 
       // A constant bit rate stream's is `Info`.
-      let mut info = XingFrame::reserve(XingFrame::header_for(first, None).unwrap()).unwrap();
+      let mut info = XingFrame::reserve(header, first).unwrap();
       info.fill(&Fields {
         vbr: false,
         frames: 1,

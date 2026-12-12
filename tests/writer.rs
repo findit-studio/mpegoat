@@ -14,8 +14,9 @@ use support::{Parsed, crc16, filled, header, silent, write};
 /// **W1 — a stream is the head, the reserved frame, the frames and the
 /// tail, in that order; and the patch is the reserved frame's bytes, at
 /// its place.** With both tags: the head's runs are the ID3v2 tag; the
-/// first frame's turn yields the reserved frame — an `Info` frame that
-/// states its own bytes alone, of the stream — and then the frame, every other turn the frame alone;
+/// first frame's turn yields the reserved frame — an `Info` frame of no
+/// count, of the stream, its original bit set against the first frame's
+/// — and then the frame, every other turn the frame alone;
 /// each frame yielded is the caller's own slice, not a copy; the tail is
 /// the ID3v1 tag; the patch is as long as what was reserved and lies at
 /// the head's length; and the lengths the writer states along the way
@@ -61,10 +62,10 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
     if index == 0 {
       reserved = yielded.reserved().to_vec();
       // 128 kbit/s at 44.1 kHz: 417 bytes, the stream's version and
-      // sample rate, stereo, and an `Info` tag of 417 bytes in zeros.
+      // sample rate, stereo, marked original against the first frame,
+      // and an `Info` tag in zeros.
       assert_eq!(reserved.len(), 417);
-      assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x00]);
-      assert_eq!(reserved, support::reserved(&reserved));
+      assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x04]);
     } else {
       assert!(
         yielded.reserved().is_empty(),
@@ -94,7 +95,9 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
   let patch = finished.patch().expect("a patch");
   assert_eq!(patch.offset(), 33);
   assert_eq!(patch.bytes().len(), reserved.len());
-  assert_eq!(patch.bytes()[..4], reserved[..4]);
+  // The patch is the frame whole: its header the Xing frame's own.
+  assert_eq!(patch.bytes()[..4], [0xFF, 0xFB, 0x90, 0x00]);
+  assert_eq!(reserved, support::reserved(patch.bytes(), &frames[0]));
   let at = patch.offset() as usize;
   assert_eq!(stream[at..at + reserved.len()], reserved[..]);
   stream[at..at + reserved.len()].copy_from_slice(patch.bytes());
@@ -714,8 +717,9 @@ fn w6_a_refused_first_frame_opens_nothing() {
   );
   let reserved = writer.frame(&mono).unwrap().reserved().to_vec();
   // Its Xing frame is of 56 kbit/s, the first rate from the frame's 32
-  // whose frame — 182 bytes — holds the 169 the tag ends at.
-  assert_eq!(reserved[..4], [0xFF, 0xF3, 0x70, 0xC0]);
+  // whose frame — 182 bytes — holds the 169 the tag ends at; and as
+  // reserved, marked original against the frame, which is not.
+  assert_eq!(reserved[..4], [0xFF, 0xF3, 0x70, 0xC4]);
   assert_eq!(reserved.len(), 182);
   let first = writer.header().unwrap();
   assert_eq!(

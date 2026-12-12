@@ -65,16 +65,16 @@ pub fn silent(header: FrameHeader) -> Vec<u8> {
 }
 
 /// The Xing frame as the writer reserves it, of the frame `patch` fills
-/// it in with: its header, an `Info` tag of the bytes flag alone that
-/// states the frame's own length, and zeros.
-pub fn reserved(patch: &[u8]) -> Vec<u8> {
+/// it in with, before the stream's first frame `first`: the patch's
+/// header but for its original bit, set against `first`'s; an `Info` tag
+/// of no flag; and zeros.
+pub fn reserved(patch: &[u8], first: &[u8]) -> Vec<u8> {
   let header = FrameHeader::parse(patch[..4].try_into().expect("a header")).expect("a header");
   let at = 4 + header.side_info_len();
   let mut frame = vec![0u8; patch.len()];
   frame[..4].copy_from_slice(&patch[..4]);
+  frame[3] = (patch[3] & !0x04) | (!first[3] & 0x04);
   frame[at..at + 4].copy_from_slice(b"Info");
-  frame[at + 4..at + 8].copy_from_slice(&2u32.to_be_bytes());
-  frame[at + 8..at + 12].copy_from_slice(&(patch.len() as u32).to_be_bytes());
   frame
 }
 

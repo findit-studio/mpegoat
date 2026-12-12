@@ -325,7 +325,8 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
   let patch = model.patch().expect("a patch");
   let head = patch.offset() as usize;
   let mut reserved = patched.clone();
-  reserved[head..head + patch.bytes().len()].copy_from_slice(&support::reserved(patch.bytes()));
+  reserved[head..head + patch.bytes().len()]
+    .copy_from_slice(&support::reserved(patch.bytes(), &frames[0]));
 
   let sink = Watched::new(usize::MAX, None);
   let (asked, held) = (Rc::clone(&sink.asked), Rc::clone(&sink.held));
@@ -552,7 +553,7 @@ fn a5_a_moved_sink_is_not_patched() {
   let patch = model.patch().expect("a patch").bytes();
   // The file as `finish` finds it: the reserved frame, and the frames.
   let mut unfinished = patched[..patched.len() - model.tail().len()].to_vec();
-  unfinished[..patch.len()].copy_from_slice(&support::reserved(patch));
+  unfinished[..patch.len()].copy_from_slice(&support::reserved(patch, &frames[0]));
 
   type Meddle = fn(&mut std::fs::File) -> io::Result<()>;
   let hands: [(&str, Meddle, &[u8]); 3] = [
@@ -696,7 +697,7 @@ fn a6_a_sink_that_appends_is_told_of() {
   // with its frame still as reserved, the patch's first byte, and the
   // tail after it.
   let mut appended = patched[..end].to_vec();
-  appended[..len].copy_from_slice(&support::reserved(patch.bytes()));
+  appended[..len].copy_from_slice(&support::reserved(patch.bytes(), &frames[0]));
   appended.push(patch.bytes()[0]);
   appended.extend_from_slice(model.tail());
   assert_eq!(appended.len() as u64, model.len() + 1);
@@ -840,7 +841,7 @@ fn a7_a_moved_sinks_report_is_handed_back() {
   file.read_to_end(&mut held).unwrap();
   let mut expected = patched[..patched.len() - model.tail().len()].to_vec();
   let patch = model.patch().expect("a patch").bytes();
-  expected[..patch.len()].copy_from_slice(&support::reserved(patch));
+  expected[..patch.len()].copy_from_slice(&support::reserved(patch, &frames[0]));
   expected.push(b'!');
   assert!(held == expected);
 }
@@ -867,7 +868,7 @@ fn a8_a_sink_that_appends_is_told_of_whatever_befalls_the_tail() {
   let end = patched.len() - model.tail().len();
   let tail = model.tail().len();
   let mut appended = patched[..end].to_vec();
-  appended[..len].copy_from_slice(&support::reserved(patch.bytes()));
+  appended[..len].copy_from_slice(&support::reserved(patch.bytes(), &frames[0]));
   appended.push(patch.bytes()[0]);
   appended.extend_from_slice(model.tail());
 
@@ -959,7 +960,8 @@ fn a9_a_sink_that_puts_the_byte_elsewhere_gets_nothing_more() {
   let end = patched.len() - model.tail().len();
   // The stream as `finish` found it, and the byte at the sink's start.
   let mut astray = patched[..end].to_vec();
-  astray[at..at + patch.bytes().len()].copy_from_slice(&support::reserved(patch.bytes()));
+  astray[at..at + patch.bytes().len()]
+    .copy_from_slice(&support::reserved(patch.bytes(), &frames[0]));
   astray[0] = patch.bytes()[0];
 
   let mut sink = Astray::default();

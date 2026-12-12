@@ -31,21 +31,29 @@
 //! contents, the audio's CRC, the delay and padding — is known only once
 //! the stream is whole, and the frame lies before the first audio frame.
 //! So it is **reserved**: yielded before the first frame as an `Info`
-//! frame that states its own bytes alone, of the stream's version, sample
-//! rate and channel count, at the bit rate the options state or else the
-//! first frame's, raised until the tag fits ([the Xing module](crate::xing));
-//! and at `finish` the same bytes are answered filled in, as the one
-//! [`Patch`] the caller writes at [`Patch::offset`]. A stream of no frame
-//! reserves nothing, and is owed no patch.
+//! frame of no flag and no count, of the stream's version, sample rate
+//! and channel count, at the bit rate the options state or else the first
+//! frame's, raised until the tag fits, its header's original bit set
+//! against the first frame's ([the Xing module](crate::xing)); and at
+//! `finish` the frame filled in, its header as the bit rate makes it, is
+//! answered as the one [`Patch`] the caller writes at [`Patch::offset`]:
+//! the bytes reserved, every one, the header among them. A stream of no
+//! frame reserves nothing, and is owed no patch.
 //!
 //! A stream the patch never reaches — finished over a sink that appends
-//! or was moved, or cut before `finish` — holds the frame as reserved,
-//! which libmpg123 and FFmpeg both take for a tag frame and decode none
-//! of: they read back the frames written, no more and no fewer. Its time
-//! is theirs to estimate: before a scan, libmpg123 guesses it by the
-//! file's size, and FFmpeg states it by the bit rate, the frame telling
-//! it of no count; libmpg123's length after `mpg123_scan` is the samples
-//! written.
+//! or was moved, or cut before `finish` — holds the frame as reserved.
+//! libmpg123 skips it as a tag frame, and FFmpeg as junk before the first
+//! two frames alike, which its original bit keeps it from being one of —
+//! the original and copyright bits being the only ones FFmpeg compares
+//! that change neither the decoding nor the side information's length:
+//! both read back the frames written, no more and no fewer, of a file
+//! read by its path, over a pipe or fed. A reader that knows no `Info`
+//! frame decodes it as one frame of silence. Its time is theirs to
+//! estimate: libmpg123 states the samples written after `mpg123_scan` or
+//! decoding to the end, and before, guesses by the file's size where it
+//! knows the file's size and states no length where it does not, as over
+//! a pipe; FFmpeg states it by the bit rate, and its fast seek places a
+//! time by the file's size.
 //!
 //! A sink that cannot seek ([`Sink::Unseekable`]) is owed no patch
 //! either, so no Xing frame is written at all — a frame no patch would
@@ -943,7 +951,8 @@ impl Writer {
     let reserved = match (opens && self.reserves, header.bit_rate_index()) {
       (false, _) => None,
       (true, 0) => XingFrame::free(header, free_len),
-      (true, _) => XingFrame::header_for(header, self.bit_rate).and_then(XingFrame::reserve),
+      (true, _) => XingFrame::header_for(header, self.bit_rate)
+        .and_then(|xing| XingFrame::reserve(xing, header)),
     };
     if let Some(xing) = reserved.as_ref().or(self.xing.as_ref()) {
       let bytes = (xing.len() as u64)

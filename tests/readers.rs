@@ -708,8 +708,9 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
 /// reserved frame is a frame of silence.** A layer III stream of silent
 /// frames, its Xing frame as reserved — what a stream cut short before
 /// its patch holds: symphonia's demuxer takes the reserved frame, an
-/// `Info` frame that states its own bytes alone, for the tag frame it
-/// is, and hands out the frames written, no more and no fewer, each of
+/// `Info` frame of no count whose header's original bit is set against
+/// the first frame's, for the tag frame it is, and hands out the frames
+/// written, no more and no fewer, each of
 /// which its decoder decodes as silence. And the reserved frame, handed
 /// to the decoder as a reader that knows no Xing frame would hand it, is
 /// a frame of silence like them: its side information is of zeros.
@@ -728,9 +729,14 @@ fn r6_a_stream_never_patched_decodes_as_the_frames_written() {
   let made: Vec<Vec<u8>> = (0..20).map(|_| silent(first)).collect();
   let (mut writer, _) = mpegoat::Writer::open(&Options::new(Layer::III)).unwrap();
   let reserved = writer.frame(&made[0]).unwrap().reserved().to_vec();
+  for frame in &made[1..] {
+    writer.frame(frame).unwrap();
+  }
+  let finished = writer.finish();
+  let patch = finished.patch().expect("a patch").bytes();
   assert_eq!(reserved.len(), 417);
-  assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x00]);
-  assert_eq!(reserved, support::reserved(&reserved));
+  assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x04]);
+  assert_eq!(reserved, support::reserved(patch, &made[0]));
 
   // A stream of the reserved frame as it stands before the patch, and
   // the silent frames after it: what a stream cut short would hold.
