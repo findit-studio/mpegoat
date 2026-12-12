@@ -303,17 +303,23 @@ pub enum Uncarried {
   /// no sample. The name lends MPEG audio's probe little: a score of 1 at
   /// least, or 24 beside an ID3v2 tag of more than half the bytes. Where
   /// the score is 25, no other format's probe was seen to reach it; the
-  /// writer does not model the others', and reports every stream FFmpeg
-  /// picks at the file's end, as FFmpeg itself warns of it (`detected
-  /// only with low score`). Of an ID3v2 tag of 1 MiB or more, which is
+  /// writer does not model the others'. It reports every file FFmpeg's
+  /// probe is unsure of, as FFmpeg itself warns of it (`detected only with
+  /// low score`). It may also report one FFmpeg is sure of: of a chain
+  /// from a later frame past 200 frames, above; or of a seventh frame
+  /// whose third run alike its header lies past the end of the bytes of
+  /// an earlier round of the probe's — FFmpeg reads 2048 bytes, then twice
+  /// as many, and so on — which FFmpeg takes at that round, of seven
+  /// frames, the seventh read in part, where the writer reads it whole.
+  /// Of an ID3v2 tag of 1 MiB or more, which is
   /// all the probe reads, MPEG audio's scores 48, by the tag, and FFmpeg
   /// takes it at once; of one within 16 bytes short of 1 MiB, it scores
   /// it 24. mpg123 reads no format's probe, and decodes every frame of
   /// such a stream as of a longer one. A file of no byte reports nothing.
   LowProbeScore {
     /// The frames FFmpeg's probe chains from where the audio starts, the
-    /// Xing frame among them, within the 1 MiB it reads: fewer than seven
-    /// but for one whose seventh lies past it.
+    /// Xing frame among them, each read whole, within the 1 MiB it reads:
+    /// fewer than seven but for one whose seventh lies past it.
     chained: u64,
   },
   /// The file, to FFmpeg: one its demuxer opens no stream of, and reads
@@ -788,9 +794,8 @@ impl fmt::Display for Uncarried {
       Self::LowProbeScore { chained } => write!(
         f,
         "the file, to FFmpeg's probe: {chained} frames chained from where the audio starts, \
-         fewer than the seven within 1 MiB it takes MPEG audio by at once, and so, but for a later \
-         chain past 200 frames, picked at its \
-         end, by a score of 25 at most, against every other format's"
+         each read whole, fewer than the seven within 1 MiB it is sure of MPEG audio by, so that \
+         FFmpeg may take it for another format"
       ),
       Self::ShortStream { frames } => write!(
         f,

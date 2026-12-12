@@ -1402,7 +1402,9 @@ impl Writer {
     // by a score of 48. Otherwise it picks at the file's end, by a score
     // of 25 at most, against every other format's — but where a chain from
     // a later frame runs past 200 frames, which scores 50, and is not
-    // counted here: reported too.
+    // counted here; or where an earlier round of the probe's bytes ends
+    // within the seventh frame before its third run alike its header,
+    // where FFmpeg takes the seven frames it read: reported too.
     let xing = patch.as_ref().map(|patch| &patch.frame);
     let tail = id3v1.map(|tag| [tag[0], tag[1], tag[2]]);
     let chained = probe.chained(head_len, xing, first, tail);

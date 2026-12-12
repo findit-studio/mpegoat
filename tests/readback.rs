@@ -4426,9 +4426,12 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// there and two of which do not — read through libavformat's
 /// API as an application reads a stream, by its name of `.mp3` or `.mp2`,
 /// by a name of no extension, and over a pipe: the report names the probe
-/// unsure ([`Uncarried::LowProbeScore`]) of exactly the files FFmpeg's
-/// probe is unsure of in any of the three, the frames chained being those
-/// a model of FFmpeg's probe finds ([`probe_report`]). Every file FFmpeg
+/// unsure ([`Uncarried::LowProbeScore`]) of every file FFmpeg's probe is
+/// unsure of in any of the three, the frames chained being those a model
+/// of FFmpeg's probe finds of whole frames ([`probe_report`]); and here of
+/// no other, for no stream here holds its seventh frame's third run alike
+/// its header past the end of an earlier round of the probe's bytes,
+/// which FFmpeg takes at that round, and the writer reports. Every file FFmpeg
 /// takes for another format, or opens no stream of, or decodes otherwise
 /// than the samples written, is reported: unsure, or of no two frames
 /// alike ([`Uncarried::ShortStream`]). Every file reported neither way
