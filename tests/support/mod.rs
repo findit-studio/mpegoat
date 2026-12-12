@@ -1118,6 +1118,7 @@ impl Corpus {
         read["length"][0].as_i64().expect("a length"),
         read["length"][1].as_i64().expect("a length"),
       ),
+      vbr: read["vbr"].as_i64().expect("a kind of bit rate"),
       frames: mpg123_frames_of(&read["frames"]),
     };
     Mpg123Streams {
@@ -1450,6 +1451,10 @@ pub struct Mpg123Stream {
   /// The length `mpg123_length64` states once the format is known (-1
   /// where it never is), and once decoding ended.
   pub length: (i64, i64),
+  /// The kind of bit rate `mpg123_info2` states once decoding ended
+  /// (`vbr`): `MPG123_CBR` 0, `MPG123_VBR` 1, `MPG123_ABR` 2; -1 where it
+  /// states none.
+  pub vbr: i64,
   /// The frames decoded, as [`Corpus::mpg123_frames`] states them.
   pub frames: Vec<Mpg123Frame>,
 }

@@ -3946,7 +3946,8 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// decoding. So it does read as a stream — by its path, over a pipe, and
 /// fed — stating, before it decodes, no length over a pipe, where it
 /// stands fed, and by its path a guess by the file's size (printed, not
-/// held); and it warns of nothing it does not of the frames written
+/// held), and the kind of bit rate it states of those frames
+/// (`mpg123_info2`'s `vbr`); and it warns of nothing it does not of the frames written
 /// whole, but of the stray byte before the ID3v1 tag. Over a pipe it
 /// fails on free format, as of the frames written whole. FFmpeg decodes
 /// the same samples as of those frames, of the file named with its
@@ -4270,6 +4271,11 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
           "{what}, {how}"
         );
         assert_eq!(read.length.1, samples, "{what}, {how}");
+        // And states the kind of bit rate it does of the frames written
+        // whole, of no tag frame — a constant one — as an `Info` frame
+        // has it; a `Xing` frame has it state a variable one, whatever
+        // the frames.
+        assert_eq!(read.vbr, whole.vbr, "{what}, {how}");
       }
       if !free {
         assert!(

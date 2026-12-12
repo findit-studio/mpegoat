@@ -69,11 +69,13 @@
  *   {"path": read, "pipe": read, "feed": read}
  *
  * each read being {"open": n, "end": n, "pcm": n, "length": [known, end],
- * "frames": [...]}: what opening answered; the code decoding ended on —
- * `MPG123_DONE` (-12) at the track's end, `MPG123_NEED_MORE` (-10) where
- * the feed is spent; the bytes of audio; `mpg123_length64` once the
- * format is known (`MPG123_NEW_FORMAT`, or -1 where it never is) and once
- * decoding ended; and the frames, as `frames` above. */
+ * "vbr": n, "frames": [...]}: what opening answered; the code decoding
+ * ended on — `MPG123_DONE` (-12) at the track's end, `MPG123_NEED_MORE`
+ * (-10) where the feed is spent; the bytes of audio; `mpg123_length64`
+ * once the format is known (`MPG123_NEW_FORMAT`, or -1 where it never is)
+ * and once decoding ended; the kind of bit rate `mpg123_info2` states
+ * once decoding ended (`vbr`: `MPG123_CBR` 0, `MPG123_VBR` 1, `MPG123_ABR`
+ * 2), or -1 where it states none; and the frames, as `frames` above. */
 #include <mpg123.h>
 #include <signal.h>
 #include <stdint.h>
@@ -268,8 +270,10 @@ static void streamed(const char *path, const char *how) {
     }
     break;
   }
-  printf("],\"end\":%d,\"pcm\":%zu,\"length\":[%lld,%lld]}", end, pcm, known,
-         (long long)(opened == MPG123_OK ? mpg123_length64(mh) : MPG123_ERR));
+  struct mpg123_frameinfo2 state;
+  int vbr = opened == MPG123_OK && mpg123_info2(mh, &state) == MPG123_OK ? (int)state.vbr : -1;
+  printf("],\"end\":%d,\"pcm\":%zu,\"length\":[%lld,%lld],\"vbr\":%d}", end, pcm, known,
+         (long long)(opened == MPG123_OK ? mpg123_length64(mh) : MPG123_ERR), vbr);
   mpg123_close(mh);
   mpg123_delete(mh);
   if (fed)

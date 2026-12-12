@@ -944,6 +944,21 @@ impl XingFrame {
   /// over a pipe, or fed (`parse.c` 231–232) — and FFmpeg for the file's
   /// size where it seeks fast (`mp3_seek`, `mp3dec.c` 562–590).
   ///
+  /// It is signed `Info`, not `Xing`, though the stream may prove of a
+  /// variable bit rate: libmpg123 takes a `Xing` frame for a variable bit
+  /// rate (`parse.c` 182) and hands that over (`mpg123_info2`'s `vbr`,
+  /// `MPG123_VBR`) whatever the frames, where of an `Info` frame, as of no
+  /// tag frame, it states a constant one (`MPG123_CBR`, `frame.c` 528) —
+  /// what it states of the frames written whole (law B21). Otherwise the
+  /// two read alike: libmpg123's samples, lengths and seeks, by its path,
+  /// over a pipe and fed; FFmpeg's samples, duration and seeks, default
+  /// and fast; symphonia's packets, counts and seeks. FFmpeg takes an
+  /// `Info` tag for a constant bit rate (`mp3dec.c` 183) even where it
+  /// then refuses it for want of a count (350), and so, of a stream never
+  /// patched, its fast seek does not warn that it scales the target by the
+  /// file's size ("Using scaling to seek VBR MP3; may be imprecise.", 582):
+  /// it seeks the same either way, the warning a log line only.
+  ///
   /// Of the bits FFmpeg compares — the channel mode, the copyright, the
   /// original and the emphasis bits — the copyright and the original bits
   /// alone change neither how the frame is decoded nor how long its side
