@@ -357,14 +357,22 @@ fn m1_the_writer_allocates_nothing() {
             .map(|patch| (patch.offset(), fold(patch.offset(), patch.bytes())));
           // Nothing to report but a sink that cannot seek, the version
           // 2.3 tag that unsynchronisation changed, and what a reader is
-          // known to drop of every such tag: the chapters, to mpg123, and
-          // the ID3v1 tag beside ID3v2 text, to FFmpeg.
+          // known to drop of every such stream: the chapters, to mpg123,
+          // the ID3v1 tag beside ID3v2 text, to FFmpeg, and the count of
+          // frames, to FFmpeg over a pipe.
           let misread = matches!(version, Id3v2Version::V3) && unsynchronisation;
-          let dropped = [Uncarried::Id3v2ChaptersUnread, Uncarried::Id3v1Unread];
+          let dropped = |line: &Uncarried| {
+            matches!(
+              line,
+              Uncarried::Id3v2ChaptersUnread
+                | Uncarried::Id3v1Unread
+                | Uncarried::FrameCountUnheeded { by_path: false, .. }
+            )
+          };
           let report = finished.report().uncarried();
           assert!(report.contains(&Uncarried::Id3v1Unread), "{report:?}");
           assert_eq!(
-            report.iter().all(|line| dropped.contains(line)),
+            report.iter().all(dropped),
             sink_kind == Sink::Seekable && !misread,
             "{report:?}"
           );

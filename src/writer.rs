@@ -262,7 +262,9 @@ impl<'a> Options<'a> {
   /// frame counts, and where they are over a sixteenth of the count — a
   /// stream of fewer than 1984 bytes — it drops the count of frames: it
   /// states the duration by the bit rate, and leaves the padding in.
-  /// `finish` reports such a stream ([`Uncarried::FrameCountUnheeded`]).
+  /// `finish` reports such a stream as dropped by the file's path
+  /// ([`Uncarried::FrameCountUnheeded`]); over a pipe FFmpeg drops the
+  /// count of every stream, the tag or none.
   #[must_use]
   pub const fn with_id3v1(mut self, tag: Id3v1<'a>) -> Self {
     self.id3v1 = Some(tag);
@@ -1323,12 +1325,13 @@ impl Writer {
           }
         }
         // Counted, and taken for a concatenated file's count by FFmpeg:
-        // named.
-        if id3v1.is_some() && concatenated_to_ffmpeg(bytes, ID3V1_LEN as u64) {
-          report.push(Uncarried::FrameCountUnheeded {
-            bytes: bytes as u32,
-          });
-        }
+        // over a pipe, of every stream — it knows no size, and takes it
+        // for the largest — and by the file's path where the ID3v1 tag is
+        // over a sixteenth of the count. Named.
+        report.push(Uncarried::FrameCountUnheeded {
+          bytes: bytes as u32,
+          by_path: id3v1.is_some() && concatenated_to_ffmpeg(bytes, ID3V1_LEN as u64),
+        });
         // Written, and to FFmpeg and symphonia as good as not: named all
         // the same.
         if let Some(gapless) = gapless

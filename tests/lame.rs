@@ -23,7 +23,7 @@ use mpegoat::{
   Encoder, FrameHeader, FrameRefusal, Gain, Gapless, Id3v1, Id3v2Version, Layer, Options,
   ReplayGain, Sink, Uncarried, Writer,
 };
-use support::{ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, crc16, write};
+use support::{ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, beside_count, crc16, write};
 
 /// The `lame` CLI, and a directory for what it makes.
 struct Lame {
@@ -324,7 +324,7 @@ fn e1_lames_own_xing_frame_field_by_field() {
       writer.set_replay_gain(replay_gain);
     });
     assert!(
-      finished.report().is_empty(),
+      beside_count(&finished).is_empty(),
       "{what}: {:?}",
       finished.report()
     );
@@ -428,7 +428,7 @@ fn e1_lames_own_xing_frame_field_by_field() {
   assert_eq!((ours.frames[0].len(), &own.id), (216, b"Xing"));
   assert_eq!(own.frames as usize, theirs.frames.len());
   assert_eq!(own.music_crc, crc16(&made));
-  assert!(written[216..] == made[..] && finished.report().is_empty());
+  assert!(written[216..] == made[..] && beside_count(&finished).is_empty());
 
   // LAME's `-p`, a CRC after every header: its tag frame holds the tag
   // where it is without one, and is refused as LAME's own; its audio
@@ -539,7 +539,7 @@ fn e2_lames_own_id3v1_tag_byte_for_byte() {
     assert_eq!(finished.tail(), tail, "{what}");
     assert_eq!(&written[written.len() - 128..], tail, "{what}");
     assert_eq!(
-      finished.report().is_empty(),
+      beside_count(&finished).is_empty(),
       what != "cut",
       "{what}: {:?}",
       finished.report()
@@ -715,10 +715,7 @@ fn e4_lames_free_format_frames_are_carried() {
     writer.set_gapless(gapless)
   });
   let unprobed = Uncarried::LowProbeScore { chained: 0 };
-  assert_eq!(
-    finished.report().uncarried(),
-    [Uncarried::FreeFormat, unprobed]
-  );
+  assert_eq!(beside_count(&finished), [Uncarried::FreeFormat, unprobed]);
   let ours = Parsed::read(&written);
   let own = ours.xing().expect("a Xing frame");
   let own_frame = ours.frames[0];
@@ -748,7 +745,7 @@ fn e4_lames_free_format_frames_are_carried() {
   });
   assert!(raw == audio.concat());
   assert_eq!(
-    finished.report().uncarried(),
+    beside_count(&finished),
     [
       Uncarried::FrameCount,
       Uncarried::SeekTable,
@@ -962,7 +959,7 @@ fn e6_libmpg123_finds_the_spacing_or_the_report_says_it_does_not() {
       let trim = if finished.patch().is_some() { 529 } else { 0 };
       let whole = (frames.len() * 1152 - trim) * channels * 2;
       let decoded = corpus.mpg123_decoded(&corpus.put("e6.mp3", &stream));
-      let unsynced = finished.report().uncarried().contains(&Uncarried::Unsynced);
+      let unsynced = beside_count(&finished).contains(&Uncarried::Unsynced);
       if unsynced {
         assert!(decoded.pcm < whole, "{what}: {decoded:?} of {whole}");
       } else {
@@ -1052,7 +1049,7 @@ fn e7_a_header_across_the_first_two_frames_is_reported() {
   let heard = |frames: &[Vec<u8>], sink: Sink| {
     let options = Options::new(Layer::III).with_sink(sink);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-    let unsynced = finished.report().uncarried().contains(&Uncarried::Unsynced);
+    let unsynced = beside_count(&finished).contains(&Uncarried::Unsynced);
     let file = corpus.put("e7.mp3", &stream);
     let audio = support::mpg123_audio(&corpus.mpg123_frames(&file));
     (unsynced, corpus.mpg123_decoded(&file), audio)
@@ -1277,7 +1274,7 @@ fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
       })
       .collect();
     assert_eq!(
-      finished.report().uncarried().contains(&Uncarried::Unsynced),
+      beside_count(&finished).contains(&Uncarried::Unsynced),
       reported,
       "{what}: {:?}",
       finished.report()
@@ -1466,7 +1463,7 @@ fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
       let audio: Vec<u8> = frames.concat();
       assert!(stream.ends_with(&audio), "{what}");
       assert_eq!(
-        finished.report().uncarried().contains(&Uncarried::Unsynced),
+        beside_count(&finished).contains(&Uncarried::Unsynced),
         cut,
         "{what}: {:?}",
         finished.report()

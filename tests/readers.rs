@@ -16,7 +16,9 @@ use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v1Field, Id3v2,
   Id3v2Version, Layer, Options, Picture, PictureType, Place, TextFrame, Uncarried, Version,
 };
-use support::{Corpus, Parsed, SOURCES, filled, header, silent, symphonia_seek, write};
+use support::{
+  Corpus, Parsed, SOURCES, beside_count, filled, header, silent, symphonia_seek, write,
+};
 use symphonia::core::{
   codecs::{
     CodecParameters,
@@ -248,7 +250,7 @@ fn r2_the_tags_crc_is_the_one_a_reader_checks() {
       let (stream, finished) = write(&options, made.iter().map(Vec::as_slice), |writer| {
         writer.set_gapless(gapless)
       });
-      (stream, *finished.report())
+      (stream, beside_count(&finished))
     };
     let what = format!("{version:?} {mode:?}");
 
@@ -309,7 +311,7 @@ fn r2_the_tags_crc_is_the_one_a_reader_checks() {
           "{what}: the reader's gate"
         );
         assert_eq!(
-          report.uncarried(),
+          report,
           [Uncarried::GaplessUnheeded {
             delay: 1000,
             padding: 2000
@@ -531,7 +533,7 @@ fn r4_an_independent_reader_reads_back_the_tag() {
         // chapter of any other.
         expected.push(Uncarried::Id3v2ChaptersUnread);
       }
-      assert_eq!(finished.report().uncarried(), expected, "{what}");
+      assert_eq!(beside_count(&finished), expected, "{what}");
 
       let read = id3::Tag::read_from2(Cursor::new(&stream))
         .unwrap_or_else(|error| panic!("{what}: the id3 crate does not read the tag: {error}"));
@@ -646,7 +648,7 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
       .with_genre(17),
   );
   assert_eq!(
-    finished.report().uncarried(),
+    beside_count(&finished),
     [
       Uncarried::Id3v1Misread {
         field: Id3v1Field::Title
@@ -665,7 +667,7 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
 
   // No track: the comment has thirty bytes, and the genre is unknown.
   let (tag, finished) = read(Id3v1::new().with_comment("thirty bytes of a comment here"));
-  assert!(finished.report().is_empty());
+  assert!(beside_count(&finished).is_empty());
   assert_eq!(tag.comment, "thirty bytes of a comment here");
   assert_eq!((tag.track, tag.genre_id), (None, 0xFF));
   assert_eq!((tag.title.as_str(), tag.year.as_str()), ("", ""));
@@ -683,7 +685,7 @@ fn r5_an_independent_reader_reads_back_the_id3v1_tag() {
   assert_eq!(tag.year, "2026");
   assert_eq!(tag.comment, "twenty-nine bytes, with a no");
   assert_eq!(
-    finished.report().uncarried(),
+    beside_count(&finished),
     [
       Uncarried::Id3v1Cut {
         field: Id3v1Field::Title
@@ -829,7 +831,7 @@ fn r7_an_independent_reader_seeks_to_the_frame_asked_for() {
       options = options.with_id3v2(Id3v2::new().with_pictures(&pictures));
     }
     let (stream, finished) = write(&options, made.iter().map(Vec::as_slice), |_| {});
-    assert!(finished.report().is_empty());
+    assert!(beside_count(&finished).is_empty());
     let parsed = Parsed::read(&stream);
     let toc = parsed.xing().expect("a Xing frame").toc;
     let mut landings = Vec::new();

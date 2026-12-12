@@ -82,8 +82,18 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
 
   let finished = writer.finish();
   // All carried, but the ID3v1 title, which FFmpeg reads none of beside
-  // the ID3v2 one.
-  assert_eq!(finished.report().uncarried(), [Uncarried::Id3v1Unread]);
+  // the ID3v2 one, and the count of frames, which FFmpeg drops over a
+  // pipe: the Xing frame's 417 bytes and 25 frames' more.
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::Id3v1Unread,
+      Uncarried::FrameCountUnheeded {
+        bytes: 26 * 417,
+        by_path: false
+      }
+    ]
+  );
   assert_eq!(finished.tail().len(), 128);
   assert_eq!(&finished.tail()[..5], b"TAGW1");
   stream.extend_from_slice(finished.tail());
@@ -328,7 +338,8 @@ fn ffmpeg_toc(xing_len: usize, frames: &[Vec<u8>]) -> [u8; 100] {
 /// What `finish` reports of a delay and padding stated beside an encoder
 /// readers heed, of a stream of `frames` frames and `samples` samples with
 /// a Xing frame, written as the file `stream`: past the stream, or of a
-/// padding below the decoder's delay; how FFmpeg's probe takes the file
+/// padding below the decoder's delay; the count, which FFmpeg drops over
+/// a pipe; how FFmpeg's probe takes the file
 /// ([`probe_report`]); and where FFmpeg opens the stream ([`opening`]);
 /// and the delay and padding the Xing frame holds.
 fn finish_report(
@@ -353,6 +364,12 @@ fn finish_report(
   } else {
     (vec![], gapless)
   };
+  // The count, which FFmpeg drops over a pipe: of the stream, which is
+  // the Xing frame and the frames, with no tag.
+  report.push(Uncarried::FrameCountUnheeded {
+    bytes: stream.len() as u32,
+    by_path: false,
+  });
   report.extend(probe_report(stream));
   report.extend(opening(frames));
   (report, written)
@@ -597,12 +614,20 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     padding: 1000,
   };
 
-  // Everything has its place: nothing to report.
+  // Everything has its place: nothing to report but the count, which
+  // FFmpeg drops over a pipe — of the Xing frame and ten frames, 417
+  // bytes each.
   let options = Options::new(Layer::III).with_encoder(lame).with_id3v2(tag);
   let (writer, _) = Writer::open(&options).unwrap();
   assert!(writer.report().is_empty());
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
-  assert!(finished.report().is_empty());
+  assert_eq!(
+    finished.report().uncarried(),
+    [Uncarried::FrameCountUnheeded {
+      bytes: 11 * 417,
+      by_path: false
+    }]
+  );
   let xing = Parsed::read(&stream).xing().unwrap();
   assert_eq!(&xing.encoder, b"LAME3.100");
   // The gain's name, its originator — determined automatically — its
@@ -786,12 +811,22 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
       (xing.delay, xing.padding),
       (written.delay() as u32, written.padding() as u32)
     );
-    *finished.report()
+    // First, the count, which FFmpeg drops over a pipe: of the Xing frame
+    // and ten frames, 417 bytes each. Then the rest.
+    let report = finished.report().uncarried();
+    assert_eq!(
+      report.first(),
+      Some(&Uncarried::FrameCountUnheeded {
+        bytes: 11 * 417,
+        by_path: false
+      })
+    );
+    report[1..].to_vec()
   };
 
   // The default: no encoder named.
   let report = finish(&Options::new(Layer::III), Some(gapless));
-  assert_eq!(report.uncarried(), [unheeded]);
+  assert_eq!(report, [unheeded]);
   assert_eq!(
     unheeded.to_string(),
     "the encoder delay of 576 samples and padding of 1000, to FFmpeg and symphonia: written, \
@@ -821,7 +856,7 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
         assert!(report.is_empty(), "{what}: {report:?}");
       } else {
         assert_eq!(
-          report.uncarried(),
+          report,
           [Uncarried::GaplessUnheeded {
             delay: gapless.delay(),
             padding: gapless.padding()
@@ -955,13 +990,17 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
 }
 
 /// **W9 — a stream so short that FFmpeg takes the ID3v1 tag after it for
-/// more stream is reported at `finish`.** FFmpeg measures the file from
-/// after the Xing frame's header, and where that is more than the frame
-/// counts by over a sixteenth of the count, it drops the count of frames
-/// as a concatenated file's (F10 holds FFmpeg to that). Before an ID3v1
-/// tag, the measure is the count and 124 bytes more: a count of 1983
-/// bytes is named, and one of 1984 is not; nor is either without the
-/// tag, nor a stream of no Xing frame, which has no count to drop.
+/// more stream is reported at `finish`, and every stream's count over a
+/// pipe.** FFmpeg measures the file from after the Xing frame's header,
+/// and where that is more than the frame counts by over a sixteenth of
+/// the count, it drops the count of frames as a concatenated file's (F10
+/// holds FFmpeg to that). Before an ID3v1 tag, the measure by the file's
+/// path is the count and 124 bytes more: a count of 1983 bytes is named
+/// as dropped by the path, and one of 1984 is not; nor is either without
+/// the tag. Over a pipe FFmpeg measures the largest size there is, and
+/// drops every count (B22 holds FFmpeg to that): each stream of a Xing
+/// frame is named as dropped over a pipe; a stream of no Xing frame,
+/// which has no count to drop, is not.
 #[test]
 fn w9_a_count_ffmpeg_will_drop_is_reported() {
   let at = |bit_rate, padding, seed| {
@@ -1001,18 +1040,36 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
       // to be sure of (W15).
       let probed = (frames.len() < 6).then_some(Uncarried::LowProbeScore { chained: 4 });
       assert_eq!(probed, probe_report(&stream));
-      let named = (named && tag).then_some(Uncarried::FrameCountUnheeded { bytes });
+      let named = Uncarried::FrameCountUnheeded {
+        bytes,
+        by_path: named && tag,
+      };
       assert_eq!(
         finished.report().uncarried(),
-        named.into_iter().chain(probed).collect::<Vec<_>>(),
+        [named].into_iter().chain(probed).collect::<Vec<_>>(),
         "{bytes} bytes, tag: {tag}"
       );
     }
   }
   assert_eq!(
-    Uncarried::FrameCountUnheeded { bytes: 1983 }.to_string(),
-    "the count of frames, and the padding with it, to FFmpeg: written, and dropped, as the \
-     ID3v1 tag after a stream of 1983 bytes makes the file a concatenated one to FFmpeg"
+    Uncarried::FrameCountUnheeded {
+      bytes: 1983,
+      by_path: true
+    }
+    .to_string(),
+    "the count of frames, and the padding with it, to FFmpeg over a pipe and by the file's path: \
+     written, and dropped, as the ID3v1 tag after a stream of 1983 bytes makes the file a \
+     concatenated one to FFmpeg"
+  );
+  assert_eq!(
+    Uncarried::FrameCountUnheeded {
+      bytes: 1984,
+      by_path: false
+    }
+    .to_string(),
+    "the count of frames, and the padding with it, to FFmpeg over a pipe: written, and dropped, \
+     as FFmpeg takes a stream of 1984 bytes it cannot ask the size of for a concatenated file, \
+     and states no duration"
   );
 
   // No Xing frame: no count to drop, but what a sink that cannot seek
@@ -1295,6 +1352,12 @@ fn w12_a_free_format_stream_is_taken_whole() {
   let padded_first: Vec<Vec<u8>> = (0..12)
     .map(|index| free_frame(joint, 1306, index % 3 == 0, index))
     .collect();
+  // The count, which FFmpeg drops over a pipe: of the stream, which is
+  // the Xing frame and the frames, with no tag.
+  let count = |stream: &[u8]| Uncarried::FrameCountUnheeded {
+    bytes: stream.len() as u32,
+    by_path: false,
+  };
   for frames in [&frames, &padded_first] {
     let (stream, finished) = write(
       &Options::new(Layer::III),
@@ -1305,6 +1368,7 @@ fn w12_a_free_format_stream_is_taken_whole() {
       finished.report().uncarried(),
       [
         Uncarried::FreeFormat,
+        count(&stream),
         Uncarried::LowProbeScore { chained: 0 },
         Uncarried::ShortStream { frames: 12 }
       ]
@@ -1430,7 +1494,7 @@ fn w12_a_free_format_stream_is_taken_whole() {
     );
     assert_eq!(
       finished.report().uncarried(),
-      [Uncarried::FreeFormat, unprobed, short(4)]
+      [Uncarried::FreeFormat, count(&stream), unprobed, short(4)]
     );
     assert_eq!(Parsed::read(&stream).frames[0].len(), unpadded);
   }
@@ -1661,9 +1725,28 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
   let plain = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
   let flipped =
     |header: FrameHeader, bits: u32| FrameHeader::from_bits(header.bits() ^ bits).unwrap();
+  // The report, but for the count, which FFmpeg drops over a pipe, of
+  // every stream with a Xing frame: held to that here, and set aside.
   let report = |options: &Options<'_>, frames: &[Vec<u8>]| {
     let (_, finished) = write(options, frames.iter().map(Vec::as_slice), |_| {});
-    finished.report().uncarried().to_vec()
+    let lines = finished.report().uncarried();
+    let is_count = |line: &&Uncarried| matches!(line, Uncarried::FrameCountUnheeded { .. });
+    let count = finished.patch().map(|patch| {
+      let audio: usize = frames.iter().map(Vec::len).sum();
+      Uncarried::FrameCountUnheeded {
+        bytes: (patch.bytes().len() + audio) as u32,
+        by_path: false,
+      }
+    });
+    assert_eq!(
+      lines.iter().filter(is_count).copied().collect::<Vec<_>>(),
+      Vec::from_iter(count)
+    );
+    lines
+      .iter()
+      .filter(|line| !is_count(line))
+      .copied()
+      .collect::<Vec<_>>()
   };
   let seekable = Options::new(Layer::III);
 

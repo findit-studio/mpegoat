@@ -22,8 +22,8 @@ use mpegoat::{
 };
 use serde_json::Value;
 use support::{
-  ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, SOURCES, Source, Xing, crc16, header, silent,
-  write,
+  ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, SOURCES, Source, Xing, beside_count, crc16,
+  header, silent, write,
 };
 
 /// A number FFprobe prints, as a number or as a string of one.
@@ -68,7 +68,7 @@ fn rewrite_reported(reference: &Parsed<'_>, options: &Options<'_>) -> (Vec<u8>, 
   let (stream, finished) = write(options, reference.audio().iter().copied(), |writer| {
     writer.set_gapless(gapless)
   });
-  (stream, finished.report().uncarried().to_vec())
+  (stream, beside_count(&finished))
 }
 
 /// **F1 — FFmpeg's demuxer reads back the frames, the duration and the
@@ -785,7 +785,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       // Named by the writer, and misread by FFmpeg — and skipped by
       // mpg123 (B6).
       assert_eq!(
-        finished.report().uncarried(),
+        beside_count(&finished),
         [Uncarried::Id3v2Unsynchronised, Uncarried::Id3v2Skipped],
         "{what}"
       );
@@ -798,7 +798,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     }
     // libmpg123 hands over no chapter.
     assert_eq!(
-      finished.report().uncarried(),
+      beside_count(&finished),
       [Uncarried::Id3v2ChaptersUnread],
       "{what}"
     );
@@ -889,7 +889,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       writer.set_gapless(gapless)
     });
     assert_eq!(
-      finished.report().uncarried(),
+      beside_count(&finished),
       [Uncarried::Id3v2Skipped],
       "padding {padding}"
     );
@@ -1079,7 +1079,7 @@ fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
     });
     assert!(finished.patch().is_none());
     assert_eq!(
-      finished.report().uncarried(),
+      beside_count(&finished),
       [
         Uncarried::Id3v1Unread,
         Uncarried::FrameCount,
@@ -1143,7 +1143,7 @@ fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
     let (ours, finished) = write(&options, reference.frames.iter().copied(), |_| {});
     assert!(ours == theirs, "{rate} Hz: not FFmpeg's stream");
     assert_eq!(
-      finished.report().uncarried(),
+      beside_count(&finished),
       [Uncarried::Id3v2, Uncarried::Id3v1]
     );
     assert_eq!(finished.frames(), reference.frames.len() as u64);
@@ -1188,7 +1188,7 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
     |_| {},
   );
   assert!(ours == frames.concat());
-  assert!(finished.report().is_empty());
+  assert!(beside_count(&finished).is_empty());
   assert_eq!(finished.samples(), 200 * 384);
   let path = corpus.put("ours.mp1", &ours);
   let probed = corpus.probe(&["-count_packets", "-show_streams"], &path);
@@ -1241,7 +1241,10 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
       });
       let ours = corpus.put("ours.mp3", &stream);
       let decoded = corpus.decode(&ours).len() as u64;
-      (decoded / (source.channels as u64 * 2), *finished.report())
+      (
+        decoded / (source.channels as u64 * 2),
+        beside_count(&finished),
+      )
     };
 
     for name in [&b"LAME3.100"[..], b"Lavf", b"Lavf lame", b"Lavc62.11"] {
@@ -1265,7 +1268,7 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
         let (samples, report) = heard(encoder, Some(gapless));
         assert_eq!(samples, coded, "{what}, {gapless:?}: nothing trimmed");
         assert_eq!(
-          report.uncarried(),
+          report,
           [Uncarried::GaplessUnheeded {
             delay: gapless.delay(),
             padding: gapless.padding()
@@ -1286,10 +1289,11 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
 /// FFmpeg does.** Three frames of silence, 1983 bytes with the Xing
 /// frame, and the same with a byte of padding more, 1984: each with
 /// LAME's string, a delay of 576 and a padding of 1000, and with an
-/// ID3v1 tag and without. FFmpeg warns of a concatenated file exactly
-/// where the report names the count ([`Uncarried::FrameCountUnheeded`]):
-/// there it takes the delay, and decodes what the count would have cut
-/// off; elsewhere it takes both.
+/// ID3v1 tag and without. Read by the file's path, FFmpeg warns of a
+/// concatenated file exactly where the report names the count as dropped
+/// by the path ([`Uncarried::FrameCountUnheeded`]): there it takes the
+/// delay, and decodes what the count would have cut off; elsewhere it
+/// takes both. Every one the report names as dropped over a pipe.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f10_ffmpeg_drops_the_count_where_the_report_says() {
@@ -1325,7 +1329,21 @@ fn f10_ffmpeg_drops_the_count_where_the_report_says() {
       let named = finished
         .report()
         .uncarried()
-        .contains(&Uncarried::FrameCountUnheeded { bytes });
+        .contains(&Uncarried::FrameCountUnheeded {
+          bytes,
+          by_path: true,
+        });
+      assert!(
+        named
+          || finished
+            .report()
+            .uncarried()
+            .contains(&Uncarried::FrameCountUnheeded {
+              bytes,
+              by_path: false
+            }),
+        "{what}"
+      );
       assert_eq!(warned, named, "{what}");
       assert_eq!(named, tag && bytes == 1983, "{what}");
       let samples = corpus.decode(&file).len() / (2 * 2);

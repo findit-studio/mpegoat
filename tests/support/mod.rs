@@ -92,6 +92,30 @@ pub fn filled(header: FrameHeader, seed: u64) -> Vec<u8> {
   frame
 }
 
+/// The lines of `finished`'s report but the count of frames FFmpeg drops
+/// over a pipe, which the report names of every stream it filled a Xing
+/// frame in (W9, B22): held here to that — one line, of the bytes from
+/// the Xing frame to the tail, not dropped by the file's path — and set
+/// aside.
+pub fn beside_count(finished: &Finished) -> Vec<Uncarried> {
+  let lines = finished.report().uncarried();
+  let is_count = |line: &&Uncarried| matches!(line, Uncarried::FrameCountUnheeded { .. });
+  let count = finished.patch().map(|patch| Uncarried::FrameCountUnheeded {
+    bytes: (finished.len() - patch.offset() - finished.tail().len() as u64) as u32,
+    by_path: false,
+  });
+  assert_eq!(
+    lines.iter().filter(is_count).copied().collect::<Vec<_>>(),
+    Vec::from_iter(count),
+    "{lines:?}"
+  );
+  lines
+    .iter()
+    .filter(|line| !is_count(line))
+    .copied()
+    .collect()
+}
+
 /// The stream a writer makes of `frames`, as a file would hold it: the
 /// head, each frame's yield, the tail, and the patch written at its
 /// offset. `settle` runs once the frames are in, before `finish`.
