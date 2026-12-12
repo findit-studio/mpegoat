@@ -1112,7 +1112,10 @@ impl Seek for Tearing {
 /// reservation's after. A sink that takes the rest whole, interrupted,
 /// a few bytes a write, is finished. One that takes it whole and then
 /// fails the seek back, the tail or the flush answers that fault, with no
-/// account of the stream either: it may hold the patch undelivered.
+/// account of the stream either: it may hold the patch undelivered. Under
+/// Miri it takes four counts of bytes — none, one, within the frame count
+/// and all but one — in two ways: five bytes a write, interrupted, ending
+/// in an error, and seven a write, ending in a write of nothing.
 #[test]
 fn a10_a_patch_taken_in_part_is_told_of_as_torn() {
   let text = [TextFrame::new(FrameId::TIT2, "A10")];
@@ -1142,26 +1145,40 @@ fn a10_a_patch_taken_in_part_is_told_of_as_torn() {
 
   // The tag's place in the frame: after the header and side information.
   let tag = 4 + 32;
-  for keep in [
-    0,
-    1,
-    2,
-    3,
-    tag - 1,
-    tag + 2,
-    tag + 6,
-    tag + 10,
-    tag + 60,
-    tag + 130,
-    tag + 150,
-    rest - 1,
-  ] {
-    for (most, interrupts, zero) in [
+  // Under Miri, of the bytes taken: none, one, within the frame count and
+  // all but one; and two ways of writing them, which between them take
+  // the loop through an error, an interrupted write and a write of
+  // nothing.
+  let keeps: &[usize] = if cfg!(miri) {
+    &[0, 1, tag + 10, rest - 1]
+  } else {
+    &[
+      0,
+      1,
+      2,
+      3,
+      tag - 1,
+      tag + 2,
+      tag + 6,
+      tag + 10,
+      tag + 60,
+      tag + 130,
+      tag + 150,
+      rest - 1,
+    ]
+  };
+  let ways: &[(usize, bool, bool)] = if cfg!(miri) {
+    &[(5, true, false), (7, false, true)]
+  } else {
+    &[
       (usize::MAX, false, false),
       (5, true, false),
       (7, false, true),
       (usize::MAX, true, true),
-    ] {
+    ]
+  };
+  for &keep in keeps {
+    for &(most, interrupts, zero) in ways {
       let what = format!("{keep} of {rest}, {most} a write, interrupted {interrupts}, zero {zero}");
       let error = finish(Tearing {
         keep: Some(keep),
