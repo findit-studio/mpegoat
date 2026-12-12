@@ -44,12 +44,36 @@
  * time FFmpeg hands over with it, in samples (`pts`), its samples, the
  * first sample of REFERENCE's decoded audio at which the frame's audio —
  * every sample of every channel, as the decoder's floats — stands whole
- * (`found`, -1 where nowhere), and at how many samples it does. */
+ * (`found`, -1 where nowhere), and at how many samples it does.
+ *
+ * `avformat-tags --read path|pipe FILE...` reads each file as an
+ * application reads a stream: by its path, the name it is opened by —
+ * so by its extension, where it has one — or over a pipe a child writes
+ * the file into (`pipe:N`), where FFmpeg knows no name and no length.
+ * It probes the input as `avformat_open_input` does
+ * (`av_probe_input_buffer2`, on an input of its own); then opens it
+ * afresh, finds its stream's parameters and decodes its first stream
+ * whole. For each file, one line of JSON:
+ *
+ *   {"score": n, "probed": [bytes], "open": n, "format": [bytes],
+ *    "duration": n, "frames": [[samples, digest], ...]}
+ *
+ * `score` is what the probe answered: the score of the format it picked,
+ * or an error below zero where it picked none; `probed` that format's
+ * name. `open` is what `avformat_open_input` answered, and `format` the
+ * name of the format it opened; `duration` the stream's duration as
+ * FFmpeg hands it over, in samples, -1 where it states none; and of each
+ * frame decoded, its samples of each channel and the 64-bit FNV-1a of
+ * their bytes, the decoder's floats, the channels interleaved. */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/replaygain.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static void bytes(const unsigned char *p, size_t n) {
   putchar('[');
@@ -95,8 +119,10 @@ static int opened(const char *path, int flags, AVFormatContext **f, AVCodecConte
   return 1;
 }
 
-/* A frame's samples, the channels interleaved, into `out` from `at`,
- * grown as needed: the count after them. */
+/* A frame's samples as floats, the channels interleaved, into `out` from
+ * `at`, grown as needed: the count after them. Layer III's decoder gives
+ * floats, planar or not; layer I's and II's 16-bit samples, which are
+ * taken to floats of a 32768th each. */
 static size_t interleaved(const AVFrame *fr, float **out, size_t *room, size_t at) {
   int channels = fr->ch_layout.nb_channels;
   size_t need = at + (size_t)fr->nb_samples * channels;
@@ -104,11 +130,25 @@ static size_t interleaved(const AVFrame *fr, float **out, size_t *room, size_t a
     *room = need * 2;
     *out = realloc(*out, *room * sizeof **out);
   }
+  int planar = av_sample_fmt_is_planar(fr->format);
   for (int i = 0; i < fr->nb_samples; ++i)
-    for (int ch = 0; ch < channels; ++ch)
-      (*out)[at + (size_t)i * channels + ch] =
-          fr->format == AV_SAMPLE_FMT_FLTP ? ((const float *)fr->extended_data[ch])[i]
-                                           : ((const float *)fr->extended_data[0])[i * channels + ch];
+    for (int ch = 0; ch < channels; ++ch) {
+      const uint8_t *plane = fr->extended_data[planar ? ch : 0];
+      size_t n = planar ? (size_t)i : (size_t)i * channels + ch;
+      float sample;
+      switch (av_get_packed_sample_fmt(fr->format)) {
+      case AV_SAMPLE_FMT_S16:
+        sample = ((const int16_t *)plane)[n] / 32768.0f;
+        break;
+      case AV_SAMPLE_FMT_FLT:
+        sample = ((const float *)plane)[n];
+        break;
+      default:
+        fprintf(stderr, "a sample format of no case: %d\n", fr->format);
+        exit(2);
+      }
+      (*out)[at + (size_t)i * channels + ch] = sample;
+    }
   return need;
 }
 
@@ -171,10 +211,129 @@ static int sought(int fast, long long target, const char *path, const char *refe
   return 1;
 }
 
+/* The read end of a pipe a child writes `path` into, its name `pipe:N`
+ * in `url`: -1 where there is none. */
+static int piped(const char *path, pid_t *child, char *url, size_t room) {
+  int fd[2];
+  if (pipe(fd))
+    return -1;
+  *child = fork();
+  if (*child < 0)
+    return -1;
+  if (*child == 0) {
+    close(fd[0]);
+    FILE *f = fopen(path, "rb");
+    unsigned char b[4096];
+    size_t n;
+    while (f && (n = fread(b, 1, sizeof b, f)) > 0)
+      if (write(fd[1], b, n) < 0)
+        break;
+    _exit(0);
+  }
+  close(fd[1]);
+  snprintf(url, room, "pipe:%d", fd[0]);
+  return fd[0];
+}
+
+static void reaped(int fd, pid_t child) {
+  if (fd >= 0)
+    close(fd);
+  if (child > 0) {
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+  }
+}
+
+/* `--read`, as above: `path` by its path where `pipe` is 0. */
+static void read_as_stream(const char *path, int pipe) {
+  char url[32];
+  pid_t child = -1;
+  int fd = -1;
+  const char *name = path;
+  if (pipe) {
+    fd = piped(path, &child, url, sizeof url);
+    name = url;
+  }
+  /* The probe, on an input of its own. */
+  AVIOContext *pb = NULL;
+  const AVInputFormat *fmt = NULL;
+  int score = avio_open(&pb, name, AVIO_FLAG_READ);
+  if (score >= 0)
+    score = av_probe_input_buffer2(pb, &fmt, name, NULL, 0, 0);
+  avio_closep(&pb);
+  reaped(fd, child);
+  printf("{\"score\":%d,\"probed\":", score);
+  string(fmt ? fmt->name : "");
+
+  /* The input opened afresh, and decoded whole. */
+  if (pipe) {
+    fd = piped(path, &child, url, sizeof url);
+    name = url;
+  }
+  AVFormatContext *f = avformat_alloc_context();
+  AVCodecContext *c = NULL;
+  AVPacket *pkt = av_packet_alloc();
+  AVFrame *fr = av_frame_alloc();
+  int ret = avformat_open_input(&f, name, NULL, NULL);
+  long long duration = -1;
+  int decoded = 0, listed = 0;
+  float *got = NULL;
+  size_t room = 0;
+  printf(",\"open\":%d,\"format\":", ret);
+  string(ret >= 0 ? f->iformat->name : "");
+  if (ret >= 0 && avformat_find_stream_info(f, NULL) >= 0 && f->nb_streams > 0) {
+    AVStream *st = f->streams[0];
+    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    c = codec ? avcodec_alloc_context3(codec) : NULL;
+    if (c && avcodec_parameters_to_context(c, st->codecpar) >= 0 && avcodec_open2(c, codec, NULL) >= 0) {
+      if (st->duration != AV_NOPTS_VALUE && c->sample_rate > 0)
+        duration = av_rescale_q(st->duration, st->time_base, (AVRational){1, c->sample_rate});
+      printf(",\"duration\":%lld,\"frames\":[", duration);
+      listed = 1;
+      int more = 1;
+      while (more) {
+        more = av_read_frame(f, pkt) >= 0;
+        if (more && pkt->stream_index != 0) {
+          av_packet_unref(pkt);
+          continue;
+        }
+        if (avcodec_send_packet(c, more ? pkt : NULL) >= 0)
+          while (avcodec_receive_frame(c, fr) >= 0) {
+            size_t len = interleaved(fr, &got, &room, 0);
+            const unsigned char *b = (const unsigned char *)got;
+            uint64_t digest = 0xcbf29ce484222325ULL;
+            for (size_t i = 0; i < len * sizeof *got; ++i)
+              digest = (digest ^ b[i]) * 0x100000001b3ULL;
+            printf(decoded++ ? ",[%d,%llu]" : "[%d,%llu]", fr->nb_samples,
+                   (unsigned long long)digest);
+          }
+        if (more)
+          av_packet_unref(pkt);
+      }
+      printf("]}\n");
+    }
+  }
+  if (!listed)
+    printf(",\"duration\":-1,\"frames\":[]}\n");
+  fflush(stdout);
+  free(got);
+  av_frame_free(&fr);
+  av_packet_free(&pkt);
+  avcodec_free_context(&c);
+  avformat_close_input(&f);
+  reaped(fd, child);
+}
+
 int main(int argc, char **argv) {
   av_log_set_level(AV_LOG_QUIET);
   if (argc == 6 && !strcmp(argv[1], "--seek"))
     return sought(!strcmp(argv[2], "fast"), atoll(argv[3]), argv[4], argv[5]) ? 0 : 1;
+  if (argc >= 3 && !strcmp(argv[1], "--read")) {
+    int pipe = !strcmp(argv[2], "pipe");
+    for (int a = 3; a < argc; ++a)
+      read_as_stream(argv[a], pipe);
+    return 0;
+  }
   for (int a = 1; a < argc; ++a) {
     AVFormatContext *f = NULL;
     int ret = avformat_open_input(&f, argv[a], NULL, NULL);

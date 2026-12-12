@@ -1169,6 +1169,70 @@ impl Corpus {
     }
   }
 
+  /// Each of `files` read as an application reads a stream through
+  /// libavformat's API (`avformat-tags --read`): by its path, the name it
+  /// is opened by, or `over_pipe`, where FFmpeg knows no name and no
+  /// length — probed as `avformat_open_input` probes, then opened afresh
+  /// and its first stream decoded whole.
+  ///
+  /// # Panics
+  ///
+  /// Where `avformat-tags` is not installed: a law that asks for it never
+  /// passes without running.
+  pub fn avformat_read(&self, files: &[PathBuf], over_pipe: bool) -> Vec<AvRead> {
+    let output = Command::new("avformat-tags")
+      .current_dir(self.dir.path())
+      .args(["--read", if over_pipe { "pipe" } else { "path" }])
+      .args(files)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| {
+        panic!("this law requires avformat-tags (ci/tools.sh), and it does not run: {error}")
+      });
+    assert!(
+      output.status.success(),
+      "avformat-tags --read fails: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let name = |value: &serde_json::Value| {
+      let bytes: Vec<u8> = value
+        .as_array()
+        .expect("a name")
+        .iter()
+        .map(|byte| byte.as_u64().expect("a byte") as u8)
+        .collect();
+      String::from_utf8(bytes).expect("a name")
+    };
+    let read: Vec<AvRead> = output
+      .stdout
+      .split(|&byte| byte == b'\n')
+      .filter(|line| !line.is_empty())
+      .map(|line| {
+        let read: serde_json::Value = serde_json::from_slice(line).expect("JSON");
+        AvRead {
+          score: read["score"].as_i64().expect("a score"),
+          probed: name(&read["probed"]),
+          opened: read["open"].as_i64().expect("a code"),
+          format: name(&read["format"]),
+          duration: read["duration"].as_i64().expect("a duration"),
+          frames: read["frames"]
+            .as_array()
+            .expect("the frames")
+            .iter()
+            .map(|frame| {
+              (
+                frame[0].as_u64().expect("a count"),
+                frame[1].as_u64().expect("a digest"),
+              )
+            })
+            .collect(),
+        }
+      })
+      .collect();
+    assert_eq!(read.len(), files.len(), "a line of each file");
+    read
+  }
+
   /// What libavformat's API hands an application of `file` once
   /// `avformat_open_input` has opened it — the reader the report calls
   /// FFmpeg — as `avformat-tags` reads it (`ci/avformat-tags.c`, built by
@@ -1402,6 +1466,43 @@ pub struct Mpg123Streams {
   pub feed: Mpg123Stream,
   /// What the library printed reading it the three ways.
   pub warnings: String,
+}
+
+/// A file read through libavformat's API as a stream
+/// ([`Corpus::avformat_read`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvRead {
+  /// What the probe answered: the score of the format it picked, or an
+  /// error below zero where it picked none.
+  pub score: i64,
+  /// The format the probe picked, or none.
+  pub probed: String,
+  /// What `avformat_open_input` answered: 0, or an error below it.
+  pub opened: i64,
+  /// The format it opened.
+  pub format: String,
+  /// The stream's duration as FFmpeg hands it over, in samples; -1 where
+  /// it states none.
+  pub duration: i64,
+  /// Of each frame decoded, its samples of each channel and the 64-bit
+  /// FNV-1a of their bytes, the decoder's floats, the channels
+  /// interleaved.
+  pub frames: Vec<(u64, u64)>,
+}
+
+impl AvRead {
+  /// The samples of each channel decoded.
+  pub fn samples(&self) -> u64 {
+    self.frames.iter().map(|&(samples, _)| samples).sum()
+  }
+
+  /// Whether FFmpeg was sure the file is MPEG audio: its probe picked
+  /// MPEG audio's format by a score above 25, which it asks a format to
+  /// pass before a file's end (`AVPROBE_SCORE_RETRY`,
+  /// `libavformat/avformat.h` 459 in FFmpeg 9.0.1).
+  pub fn sure(&self) -> bool {
+    self.score > 25 && self.probed == "mp3"
+  }
 }
 
 /// Where FFmpeg lands seeking a file ([`Corpus::avformat_seek`]).
