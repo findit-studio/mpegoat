@@ -68,15 +68,16 @@
 //!
 //! # What a fault of `finish` leaves
 //!
-//! Over a sink that seeks, `finish` asks where the sink stands, seeks to
-//! the patch's place, writes the patch's first byte, asks where the sink
-//! stands again, writes the rest of the patch, seeks back to where the
-//! frames end, writes the tail, and flushes; over a sink that does not,
-//! it writes the tail and flushes. A write the sink fails took none of
-//! that write's bytes, as `Write::write` promises, so the adapter counts
-//! the bytes of the patch it took. What a sink took it may still hold
-//! undelivered — a `BufWriter` holds what it takes until it is flushed or
-//! seeks — and a fault in delivering it may leave any part of it out: of
+//! Over a sink that seeks and owes a patch, of a Xing frame reserved,
+//! `finish` asks where the sink stands, seeks to the patch's place, writes
+//! the patch's first byte, asks where the sink stands again, writes the
+//! rest of the patch, seeks back to where the frames end, writes the tail,
+//! and flushes; over a sink that does not seek, or owes no patch, it writes
+//! the tail where the sink stands and flushes. A write the sink fails took
+//! none of that write's bytes, as `Write::write` promises, so the adapter
+//! counts the bytes of the patch it took. What a sink took it may still
+//! hold undelivered — a `BufWriter` holds what it takes until it is flushed
+//! or seeks — and a fault in delivering it may leave any part of it out: of
 //! every fault, the file ends where the sink stopped delivering, or
 //! sooner. Beyond that, by the fault [`FinishError`] carries:
 //!
@@ -90,7 +91,7 @@
 //! | the sink's error writing the rest of the patch, of none of it taken (`Stage::Patch`) | the same: the Xing frame as reserved, no tail | handed back |
 //! | torn: the sink took some of the rest, not all, and failed ([`SinkFault::is_torn`]) | the Xing frame part patch, part reservation, no tail: a file to throw away | none ([`FinishError::may_be_torn`]) |
 //! | the sink's error seeking back after taking the patch whole (`Stage::Patch`), writing the tail (`Stage::Tail`) or flushing (`Stage::Flush`) | the patch taken, but not known to be delivered — a sink that holds it may have delivered part, and the frame be torn — and the tail missing, partial or undelivered: a file to throw away | none ([`FinishError::may_be_torn`]) |
-//! | of a sink that does not seek, the sink's error writing the tail or flushing | the frames and the tail as far as the sink delivered them | handed back |
+//! | of a sink that does not seek, or owes no patch, the sink's error writing the tail or flushing | the frames and the tail as far as the sink delivered them | handed back |
 //!
 //! No reader's account of a torn frame is to be trusted, and the adapter
 //! works out nothing of which bytes of it landed: a file of which
