@@ -1,0 +1,2200 @@
+//! The laws of the writer itself: what a stream's bytes are, what a
+//! refusal leaves behind, and what the Xing frame states — held against
+//! models written out here, with no reader and no CLI.
+
+mod support;
+
+use mpegoat::{
+  ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head, HeaderRefusal,
+  Id3v1, Id3v2, Layer, Options, Picture, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
+};
+use proptest::prelude::*;
+use support::{Parsed, crc16, filled, header, probe_report, silent, write};
+
+/// **W1 — a stream is the head, the reserved frame, the frames and the
+/// tail, in that order; and the patch is the reserved frame's bytes, at
+/// its place.** With both tags: the head's runs are the ID3v2 tag; the
+/// first frame's turn yields the reserved frame — an `Info` frame of no
+/// count, of the stream, its original bit set against the first frame's
+/// — and then the frame, every other turn the frame alone;
+/// each frame yielded is the caller's own slice, not a copy; the tail is
+/// the ID3v1 tag; the patch is as long as what was reserved and lies at
+/// the head's length; and the lengths the writer states along the way
+/// are the bytes yielded so far.
+#[test]
+fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
+  let text = [TextFrame::new(FrameId::TIT2, "W1")];
+  let options = Options::new(Layer::III)
+    .with_id3v2(Id3v2::new().with_text(&text))
+    .with_id3v1(Id3v1::new().with_title("W1"));
+  let first = header(
+    Version::Mpeg1,
+    Layer::III,
+    9,
+    0,
+    false,
+    ChannelMode::JointStereo,
+  );
+  let frames: Vec<Vec<u8>> = (0..25).map(|index| filled(first, index)).collect();
+
+  let (mut writer, mut head) = Writer::open(&options).unwrap();
+  assert!(writer.is_empty() || !head.is_empty());
+  let mut stream = Vec::new();
+  while let Some(run) = head.next() {
+    stream.extend_from_slice(run);
+  }
+  // The tag's header, the frame's and its two bytes, and the padding.
+  assert_eq!(stream.len(), 10 + 10 + 3 + 10);
+  assert_eq!(writer.len(), stream.len() as u64);
+  assert_eq!(
+    (writer.frames(), writer.samples(), writer.header()),
+    (0, 0, None)
+  );
+
+  let mut reserved = Vec::new();
+  for (index, frame) in frames.iter().enumerate() {
+    let yielded = writer.frame(frame).unwrap();
+    assert!(
+      core::ptr::eq(yielded.frame(), &frame[..]),
+      "the frame is the caller's own"
+    );
+    assert_eq!(yielded.slices(), [yielded.reserved(), yielded.frame()]);
+    if index == 0 {
+      reserved = yielded.reserved().to_vec();
+      // 128 kbit/s at 44.1 kHz: 417 bytes, the stream's version and
+      // sample rate, stereo, marked original against the first frame,
+      // and an `Info` tag in zeros.
+      assert_eq!(reserved.len(), 417);
+      assert_eq!(reserved[..4], [0xFF, 0xFB, 0x90, 0x04]);
+    } else {
+      assert!(
+        yielded.reserved().is_empty(),
+        "frame {index} reserves nothing"
+      );
+    }
+    stream.extend_from_slice(yielded.reserved());
+    stream.extend_from_slice(yielded.frame());
+    assert_eq!(writer.len(), stream.len() as u64);
+    assert_eq!(writer.frames(), index as u64 + 1);
+    assert_eq!(writer.samples(), (index as u64 + 1) * 1152);
+    assert_eq!(writer.header(), Some(first));
+  }
+
+  let finished = writer.finish();
+  // All carried, but the ID3v1 title, which FFmpeg reads none of beside
+  // the ID3v2 one, and the count of frames, which FFmpeg drops over a
+  // pipe: the Xing frame's 417 bytes and 25 frames' more.
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::Id3v1Unread,
+      Uncarried::FrameCountUnheeded {
+        bytes: 26 * 417,
+        by_path: false
+      }
+    ]
+  );
+  assert_eq!(finished.tail().len(), 128);
+  assert_eq!(&finished.tail()[..5], b"TAGW1");
+  stream.extend_from_slice(finished.tail());
+  assert_eq!(finished.len(), stream.len() as u64);
+  assert!(!finished.is_empty());
+  assert_eq!((finished.frames(), finished.samples()), (25, 25 * 1152));
+  assert_eq!(finished.header(), Some(first));
+
+  let patch = finished.patch().expect("a patch");
+  assert_eq!(patch.offset(), 33);
+  assert_eq!(patch.bytes().len(), reserved.len());
+  // The patch is the frame whole: its header the Xing frame's own.
+  assert_eq!(patch.bytes()[..4], [0xFF, 0xFB, 0x90, 0x00]);
+  assert_eq!(reserved, support::reserved(patch.bytes(), &frames[0]));
+  let at = patch.offset() as usize;
+  assert_eq!(stream[at..at + reserved.len()], reserved[..]);
+  stream[at..at + reserved.len()].copy_from_slice(patch.bytes());
+
+  let parsed = Parsed::read(&stream);
+  assert_eq!(parsed.id3v2.len(), 33);
+  assert_eq!(parsed.frames.len(), 26);
+  assert!(
+    parsed
+      .audio()
+      .iter()
+      .zip(&frames)
+      .all(|(read, made)| **read == **made)
+  );
+  assert_eq!(parsed.id3v1, Some(finished.tail()));
+}
+
+/// A stream's kind: what every frame of it shares.
+#[derive(Debug, Clone, Copy)]
+struct Kind {
+  version: Version,
+  sample_rate: u32,
+  mono: bool,
+}
+
+impl Kind {
+  /// A frame of the stream, by a seed: its bit rate, its padding and,
+  /// with two channels, its mode.
+  fn frame(self, seed: u64) -> Vec<u8> {
+    let mode = match (self.mono, seed / 30 % 3) {
+      (true, _) => ChannelMode::Mono,
+      (false, 0) => ChannelMode::Stereo,
+      (false, 1) => ChannelMode::JointStereo,
+      (false, _) => ChannelMode::DualChannel,
+    };
+    let rate = 1 + (seed % 14) as u32;
+    let padding = seed / 14 % 2 == 1;
+    filled(
+      header(
+        self.version,
+        Layer::III,
+        rate,
+        self.sample_rate,
+        padding,
+        mode,
+      ),
+      seed,
+    )
+  }
+}
+
+fn kind() -> impl Strategy<Value = Kind> {
+  (
+    prop_oneof![
+      Just(Version::Mpeg1),
+      Just(Version::Mpeg2),
+      Just(Version::Mpeg25)
+    ],
+    0u32..3,
+    any::<bool>(),
+  )
+    .prop_map(|(version, sample_rate, mono)| Kind {
+      version,
+      sample_rate,
+      mono,
+    })
+}
+
+/// What a stream is handed: a frame of it, or something it refuses.
+#[derive(Debug, Clone)]
+enum Offer {
+  /// A frame of the stream.
+  Frame(u64),
+  /// Fewer than four bytes.
+  Short(usize),
+  /// Four bytes that are no header.
+  NoHeader([u8; 4]),
+  /// A frame of layer II.
+  OtherLayer,
+  /// A free format header alone: of four bytes, too short for a stream's
+  /// first free format frame, and of free format in a stream of stated
+  /// bit rates.
+  FreeFormat,
+  /// A frame cut by a byte, or with a byte more.
+  OtherLength(u64, bool),
+  /// A frame of another sample rate.
+  OtherRate(u64),
+  /// A frame of the other channel count.
+  OtherChannels(u64),
+}
+
+fn offer() -> impl Strategy<Value = Offer> {
+  prop_oneof![
+    12 => any::<u64>().prop_map(Offer::Frame),
+    1 => (0usize..4).prop_map(Offer::Short),
+    1 => prop_oneof![
+      Just([0xFF, 0x1B, 0x90, 0x00]),
+      Just([0xFF, 0xEB, 0x90, 0x00]),
+      Just([0xFF, 0xF9, 0x90, 0x00]),
+      Just([0xFF, 0xFB, 0xF0, 0x00]),
+      Just([0xFF, 0xFB, 0x9C, 0x00]),
+      Just([0x49, 0x44, 0x33, 0x04]),
+    ]
+    .prop_map(Offer::NoHeader),
+    1 => Just(Offer::OtherLayer),
+    1 => Just(Offer::FreeFormat),
+    1 => (any::<u64>(), any::<bool>()).prop_map(|(seed, long)| Offer::OtherLength(seed, long)),
+    1 => any::<u64>().prop_map(Offer::OtherRate),
+    1 => any::<u64>().prop_map(Offer::OtherChannels),
+  ]
+}
+
+impl Offer {
+  /// The bytes handed in, and the refusal they should meet — `None` for a
+  /// frame that is taken. A whole frame is of another stream only once
+  /// the stream has a first frame, and differs from it in version, sample
+  /// rate or channel count — so a frame of another rate may open a
+  /// stream, and the frames after it are then the ones refused.
+  fn make(&self, kind: Kind, opened: Option<FrameHeader>) -> (Vec<u8>, Option<FrameRefusal>) {
+    let whole = |frame: Vec<u8>| {
+      let offered = FrameHeader::parse(frame[..4].try_into().unwrap()).unwrap();
+      let refusal = opened
+        .filter(|first| {
+          (first.version(), first.sample_rate(), first.channels())
+            != (offered.version(), offered.sample_rate(), offered.channels())
+        })
+        .map(|first| FrameRefusal::Stream { first, offered });
+      (frame, refusal)
+    };
+    match *self {
+      Self::Frame(seed) => whole(kind.frame(seed)),
+      Self::Short(len) => (vec![0xFF; len], Some(FrameRefusal::Truncated { len })),
+      Self::NoHeader(bytes) => {
+        let refusal = FrameHeader::parse(bytes).expect_err("no header");
+        (bytes.to_vec(), Some(FrameRefusal::Header(refusal)))
+      }
+      Self::OtherLayer => {
+        let frame = silent(header(
+          kind.version,
+          Layer::II,
+          8,
+          kind.sample_rate,
+          false,
+          ChannelMode::Stereo,
+        ));
+        let refusal = FrameRefusal::Layer {
+          declared: Layer::III,
+          offered: Layer::II,
+        };
+        (frame, Some(refusal))
+      }
+      Self::FreeFormat => {
+        let bits = kind.frame(1)[..4]
+          .try_into()
+          .map(u32::from_be_bytes)
+          .unwrap()
+          & !0xF000;
+        let refusal = match opened {
+          Some(_) => FrameRefusal::FreeFormat,
+          None => FrameRefusal::Truncated { len: 4 },
+        };
+        (bits.to_be_bytes().to_vec(), Some(refusal))
+      }
+      Self::OtherLength(seed, long) => {
+        let mut frame = kind.frame(seed);
+        let expected = frame.len() as u64;
+        if long {
+          frame.push(0);
+        } else {
+          frame.pop();
+        }
+        let refusal = FrameRefusal::Length {
+          expected,
+          offered: frame.len(),
+        };
+        (frame, Some(refusal))
+      }
+      Self::OtherRate(seed) => whole(
+        Kind {
+          sample_rate: (kind.sample_rate + 1) % 3,
+          ..kind
+        }
+        .frame(seed),
+      ),
+      Self::OtherChannels(seed) => whole(
+        Kind {
+          mono: !kind.mono,
+          ..kind
+        }
+        .frame(seed),
+      ),
+    }
+  }
+}
+
+/// FFmpeg's table of contents, as its muxer makes it: `mp3_xing_add_frame`
+/// and `mp3_update_xing` (`mp3enc.c` 292–316, 416–423), line for line.
+fn ffmpeg_toc(xing_len: usize, frames: &[Vec<u8>]) -> [u8; 100] {
+  const XING_NUM_BAGS: usize = 400;
+  let mut bag = [0u64; XING_NUM_BAGS];
+  let (mut want, mut seen, mut pos) = (1u64, 0u64, 0usize);
+  let mut size = xing_len as u64;
+  for frame in frames {
+    seen += 1;
+    size += frame.len() as u64;
+    if want == seen {
+      bag[pos] = size;
+      pos += 1;
+      if pos == XING_NUM_BAGS {
+        for i in (1..XING_NUM_BAGS).step_by(2) {
+          bag[i >> 1] = bag[i];
+        }
+        want *= 2;
+        pos = XING_NUM_BAGS / 2;
+      }
+      seen = 0;
+    }
+  }
+  let mut toc = [0u8; 100];
+  for (i, entry) in toc.iter_mut().enumerate().skip(1) {
+    let j = i * pos / 100;
+    let seek_point = 256 * bag[j] / size;
+    *entry = seek_point.min(255) as u8;
+  }
+  toc
+}
+
+/// What `finish` reports of a delay and padding stated beside an encoder
+/// readers heed, of a stream of `frames` frames and `samples` samples with
+/// a Xing frame, written as the file `stream`: past the stream, or of a
+/// padding below the decoder's delay; the count, which FFmpeg drops over
+/// a pipe; how FFmpeg's probe takes the file
+/// ([`probe_report`]); and where FFmpeg opens the stream ([`opening`]);
+/// and the delay and padding the Xing frame holds.
+fn finish_report(
+  gapless: Gapless,
+  frames: &[Vec<u8>],
+  samples: u64,
+  stream: &[u8],
+) -> (Vec<Uncarried>, Gapless) {
+  let (delay, padding) = (gapless.delay(), gapless.padding());
+  let (mut report, written) = if delay as u64 + padding as u64 > samples {
+    let past = Uncarried::GaplessPastStream {
+      delay,
+      padding,
+      samples,
+    };
+    (vec![past], Gapless::NONE)
+  } else if (1..529).contains(&padding) {
+    (
+      vec![Uncarried::PaddingBelowDecoderDelay { padding }],
+      gapless,
+    )
+  } else {
+    (vec![], gapless)
+  };
+  // The count, which FFmpeg drops over a pipe: of the stream, which is
+  // the Xing frame and the frames, with no tag.
+  report.push(Uncarried::FrameCountUnheeded {
+    bytes: stream.len() as u32,
+    by_path: false,
+  });
+  report.extend(probe_report(stream));
+  report.extend(opening(frames));
+  (report, written)
+}
+
+/// What the report says of where FFmpeg opens a stream of `frames` and
+/// no tag, written out here frame by frame (`mp3_read_header`,
+/// `libavformat/mp3dec.c` 414–436 in FFmpeg 9.0.1): at the first two
+/// consecutive frames alike but for the CRC bit, the bit rate, the
+/// padding, the private bit and the mode extension, the first of which
+/// starts within 64 KiB of the audio's start, the frames before them
+/// skipped; and where there are none, no stream, where the stream ends
+/// within the search — a header's four bytes of it read at each of the
+/// 65,536 places.
+fn opening(frames: &[Vec<u8>]) -> Option<Uncarried> {
+  let compared =
+    |frame: &[u8]| u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) & 0xFFFE_0CCF;
+  let mut at = 0;
+  for (index, pair) in frames.windows(2).enumerate() {
+    if at >= 65_536 {
+      return None;
+    }
+    if compared(&pair[0]) == compared(&pair[1]) {
+      return (index > 0).then_some(Uncarried::FramesSkipped {
+        frames: index as u64,
+      });
+    }
+    at += pair[0].len();
+  }
+  // The last place, 65,535, reads to the 65,539th byte.
+  let len: usize = frames.iter().map(Vec::len).sum();
+  (!frames.is_empty() && len < 65_535 + 4).then_some(Uncarried::ShortStream {
+    frames: frames.len() as u64,
+  })
+}
+
+/// Holds a stream's Xing frame to the frames it was written from.
+fn check_xing(stream: &[u8], frames: &[Vec<u8>], gapless: Gapless) -> Result<(), TestCaseError> {
+  let parsed = Parsed::read(stream);
+  let xing = parsed.xing().expect("a Xing frame");
+  let reserved = parsed.frames[0];
+  prop_assert_eq!(parsed.audio().len(), frames.len());
+  // `Info` where every frame is of the Xing frame's own bit rate.
+  let constant = frames.iter().all(|frame| frame[2] >> 4 == reserved[2] >> 4);
+  prop_assert_eq!(&xing.id, if constant { b"Info" } else { b"Xing" });
+  prop_assert_eq!(xing.flags, 0xF);
+  prop_assert_eq!(xing.frames as usize, frames.len());
+  let audio: usize = frames.iter().map(Vec::len).sum();
+  prop_assert_eq!(xing.bytes as usize, reserved.len() + audio);
+  prop_assert_eq!(xing.music_len, xing.bytes);
+  prop_assert_eq!(xing.music_crc, crc16(&frames.concat()));
+  prop_assert_eq!(xing.tag_crc, crc16(&reserved[..xing.at + 154]));
+  prop_assert_eq!(
+    (xing.delay, xing.padding),
+    (gapless.delay() as u32, gapless.padding() as u32)
+  );
+  prop_assert!(
+    xing.toc == ffmpeg_toc(reserved.len(), frames),
+    "the table of contents"
+  );
+  // Everything of the frame that is no field is zero: after the header,
+  // up to the tag, and from the tag's end.
+  prop_assert!(reserved[4..xing.at].iter().all(|&byte| byte == 0));
+  prop_assert!(reserved[xing.at + 156..].iter().all(|&byte| byte == 0));
+  Ok(())
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig {
+    cases: if cfg!(miri) { 2 } else { 128 },
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  /// **W2 — a refused frame leaves the stream as it was.** Into a stream
+  /// of any kind, frames are handed in among everything a writer refuses:
+  /// too few bytes for a header, bytes that are none, another layer's
+  /// frame, a free format one, a frame a byte short or a byte long, and a
+  /// frame of another sample rate or channel count. Each refusal is the
+  /// one its cause names, and after it the writer states the length, the
+  /// frames and the report it stated before; and the stream that comes of
+  /// it all is, byte for byte, the stream of the frames that were taken —
+  /// its Xing frame the one a stream of those frames alone states.
+  #[test]
+  fn w2_a_refused_frame_leaves_the_stream_as_it_was(
+    kind in kind(),
+    offers in proptest::collection::vec(offer(), 0..if cfg!(miri) { 40 } else { 200 }),
+    delay in 0u32..=4095,
+    padding in 0u32..=4095,
+  ) {
+    let options = Options::new(Layer::III).with_encoder(Encoder::LAVF);
+    let gapless = Gapless::new(delay, padding).unwrap();
+    let (mut writer, mut head) = Writer::open(&options).unwrap();
+    prop_assert!(head.next().is_none() && head.is_empty());
+    let mut stream = Vec::new();
+    let mut taken: Vec<Vec<u8>> = Vec::new();
+    for offered in &offers {
+      let (bytes, refusal) = offered.make(kind, writer.header());
+      let before = (writer.len(), writer.frames(), writer.samples(), writer.header(), *writer.report());
+      match (writer.frame(&bytes), refusal) {
+        (Ok(yielded), None) => {
+          prop_assert_eq!(yielded.reserved().is_empty(), !taken.is_empty());
+          stream.extend_from_slice(yielded.reserved());
+          stream.extend_from_slice(yielded.frame());
+          taken.push(bytes);
+        }
+        (Err(found), Some(expected)) => {
+          prop_assert_eq!(found, expected);
+          let after = (writer.len(), writer.frames(), writer.samples(), writer.header(), *writer.report());
+          prop_assert_eq!(after, before, "{:?} changed the writer", offered);
+        }
+        (result, expected) => {
+          prop_assert!(false, "{:?}: {:?}, where {:?} was due", offered, result.map(|_| ()), expected);
+        }
+      }
+      prop_assert_eq!(writer.len(), stream.len() as u64);
+    }
+    writer.set_gapless(gapless);
+    let finished = writer.finish();
+    prop_assert_eq!(finished.frames(), taken.len() as u64);
+    prop_assert!(finished.tail().is_empty());
+    let written = match finished.patch() {
+      Some(patch) => {
+        prop_assert!(!taken.is_empty());
+        prop_assert_eq!(patch.offset(), 0);
+        stream[..patch.bytes().len()].copy_from_slice(patch.bytes());
+        let (report, written) = finish_report(gapless, &taken, finished.samples(), &stream);
+        prop_assert_eq!(finished.report().uncarried(), &report[..]);
+        written
+      }
+      // A stream of no frame: nothing reserved, so nothing to patch.
+      None => {
+        prop_assert!(taken.is_empty() && stream.is_empty());
+        Gapless::NONE
+      }
+    };
+    prop_assert_eq!(finished.len(), stream.len() as u64);
+
+    // The same stream as the taken frames alone make.
+    let (alone, _) = write(&options, taken.iter().map(Vec::as_slice), |writer| {
+      writer.set_gapless(gapless)
+    });
+    prop_assert!(stream == alone, "the refusals left a mark");
+    if !taken.is_empty() {
+      check_xing(&stream, &taken, written)?;
+    }
+  }
+
+  /// **W3 — the Xing frame states the stream, however long: the counts,
+  /// the two CRCs, and FFmpeg's table of contents.** For a stream of any
+  /// kind and any frames — up to several times the bag's 400 counts, so
+  /// it is halved more than once — the frame count is the frames', the
+  /// byte count and the music length the frames' with the Xing frame's,
+  /// the music CRC the frames' and the tag CRC that of all before it, by
+  /// a CRC written out here; it is `Xing` where two frames differ in bit
+  /// rate and `Info` where none do; and its table of contents is, entry
+  /// for entry, the one FFmpeg's muxer makes, by its own two functions
+  /// ported here line for line.
+  #[test]
+  fn w3_the_xing_frame_states_the_stream(
+    kind in kind(),
+    seeds in proptest::collection::vec(any::<u64>(), 1..if cfg!(miri) { 60 } else { 2500 }),
+    constant in any::<bool>(),
+  ) {
+    let frames: Vec<Vec<u8>> = seeds
+      .iter()
+      // A constant bit rate: every frame of the first one's rate.
+      .map(|&seed| kind.frame(if constant { seed - seed % 14 + seeds[0] % 14 } else { seed }))
+      .collect();
+    let gapless = Gapless::new(576, 1105).unwrap();
+    // An encoder named, so the delay stated is one a reader heeds (W7).
+    let options = Options::new(Layer::III).with_encoder(Encoder::LAVF);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+      writer.set_gapless(gapless)
+    });
+    let spf = if kind.version == Version::Mpeg1 { 1152 } else { 576 };
+    prop_assert_eq!(finished.samples(), frames.len() as u64 * spf);
+    let (report, written) = finish_report(gapless, &frames, finished.samples(), &stream);
+    prop_assert_eq!(finished.report().uncarried(), &report[..]);
+    check_xing(&stream, &frames, written)?;
+  }
+}
+
+/// **W4 — a stream of a hundred thousand frames is written in the memory
+/// of one.** The writer and the head are of a fixed size, under 10 KiB
+/// together, whatever the stream's length; and a long stream's table of
+/// contents is still FFmpeg's, the bag halved eight times over.
+#[test]
+fn w4_a_long_stream_is_written_in_constant_memory() {
+  assert!(size_of::<Writer>() <= 9 * 1024, "{}", size_of::<Writer>());
+  assert!(size_of::<Head<'_>>() <= 1024, "{}", size_of::<Head<'_>>());
+  assert!(
+    size_of::<mpegoat::Finished>() <= 6 * 1024,
+    "{}",
+    size_of::<mpegoat::Finished>()
+  );
+
+  let kind = Kind {
+    version: Version::Mpeg2,
+    sample_rate: 2,
+    mono: true,
+  };
+  let count = if cfg!(miri) { 450 } else { 100_000 };
+  let frames: Vec<Vec<u8>> = (0..count).map(|index| kind.frame(index * 7 + 3)).collect();
+  let gapless = Gapless::NONE;
+  let (stream, finished) = write(
+    &Options::new(Layer::III),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
+  assert_eq!(finished.frames(), count);
+  check_xing(&stream, &frames, gapless).unwrap();
+  let toc = Parsed::read(&stream).xing().unwrap().toc;
+  assert_eq!(toc[0], 0);
+  assert!(
+    toc.windows(2).all(|pair| pair[0] <= pair[1]),
+    "the table never falls"
+  );
+  assert!(toc[99] >= 250);
+}
+
+/// **W5 — what the stream cannot carry is reported by name, and never
+/// written half.** A sink that cannot seek, a layer that holds no tag,
+/// and a stream of no frame each leave out what has no place — and the
+/// report says what, at open where the options settle it and at `finish`
+/// where the stream does.
+#[test]
+fn w5_what_a_stream_cannot_carry_is_reported() {
+  let text = [TextFrame::new(FrameId::TIT2, "W5")];
+  let tag = Id3v2::new().with_text(&text);
+  let lame = Encoder::new(b"LAME3.100").unwrap();
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let gain = ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap());
+  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
+  let settle = |writer: &mut Writer| {
+    writer.set_gapless(gapless);
+    writer.set_replay_gain(gain);
+  };
+  let lost = Uncarried::Gapless {
+    delay: 576,
+    padding: 1000,
+  };
+
+  // Everything has its place: nothing to report but the count, which
+  // FFmpeg drops over a pipe — of the Xing frame and ten frames, 417
+  // bytes each.
+  let options = Options::new(Layer::III).with_encoder(lame).with_id3v2(tag);
+  let (writer, _) = Writer::open(&options).unwrap();
+  assert!(writer.report().is_empty());
+  let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
+  assert_eq!(
+    finished.report().uncarried(),
+    [Uncarried::FrameCountUnheeded {
+      bytes: 11 * 417,
+      by_path: false
+    }]
+  );
+  let xing = Parsed::read(&stream).xing().unwrap();
+  assert_eq!(&xing.encoder, b"LAME3.100");
+  // The gain's name, its originator — determined automatically — its
+  // sign and its tenths of a decibel.
+  assert_eq!(xing.track_gain, (1 << 13) | (3 << 10) | (1 << 9) | 65);
+  assert_eq!(xing.album_gain, 0);
+
+  // A sink that cannot seek: known at open, but for what the caller
+  // states afterwards.
+  let unseekable = options.with_sink(Sink::Unseekable);
+  let (writer, _) = Writer::open(&unseekable).unwrap();
+  let at_open = [
+    Uncarried::FrameCount,
+    Uncarried::SeekTable,
+    Uncarried::AudioChecksum,
+    Uncarried::Encoder,
+  ];
+  assert_eq!(writer.report().uncarried(), at_open);
+  let (stream, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), settle);
+  assert_eq!(finished.report().uncarried()[..4], at_open);
+  assert_eq!(
+    finished.report().uncarried()[4..],
+    [lost, Uncarried::ReplayGain]
+  );
+  assert!(finished.patch().is_none());
+  let parsed = Parsed::read(&stream);
+  assert!(parsed.xing().is_none());
+  assert_eq!(parsed.frames.len(), 10);
+  assert_eq!(finished.len(), (parsed.id3v2.len() + 10 * 417) as u64);
+
+  // A stream of no frame: the tags, and no Xing frame to hold the rest
+  // — and the ID3v1 title, which FFmpeg reads none of beside the ID3v2
+  // one.
+  let with_tail = options.with_id3v1(Id3v1::new().with_title("W5"));
+  let (stream, finished) = write(&with_tail, [], settle);
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::Id3v1Unread,
+      Uncarried::Encoder,
+      lost,
+      Uncarried::ReplayGain,
+      Uncarried::LowProbeScore { chained: 0 },
+      Uncarried::ShortStream { frames: 0 }
+    ]
+  );
+  assert!(finished.patch().is_none());
+  assert_eq!((finished.frames(), finished.header()), (0, None));
+  assert_eq!(stream.len(), 33 + 128);
+  // No tag and no frame: no byte.
+  let (stream, finished) = write(&Options::new(Layer::III), [], |_| {});
+  assert!(stream.is_empty() && finished.is_empty() && finished.report().is_empty());
+
+  // Layers I and II: frames alone.
+  for layer in [Layer::I, Layer::II] {
+    let options = Options::new(layer)
+      .with_encoder(lame)
+      .with_id3v2(tag)
+      .with_id3v1(Id3v1::new().with_title("W5"));
+    let (writer, mut head) = Writer::open(&options).unwrap();
+    assert!(head.is_empty() && head.next().is_none());
+    let at_open = [Uncarried::Id3v2, Uncarried::Id3v1, Uncarried::Encoder];
+    assert_eq!(writer.report().uncarried(), at_open);
+    let first = header(Version::Mpeg1, layer, 9, 0, false, ChannelMode::Stereo);
+    let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
+    assert!(stream == frames.concat(), "{layer:?}: frames alone");
+    assert_eq!(
+      finished.report().uncarried()[3..],
+      [lost, Uncarried::ReplayGain]
+    );
+    // An ID3v2 tag such a stream would not carry is not judged either.
+    let empty = Options::new(layer).with_id3v2(Id3v2::new());
+    assert!(Writer::open(&empty).is_ok());
+  }
+  // Layer III judges it, before a byte.
+  let empty = Options::new(Layer::III).with_id3v2(Id3v2::new());
+  assert_eq!(
+    Writer::open(&empty).map(|_| ()).unwrap_err(),
+    mpegoat::OpenError::Id3v2(mpegoat::Id3v2Refusal::Empty)
+  );
+}
+
+/// **W6 — the first frame's refusal opens nothing.** A stream whose first
+/// offers are refused has no header, reserves nothing and counts nothing;
+/// the first frame that is taken opens it, and it is that frame's stream.
+#[test]
+fn w6_a_refused_first_frame_opens_nothing() {
+  let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+  let layer2 = silent(header(
+    Version::Mpeg1,
+    Layer::II,
+    9,
+    0,
+    false,
+    ChannelMode::Stereo,
+  ));
+  assert_eq!(
+    writer.frame(&layer2).map(|_| ()).unwrap_err(),
+    FrameRefusal::Layer {
+      declared: Layer::III,
+      offered: Layer::II
+    }
+  );
+  assert_eq!(
+    writer.frame(&[0xFF, 0xFB, 0x90]).map(|_| ()).unwrap_err(),
+    FrameRefusal::Truncated { len: 3 }
+  );
+  assert_eq!(
+    writer.frame(&[0, 0, 0, 0]).map(|_| ()).unwrap_err(),
+    FrameRefusal::Header(HeaderRefusal::Sync)
+  );
+  assert!(writer.is_empty() && writer.header().is_none());
+
+  // A 22.05 kHz mono frame opens it; a 44.1 kHz one is then another
+  // stream's, though it would have opened this one a moment before.
+  let mono = filled(
+    header(Version::Mpeg2, Layer::III, 4, 0, false, ChannelMode::Mono),
+    1,
+  );
+  let other = filled(
+    header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Mono),
+    2,
+  );
+  let reserved = writer.frame(&mono).unwrap().reserved().to_vec();
+  // Its Xing frame is of 56 kbit/s, the first rate from the frame's 32
+  // whose frame — 182 bytes — holds the 169 the tag ends at; and as
+  // reserved, marked original against the frame, which is not.
+  assert_eq!(reserved[..4], [0xFF, 0xF3, 0x70, 0xC4]);
+  assert_eq!(reserved.len(), 182);
+  let first = writer.header().unwrap();
+  assert_eq!(
+    writer.frame(&other).map(|_| ()).unwrap_err(),
+    FrameRefusal::Stream {
+      first,
+      offered: FrameHeader::parse(other[..4].try_into().unwrap()).unwrap()
+    }
+  );
+  assert_eq!(writer.frames(), 1);
+}
+
+/// **W7 — a delay readers will not heed is written, and reported by name.**
+/// The Xing frame holds the delay and padding whatever encoder it names,
+/// and FFmpeg and symphonia take them only beside a string that opens
+/// with `LAME`, `Lavf` or `Lavc` (F9 holds FFmpeg to that, R2 symphonia).
+/// Stated beside any other string — or beside none, which is the
+/// options' default — they are in the file all the same, and `finish`
+/// says those readers will not heed them; stated beside one of the
+/// three, or not stated, there is nothing to say.
+///
+/// Whatever is stated is reported as stated: a padding with no delay,
+/// as `from_skip_samples` makes of a first packet that skips no more
+/// than the decoder's own delay; and a delay and padding of zero, which
+/// the tag cannot tell from none stated, but the writer can.
+#[test]
+fn w7_a_delay_readers_will_not_heed_is_reported() {
+  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let unheeded = Uncarried::GaplessUnheeded {
+    delay: 576,
+    padding: 1000,
+  };
+  let stated = [
+    gapless,
+    Gapless::new(0, 800).unwrap(),
+    Gapless::from_skip_samples(529, 271).unwrap(),
+    Gapless::NONE,
+  ];
+  assert_eq!(stated[1], stated[2]);
+  let finish = |options: &Options<'_>, gapless: Option<Gapless>| {
+    let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |writer| {
+      if let Some(gapless) = gapless {
+        writer.set_gapless(gapless)
+      }
+    });
+    let xing = Parsed::read(&stream).xing().expect("a Xing frame");
+    // Written, whoever is named; zeros where nothing was stated.
+    let written = gapless.unwrap_or(Gapless::NONE);
+    assert_eq!(
+      (xing.delay, xing.padding),
+      (written.delay() as u32, written.padding() as u32)
+    );
+    // First, the count, which FFmpeg drops over a pipe: of the Xing frame
+    // and ten frames, 417 bytes each. Then the rest.
+    let report = finished.report().uncarried();
+    assert_eq!(
+      report.first(),
+      Some(&Uncarried::FrameCountUnheeded {
+        bytes: 11 * 417,
+        by_path: false
+      })
+    );
+    report[1..].to_vec()
+  };
+
+  // The default: no encoder named.
+  let report = finish(&Options::new(Layer::III), Some(gapless));
+  assert_eq!(report, [unheeded]);
+  assert_eq!(
+    unheeded.to_string(),
+    "the encoder delay of 576 samples and padding of 1000, to FFmpeg and symphonia: written, \
+     and taken only beside an encoder string that opens with LAME, Lavf or Lavc"
+  );
+
+  for (name, heeded) in [
+    (&b"LAME3.100"[..], true),
+    (b"LAME", true),
+    (b"Lavf", true),
+    (b"Lavf lame", true),
+    (b"Lavc62.11", true),
+    (b"", false),
+    (b"lame3.100", false),
+    (b"LAM", false),
+    (b"Lav", false),
+    (b"mpegoat", false),
+    (b"XLAME", false),
+  ] {
+    let encoder = Encoder::new(name).unwrap();
+    assert_eq!(encoder.is_heeded(), heeded, "{name:?}");
+    let options = Options::new(Layer::III).with_encoder(encoder);
+    for gapless in stated {
+      let what = format!("{name:?}, {gapless:?}");
+      let report = finish(&options, Some(gapless));
+      if heeded {
+        assert!(report.is_empty(), "{what}: {report:?}");
+      } else {
+        assert_eq!(
+          report,
+          [Uncarried::GaplessUnheeded {
+            delay: gapless.delay(),
+            padding: gapless.padding()
+          }],
+          "{what}"
+        );
+      }
+    }
+    // Nothing stated: nothing a reader could fail to heed.
+    assert!(finish(&options, None).is_empty(), "{name:?}");
+  }
+  assert!(Encoder::LAVF.is_heeded() && Encoder::LAVF_LAME.is_heeded());
+  assert!(!Encoder::NONE.is_heeded());
+
+  // No Xing frame at all: not carried, which is the other name, and not
+  // both — zeros stated too; and nothing where nothing was stated.
+  let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
+  for gapless in stated {
+    let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |writer| {
+      writer.set_gapless(gapless)
+    });
+    assert_eq!(
+      finished.report().uncarried()[3..],
+      [Uncarried::Gapless {
+        delay: gapless.delay(),
+        padding: gapless.padding()
+      }],
+      "{gapless:?}"
+    );
+  }
+  let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(finished.report().uncarried().len(), 3);
+}
+
+/// **W8 — a version 2.3 tag that unsynchronisation put a zero into a
+/// frame of is reported at open, for FFmpeg misreads it; and one written
+/// with the scheme at all, for mpg123 skips it.** The scheme
+/// puts a zero after a `0xFF` that would read as a sync word, and version
+/// 2.3 counts a frame's size before the zeros went in — which FFmpeg's
+/// reader does not (F4 holds FFmpeg to that). So a version 2.3 tag the
+/// scheme put a zero into a frame of is written as the format has it,
+/// and named in the report before a byte of it is yielded. A zero after
+/// the last frame's last byte, where that is `0xFF` — before the padding,
+/// or at the tag's end — FFmpeg reads as padding (F4 again): written, and
+/// not named. A tag the scheme left as it was — no two of its bytes read
+/// as a sync word — is written without it, the same bytes as a tag that
+/// never asked for it, its flag unset; nor is it named. Every version 2.3
+/// tag written with the flag set mpg123 skips whole, and it is named for
+/// that, the zero in a frame or not. Nor is a version 2.4 tag named,
+/// whose unsynchronisation FFmpeg reads right, nor a layer that carries
+/// no tag at all, which has its own name.
+#[test]
+fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
+  use mpegoat::Id3v2Version::{V3, V4};
+
+  let bytes = |options: &Options<'_>| write(options, [], |_| {}).0;
+  // UTF-16 with its byte order mark, `FF FE`: a zero goes in.
+  let marked = [TextFrame::new(FrameId::TIT2, "Zwischenspiel — entr’acte")];
+  // ISO-8859-1, and no `0xFF` in the tag: none does.
+  let plain = [TextFrame::new(FrameId::TIT2, "W8")];
+  // And a last frame that ends on `0xFF`: a zero goes in after it.
+  let data = [0x89, b'P', b'N', b'G', 0xFF];
+  let ending = [Picture::new("image/png", &data)];
+  for (text, pictures, version, on, padding, named, changed) in [
+    (&marked, &[][..], V3, true, 0, true, true),
+    (&marked, &[], V3, false, 0, false, false),
+    (&plain, &[], V3, true, 0, false, false),
+    (&plain, &ending, V3, true, 0, false, true),
+    (&plain, &ending, V3, true, 10, false, true),
+    // Version 2.4 marks a frame where a zero goes into it alone (ID3v2.4
+    // structure §6.1): its UTF-8 holds no `0xFF`, so no text frame is,
+    // and a picture that ends on one is.
+    (&marked, &[], V4, true, 0, false, false),
+    (&plain, &[], V4, true, 0, false, false),
+    (&plain, &ending, V4, true, 0, false, true),
+  ] {
+    let what = format!(
+      "{:?} and {} pictures in {version:?}, unsynchronised: {on}, padding: {padding}",
+      text[0],
+      pictures.len()
+    );
+    let tag = Id3v2::new()
+      .with_version(version)
+      .with_text(text)
+      .with_pictures(pictures)
+      .with_padding(padding);
+    let options = Options::new(Layer::III).with_id3v2(tag.with_unsynchronisation(on));
+    let (writer, _) = Writer::open(&options).unwrap();
+    let skipped = version == V3 && changed;
+    let expected = [Uncarried::Id3v2Unsynchronised, Uncarried::Id3v2Skipped];
+    assert_eq!(
+      writer.report().uncarried(),
+      &expected[usize::from(!named)..1 + usize::from(skipped)],
+      "{what}"
+    );
+    let without = bytes(&Options::new(Layer::III).with_id3v2(tag));
+    let with = bytes(&options);
+    assert_eq!(with[10..] != without[10..], changed, "{what}");
+    if version == V3 {
+      // Flagged where a zero went in; and where none did, the tag that
+      // never asked for the scheme, byte for byte.
+      assert_eq!(with[5] == 0x80, changed, "{what}");
+      if !changed {
+        assert!(with == without, "{what}");
+      }
+    } else {
+      // Flagged where every frame is marked: here the title never is.
+      assert_eq!(with[5], 0, "{what}");
+      if !changed {
+        assert!(with == without, "{what}");
+      }
+    }
+  }
+  assert_eq!(
+    Uncarried::Id3v2Unsynchronised.to_string(),
+    "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \
+     unsynchronisation in it, which FFmpeg's reader misreads"
+  );
+  assert_eq!(
+    Uncarried::Id3v2Skipped.to_string(),
+    "the ID3v2 tag, to mpg123: of version 2.3 and unsynchronised, which mpg123 skips whole"
+  );
+
+  // A layer that carries no tag: not carried, and nothing to misread.
+  let tag = Id3v2::new()
+    .with_version(V3)
+    .with_unsynchronisation(true)
+    .with_text(&marked);
+  let (writer, _) = Writer::open(&Options::new(Layer::II).with_id3v2(tag)).unwrap();
+  assert_eq!(writer.report().uncarried(), [Uncarried::Id3v2]);
+}
+
+/// **W9 — a stream so short that FFmpeg takes the ID3v1 tag after it for
+/// more stream is reported at `finish`, and every stream's count over a
+/// pipe.** FFmpeg measures the file from after the Xing frame's header,
+/// and where that is more than the frame counts by over a sixteenth of
+/// the count, it drops the count of frames as a concatenated file's (F10
+/// holds FFmpeg to that). Before an ID3v1 tag, the measure by the file's
+/// path is the count and 124 bytes more: a count of 1983 bytes is named
+/// as dropped by the path, and one of 1984 is not; nor is either without
+/// the tag. Over a pipe FFmpeg measures the largest size there is, and
+/// drops every count (B22 holds FFmpeg to that): each stream of a Xing
+/// frame is named as dropped over a pipe; a stream of no Xing frame,
+/// which has no count to drop, is not.
+#[test]
+fn w9_a_count_ffmpeg_will_drop_is_reported() {
+  let at = |bit_rate, padding, seed| {
+    filled(
+      header(
+        Version::Mpeg1,
+        Layer::III,
+        bit_rate,
+        0,
+        padding,
+        ChannelMode::Stereo,
+      ),
+      seed,
+    )
+  };
+  // The Xing frame is of the first frame's 128 kbit/s, 417 bytes; then
+  // 417, 1044 or 1045 at 320 kbit/s, and 105 at 32 kbit/s.
+  let short = [at(9, false, 1), at(14, false, 2), at(1, true, 3)];
+  let shortest_not = [at(9, false, 1), at(14, true, 2), at(1, true, 3)];
+  let long: Vec<Vec<u8>> = (0..10).map(|index| at(9, false, index)).collect();
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let lame = Encoder::new(b"LAME3.100").unwrap();
+  let options = Options::new(Layer::III).with_encoder(lame);
+  let tagged = options.with_id3v1(Id3v1::new().with_title("W9"));
+  for (frames, bytes, named) in [
+    (&short[..], 1983, true),
+    (&shortest_not[..], 1984, false),
+    (&long[..], 11 * 417, false),
+  ] {
+    for (options, tag) in [(&tagged, true), (&options, false)] {
+      let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |writer| {
+        writer.set_gapless(gapless)
+      });
+      // The count is the stream's, from the Xing frame's first byte.
+      assert_eq!(Parsed::read(&stream).xing().unwrap().bytes, bytes);
+      // Three frames and the Xing frame are too few for FFmpeg's probe
+      // to be sure of (W15).
+      let probed = (frames.len() < 6).then_some(Uncarried::LowProbeScore { chained: 4 });
+      assert_eq!(probed, probe_report(&stream));
+      let named = Uncarried::FrameCountUnheeded {
+        bytes,
+        by_path: named && tag,
+      };
+      assert_eq!(
+        finished.report().uncarried(),
+        [named].into_iter().chain(probed).collect::<Vec<_>>(),
+        "{bytes} bytes, tag: {tag}"
+      );
+    }
+  }
+  assert_eq!(
+    Uncarried::FrameCountUnheeded {
+      bytes: 1983,
+      by_path: true
+    }
+    .to_string(),
+    "the count of frames, and the padding with it, to FFmpeg over a pipe and by the file's path: \
+     written, and dropped, as the ID3v1 tag after a stream of 1983 bytes makes the file a \
+     concatenated one to FFmpeg"
+  );
+  assert_eq!(
+    Uncarried::FrameCountUnheeded {
+      bytes: 1984,
+      by_path: false
+    }
+    .to_string(),
+    "the count of frames, and the padding with it, to FFmpeg over a pipe: written, and dropped, \
+     as FFmpeg takes a stream of 1984 bytes it cannot ask the size of for a concatenated file, \
+     and states no duration"
+  );
+
+  // No Xing frame: no count to drop, but what a sink that cannot seek
+  // leaves out, and the three frames FFmpeg's probe is not sure of.
+  let unseekable = tagged.with_sink(Sink::Unseekable);
+  let (_, finished) = write(&unseekable, short.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::Encoder,
+      Uncarried::LowProbeScore { chained: 3 },
+    ]
+  );
+}
+
+/// **W10 — the fullest report a stream can have holds every line of it.**
+/// No stream has all the report's lines: a Xing frame's absence, which
+/// leaves out five things, is what the lines of what a Xing frame holds
+/// and readers drop — and a gain it cuts — cannot be beside; a free
+/// format stream is searched by FFmpeg from no header, so skips no frame;
+/// a text frame FFmpeg takes at the tag's top level, where it would read
+/// the frame otherwise, keeps it from reading the ID3v1 tag — a `TXXX`
+/// of a replay gain among them — so the tag it does not read is named
+/// one line, where six fields it misreads are six; and a layer I or II
+/// stream, which leaves out both tags, judges neither. The most is 36 —
+/// a sink that cannot seek under a named encoder, a delay and a replay
+/// gain, one free format frame, which mpg123 finds no frame after and
+/// FFmpeg's probe chains none of; a
+/// version 2.4 tag whose text of its own is an empty value and a list
+/// that opens with one, a chapter of a genre that opens with a number, a
+/// list, a key two frames share and a frame of 128 bytes, and a chapter
+/// of no title, a picture of a MIME type FFmpeg skips and one whose
+/// description ends in a space; and every ID3v1 field cut, respelled and
+/// misread, and a genre past FFmpeg's list — and the report holds every
+/// one of them, in the order they were found, none dropped.
+#[test]
+fn w10_the_fullest_report_holds_every_line() {
+  use mpegoat::{Chapter, Id3v1Field, Id3v2Version, Place};
+
+  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let frame = free_frame(first, 500, false, 1);
+  // An empty first value, which FFmpeg does not take: FFmpeg takes no
+  // text from the tag, and reads the ID3v1 tag. And a list opening with
+  // one, which libmpg123 drops.
+  let dropped = ["", "x"];
+  let text = [
+    TextFrame::new(FrameId::TALB, ""),
+    TextFrame::list(FrameId::TIT2, &dropped),
+  ];
+  let pictures = [
+    Picture::new("image/svg+xml", b"<svg/>").with_description("skipped"),
+    Picture::new("image/png", &[1]).with_description("trimmed "),
+  ];
+  let artists = ["Ana", "Bo"];
+  let note = "w".repeat(130);
+  let chapter = [
+    TextFrame::new(FrameId::TCON, "80s Pop"),
+    TextFrame::list(FrameId::TPE1, &artists),
+    TextFrame::new(FrameId::TIT2, "Overture"),
+    TextFrame::user("Title", "Ouverture"),
+    TextFrame::new(FrameId::new(*b"TIT3"), &note),
+  ];
+  let chapters = [Chapter::new(0, 26, &chapter), Chapter::new(26, 52, &[])];
+  // 31 characters: the first ISO-8859-1's and past ASCII, the rest none
+  // of ISO-8859-1's; and five for the year.
+  let long = format!("é{}", "—".repeat(30));
+  let options = Options::new(Layer::III)
+    .with_sink(Sink::Unseekable)
+    .with_encoder(Encoder::new(b"LAME3.100").unwrap())
+    .with_id3v2(
+      Id3v2::new()
+        .with_version(Id3v2Version::V4)
+        .with_text(&text)
+        .with_pictures(&pictures)
+        .with_chapters(&chapters),
+    )
+    .with_id3v1(
+      Id3v1::new()
+        .with_title(&long)
+        .with_artist(&long)
+        .with_album(&long)
+        .with_year("é二〇二六")
+        .with_comment(&long)
+        .with_genre(200),
+    );
+  let (_, finished) = write(&options, [&frame[..]], |writer| {
+    writer.set_gapless(Gapless::new(576, 1000).unwrap());
+    writer.set_replay_gain(ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap()));
+  });
+  let chapter = |frame| Place::ChapterText { chapter: 0, frame };
+  let mut every = vec![
+    Uncarried::Id3v2EmptyText { at: Place::Text(0) },
+    Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
+    Uncarried::Id3v2GenreRenamed { at: chapter(0) },
+    Uncarried::Id3v2KeyShared {
+      at: chapter(3),
+      first: chapter(2),
+    },
+    Uncarried::Id3v2ChapterMisread { at: chapter(4) },
+    Uncarried::Id3v2ChapterUntitled { chapter: 1 },
+    Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(1) },
+    Uncarried::Id3v2ChaptersUnread,
+    Uncarried::Id3v2PictureUnread { picture: 0 },
+    Uncarried::Id3v2DescriptionTrimmed { picture: 1 },
+  ];
+  for field in [
+    Id3v1Field::Title,
+    Id3v1Field::Artist,
+    Id3v1Field::Album,
+    Id3v1Field::Year,
+    Id3v1Field::Comment,
+  ] {
+    every.push(Uncarried::Id3v1Cut { field });
+    every.push(Uncarried::Id3v1Respelled { field });
+    every.push(Uncarried::Id3v1Misread { field });
+  }
+  every.extend([
+    Uncarried::Id3v1Misread {
+      field: Id3v1Field::Genre,
+    },
+    Uncarried::FrameCount,
+    Uncarried::SeekTable,
+    Uncarried::AudioChecksum,
+    Uncarried::Encoder,
+    Uncarried::FreeFormat,
+    Uncarried::Gapless {
+      delay: 576,
+      padding: 1000,
+    },
+    Uncarried::ReplayGain,
+    Uncarried::Unsynced,
+    Uncarried::LowProbeScore { chained: 0 },
+    Uncarried::ShortStream { frames: 1 },
+  ]);
+  assert_eq!(every.len(), 36);
+  assert_eq!(finished.report().uncarried(), every);
+}
+
+/// **W11 — an MPEG-1 layer II frame is taken in the modes the standard
+/// allows its bit rate, and refused by name in the others; the lower
+/// sampling frequencies' in every mode.** For each layer II header of
+/// each version, bit rate, sample rate, channel mode, padding and
+/// protection, a writer takes the frame or refuses it as a table written
+/// out here from ISO/IEC 11172-3 2.4.2.3 says — 32, 48, 56 and 80 kbit/s
+/// in one channel alone, 224, 256, 320 and 384 in two alone — naming
+/// the rate and the mode, and stays as it was: as a stream's first
+/// frame, and after a first of the same mode at the bit rate index 4 —
+/// 64 kbit/s in MPEG-1, which every mode is allowed — as where two
+/// streams are joined. Of MPEG-1's 672 headers 480 are taken and 192
+/// refused, and all 672 of MPEG-2's and of 2.5's are taken, as the lower
+/// sampling frequencies have one allocation table for every rate and
+/// mode.
+#[test]
+fn w11_layer_two_frames_are_held_to_the_allowed_modes() {
+  let allowed = |kilobits: u32, mode: ChannelMode| match kilobits {
+    32 | 48 | 56 | 80 => mode == ChannelMode::Mono,
+    224 | 256 | 320 | 384 => mode != ChannelMode::Mono,
+    _ => true,
+  };
+  let modes = [
+    ChannelMode::Stereo,
+    ChannelMode::JointStereo,
+    ChannelMode::DualChannel,
+    ChannelMode::Mono,
+  ];
+  for version in [Version::Mpeg1, Version::Mpeg2, Version::Mpeg25] {
+    let (mut taken, mut seen) = (0, 0);
+    for index in 1..15 {
+      for sample_rate in 0..3 {
+        for mode in modes {
+          for padding in [false, true] {
+            for protected in [false, true] {
+              seen += 1;
+              // Miri takes a sample: a writer a header is slow there.
+              if cfg!(miri) && seen % 23 != 0 {
+                continue;
+              }
+              let plain = header(version, Layer::II, index, sample_rate, padding, mode);
+              let bits = plain.bits() & !((protected as u32) << 16);
+              let opener = header(version, Layer::II, 4, sample_rate, false, mode);
+              let header = FrameHeader::from_bits(bits).unwrap();
+              let kilobits = header.bit_rate().unwrap() / 1000;
+              let lawful = version != Version::Mpeg1 || allowed(kilobits, mode);
+              let (mut writer, _) = Writer::open(&Options::new(Layer::II)).unwrap();
+              match writer.frame(&silent(header)).map(|_| ()) {
+                Ok(()) => {
+                  assert!(lawful, "{header:?} taken");
+                  taken += 1;
+                }
+                Err(refusal) => {
+                  assert!(!lawful, "{header:?}: {refusal}");
+                  assert_eq!(
+                    refusal,
+                    FrameRefusal::Mode {
+                      bit_rate: kilobits * 1000,
+                      mode
+                    }
+                  );
+                  assert_eq!((writer.frames(), writer.len()), (0, 0));
+                }
+              }
+              let (mut writer, _) = Writer::open(&Options::new(Layer::II)).unwrap();
+              writer.frame(&silent(opener)).unwrap();
+              let len = writer.len();
+              match writer.frame(&silent(header)).map(|_| ()) {
+                Ok(()) => assert!(lawful, "{header:?} taken after {opener:?}"),
+                Err(refusal) => {
+                  assert!(!lawful, "{header:?} after {opener:?}: {refusal}");
+                  assert_eq!(
+                    refusal,
+                    FrameRefusal::Mode {
+                      bit_rate: kilobits * 1000,
+                      mode
+                    }
+                  );
+                  assert_eq!((writer.frames(), writer.len()), (1, len));
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    assert_eq!(seen, 672);
+    if !cfg!(miri) {
+      assert_eq!(taken, if version == Version::Mpeg1 { 480 } else { 672 });
+    }
+  }
+}
+
+/// A free format frame of `unpadded` bytes, padded or not: `header`'s
+/// bits with no bit rate, and filled as [`filled`] fills.
+fn free_frame(header: FrameHeader, unpadded: usize, padding: bool, seed: u64) -> Vec<u8> {
+  let bits = (header.bits() & !(0xF << 12) & !(1 << 9)) | ((padding as u32) << 9);
+  let free = FrameHeader::from_bits(bits).unwrap();
+  let slot = if free.layer() == Layer::I { 4 } else { 1 };
+  let mut frame = filled(header, seed);
+  frame.resize(unpadded + padding as usize * slot, 0x55);
+  frame[..4].copy_from_slice(&free.to_bytes());
+  frame
+}
+
+/// **W12 — a free format stream is taken whole, its frames held to the
+/// first's length, and its Xing frame is the one a reader finds that
+/// length by.** A stream whose first frame states no bit rate is of that
+/// frame's length, but for each frame's padding slot (ISO/IEC 11172-3
+/// 2.4.2.3), the first's own padded or not: a frame of another length is
+/// refused, naming the length due; a frame of a stated bit rate is
+/// refused as not of the stream, as is a free format frame after one of a
+/// stated bit rate; and a first frame of no more bytes than its header,
+/// its CRC and its side information, its padding slot aside — no byte of
+/// the audio — is refused as cut short. Its Xing frame keeps the first
+/// frame's channel mode, states no bit rate, is unpadded and of the
+/// frames' own length — so the frames are found from it as mpg123 finds
+/// them — and is signed `Info`; the report names the free format, which
+/// FFmpeg and symphonia do not decode, and a stream within FFmpeg's
+/// search, which FFmpeg does not open. Where no Xing frame of that length
+/// holds the tag, or the frames are longer than 2880 bytes, there is
+/// none, and its fields are reported. A layer I frame is of four-byte
+/// slots: a first free format frame of layer I of any other length is
+/// refused by name ([`FrameRefusal::Slots`]).
+#[test]
+fn w12_a_free_format_stream_is_taken_whole() {
+  let joint = header(
+    Version::Mpeg1,
+    Layer::III,
+    9,
+    0,
+    false,
+    ChannelMode::JointStereo,
+  );
+  let frames: Vec<Vec<u8>> = (0..12)
+    .map(|index| free_frame(joint, 1306, index % 3 == 1, index))
+    .collect();
+  // LAME pads most of its free format frames: a stream cut from one opens
+  // as often as not on a padded frame, and is of the length but for it.
+  let padded_first: Vec<Vec<u8>> = (0..12)
+    .map(|index| free_frame(joint, 1306, index % 3 == 0, index))
+    .collect();
+  // The count, which FFmpeg drops over a pipe: of the stream, which is
+  // the Xing frame and the frames, with no tag.
+  let count = |stream: &[u8]| Uncarried::FrameCountUnheeded {
+    bytes: stream.len() as u32,
+    by_path: false,
+  };
+  for frames in [&frames, &padded_first] {
+    let (stream, finished) = write(
+      &Options::new(Layer::III),
+      frames.iter().map(Vec::as_slice),
+      |_| {},
+    );
+    assert_eq!(
+      finished.report().uncarried(),
+      [
+        Uncarried::FreeFormat,
+        count(&stream),
+        Uncarried::LowProbeScore { chained: 0 },
+        Uncarried::ShortStream { frames: 12 }
+      ]
+    );
+    let parsed = Parsed::read(&stream);
+    assert_eq!(parsed.frames.len(), 13);
+    let reserved = FrameHeader::parse(*parsed.frames[0].first_chunk().unwrap()).unwrap();
+    assert_eq!(parsed.frames[0].len(), 1306);
+    assert_eq!(reserved.bit_rate_index(), 0);
+    assert_eq!(reserved.channel_mode(), ChannelMode::JointStereo);
+    assert!(!reserved.has_padding() && !reserved.is_protected());
+    // The mask mpg123 finds the next frame by: the sync word, the
+    // version, the layer, the bit rate, the sample rate and the channel
+    // mode.
+    assert_eq!(
+      reserved.bits() & 0xFFFE_FCC0,
+      frames[0][..4]
+        .iter()
+        .fold(0, |bits, &byte| bits << 8 | byte as u32)
+        & 0xFFFE_FCC0
+    );
+    check_xing(&stream, frames, Gapless::NONE).unwrap();
+    assert!(stream[1306..] == frames.concat()[..]);
+  }
+
+  // The least a first frame holds: its header, its CRC and its side
+  // information, and a byte past them, its padding slot aside.
+  let protected = FrameHeader::from_bits(joint.bits() & !(1 << 16)).unwrap();
+  for (first, least) in [(joint, 4 + 32), (protected, 4 + 2 + 32)] {
+    for padding in [false, true] {
+      let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+      let short = free_frame(first, least, padding, 0);
+      assert_eq!(
+        writer.frame(&short).map(|_| ()),
+        Err(FrameRefusal::Truncated { len: short.len() }),
+        "{least} {padding}"
+      );
+      assert_eq!(writer.len(), 0);
+      let taken = free_frame(first, least + 1, padding, 0);
+      writer
+        .frame(&taken)
+        .unwrap_or_else(|refusal| panic!("{least} {padding}: {refusal}"));
+    }
+  }
+
+  // Refused, each by name, and the stream as it was.
+  for first in [&frames[0], &padded_first[0]] {
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    writer.frame(first).unwrap();
+    let len = writer.len();
+    for (offered, refusal) in [
+      (
+        free_frame(joint, 1305, false, 1),
+        FrameRefusal::Length {
+          expected: 1306,
+          offered: 1305,
+        },
+      ),
+      (
+        free_frame(joint, 1305, true, 1),
+        FrameRefusal::Length {
+          expected: 1307,
+          offered: 1306,
+        },
+      ),
+      (silent(joint), FrameRefusal::FreeFormat),
+    ] {
+      assert_eq!(writer.frame(&offered).map(|_| ()), Err(refusal));
+      assert_eq!(writer.len(), len);
+    }
+  }
+  let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+  writer.frame(&silent(joint)).unwrap();
+  assert_eq!(
+    writer.frame(&frames[0]).map(|_| ()),
+    Err(FrameRefusal::FreeFormat)
+  );
+
+  // Into a sink that cannot seek: the frames alone.
+  let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
+  let (stream, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |_| {});
+  assert!(stream == frames.concat());
+  let no_xing = [
+    Uncarried::FrameCount,
+    Uncarried::SeekTable,
+    Uncarried::AudioChecksum,
+    Uncarried::FreeFormat,
+  ];
+  let short = |frames| Uncarried::ShortStream { frames };
+  let unprobed = Uncarried::LowProbeScore { chained: 0 };
+  assert_eq!(
+    finished.report().uncarried(),
+    [&no_xing[..], &[unprobed, short(12)]].concat()
+  );
+
+  // Frames too short for the tag, and too long for the writer's Xing
+  // frame: no Xing frame, and its fields reported.
+  for unpadded in [191, 2881] {
+    let frames: Vec<Vec<u8>> = (0..4)
+      .map(|index| free_frame(joint, unpadded, index == 2, index))
+      .collect();
+    let (stream, finished) = write(
+      &Options::new(Layer::III),
+      frames.iter().map(Vec::as_slice),
+      |_| {},
+    );
+    assert!(stream == frames.concat(), "{unpadded}");
+    assert_eq!(
+      finished.report().uncarried(),
+      [&no_xing[..], &[unprobed, short(4)]].concat(),
+      "{unpadded}"
+    );
+  }
+  // The longest that holds one, and the shortest.
+  for unpadded in [192, 2880] {
+    let frames: Vec<Vec<u8>> = (0..4)
+      .map(|index| free_frame(joint, unpadded, index == 2, index))
+      .collect();
+    let (stream, finished) = write(
+      &Options::new(Layer::III),
+      frames.iter().map(Vec::as_slice),
+      |_| {},
+    );
+    assert_eq!(
+      finished.report().uncarried(),
+      [Uncarried::FreeFormat, count(&stream), unprobed, short(4)]
+    );
+    assert_eq!(Parsed::read(&stream).frames[0].len(), unpadded);
+  }
+
+  // Layer I's slot is of four bytes.
+  let layer1 = header(Version::Mpeg1, Layer::I, 9, 0, false, ChannelMode::Stereo);
+  let frames: Vec<Vec<u8>> = (0..6)
+    .map(|index| free_frame(layer1, 400, index % 2 == 1, index))
+    .collect();
+  assert_eq!(frames[1].len(), 404);
+  let (stream, finished) = write(
+    &Options::new(Layer::I),
+    frames.iter().map(Vec::as_slice),
+    |_| {},
+  );
+  assert!(stream == frames.concat());
+  // Padded by turns, of a slot libmpg123 counts a byte (law B19).
+  assert_eq!(
+    finished.report().uncarried(),
+    [
+      Uncarried::FreeFormat,
+      Uncarried::Unsynced,
+      unprobed,
+      short(6)
+    ]
+  );
+
+  // And of no other length: a first frame of a part of a slot more is
+  // refused by name, padded or not, and nothing is taken — the review's
+  // header, `FF FF 00 C0`, at 217 bytes among them.
+  let mono = header(Version::Mpeg1, Layer::I, 9, 0, false, ChannelMode::Mono);
+  for padding in [false, true] {
+    for residue in 0..4 {
+      let frame = free_frame(mono, 216 + residue, padding, 0);
+      assert_eq!(frame[..4], [0xFF, 0xFF, (padding as u8) << 1, 0xC0]);
+      assert_eq!(frame.len(), 216 + 4 * padding as usize + residue);
+      let (mut writer, _) = Writer::open(&Options::new(Layer::I)).unwrap();
+      let taken = writer.frame(&frame).map(|_| ());
+      if residue == 0 {
+        taken.unwrap_or_else(|refusal| panic!("{padding}: {refusal}"));
+      } else {
+        assert_eq!(
+          taken,
+          Err(FrameRefusal::Slots { len: frame.len() }),
+          "{padding} {residue}"
+        );
+        assert_eq!(writer.len(), 0);
+        assert_eq!(writer.finish().frames(), 0);
+      }
+    }
+  }
+}
+
+/// **W13 — an encoder's Xing, Info or VBRI frame is refused as a stream's
+/// first, by name; after the first, a frame is audio whatever it holds.**
+/// Where FFmpeg and mpg123 look for an encoder's frame of counts — `Xing`
+/// or `Info` after a layer III frame's side information, `VBRI` 32 bytes
+/// after its header, of version 1 and a count of bytes or frames — a
+/// first frame that holds one is refused, naming the four letters, and
+/// opens nothing — after a frame's CRC as without one, for LAME (`-p`)
+/// writes the tag, and FFmpeg's `xing_offtbl` and mpg123's `lame_offset`
+/// look for it, at the side information's length from the header's end,
+/// the CRC not counted. The same frame after the first is taken, as
+/// readers decode it; and a layer II frame is no such frame. `VBRI` of
+/// another version, or of counts of zero, FFmpeg does not take for one
+/// (`mp3_parse_vbri_tag`), and the frame is taken; where its version or
+/// counts lie past the frame — a short free format frame — FFmpeg reads
+/// them from what follows, and it is refused.
+#[test]
+fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
+  for (version, mode, protected, at, signature) in [
+    (Version::Mpeg1, ChannelMode::Stereo, false, 4 + 32, *b"Xing"),
+    (
+      Version::Mpeg1,
+      ChannelMode::JointStereo,
+      false,
+      4 + 32,
+      *b"Info",
+    ),
+    (Version::Mpeg1, ChannelMode::Mono, false, 4 + 17, *b"Info"),
+    (Version::Mpeg1, ChannelMode::Stereo, false, 4 + 32, *b"VBRI"),
+    (Version::Mpeg1, ChannelMode::Mono, false, 4 + 32, *b"VBRI"),
+    // LAME's `-p`: a CRC after the header, the tag where it is without.
+    (
+      Version::Mpeg1,
+      ChannelMode::JointStereo,
+      true,
+      4 + 32,
+      *b"Info",
+    ),
+    (Version::Mpeg1, ChannelMode::Mono, true, 4 + 17, *b"Info"),
+    (
+      Version::Mpeg2,
+      ChannelMode::JointStereo,
+      true,
+      4 + 17,
+      *b"Info",
+    ),
+    (Version::Mpeg2, ChannelMode::Mono, true, 4 + 9, *b"Xing"),
+    // `VBRI` 32 bytes after the header, a CRC or none.
+    (Version::Mpeg1, ChannelMode::Stereo, true, 4 + 32, *b"VBRI"),
+  ] {
+    let unprotected = header(version, Layer::III, 9, 0, false, mode);
+    let plain = FrameHeader::from_bits(unprotected.bits() & !(u32::from(protected) << 16)).unwrap();
+    assert_eq!(plain.is_protected(), protected);
+    let mut tagged = silent(plain);
+    tagged[at..at + 4].copy_from_slice(&signature);
+    if &signature == b"VBRI" {
+      // Version 1, and a count of frames.
+      tagged[at + 4..at + 6].copy_from_slice(&[0, 1]);
+      tagged[at + 17] = 20;
+    }
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    assert_eq!(
+      writer.frame(&tagged).map(|_| ()),
+      Err(FrameRefusal::XingFrame { signature })
+    );
+    assert_eq!(
+      (writer.frames(), writer.len(), writer.header()),
+      (0, 0, None)
+    );
+    writer.frame(&silent(plain)).unwrap();
+    writer.frame(&tagged).unwrap();
+    assert_eq!(writer.frames(), 2);
+  }
+  // `VBRI` lies 32 bytes after the header whatever the channels; `Xing`
+  // only after the side information.
+  let mono = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Mono);
+  let mut elsewhere = silent(mono);
+  elsewhere[36..40].copy_from_slice(b"Xing");
+  let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+  assert!(writer.frame(&elsewhere).is_ok());
+  let layer2 = header(Version::Mpeg1, Layer::II, 9, 0, false, ChannelMode::Stereo);
+  let mut frame = silent(layer2);
+  frame[36..40].copy_from_slice(b"Xing");
+  let (mut writer, _) = Writer::open(&Options::new(Layer::II)).unwrap();
+  assert!(writer.frame(&frame).is_ok());
+
+  // `VBRI` as FFmpeg takes it: version 1 at 40, then past the delay and
+  // the quality a count of bytes at 46 and of frames at 50, either not
+  // zero.
+  let stereo = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let vbri = |version: [u8; 2], bytes: u32, frames: u32| {
+    let mut frame = silent(stereo);
+    frame[36..40].copy_from_slice(b"VBRI");
+    frame[40..42].copy_from_slice(&version);
+    frame[46..50].copy_from_slice(&bytes.to_be_bytes());
+    frame[50..54].copy_from_slice(&frames.to_be_bytes());
+    frame
+  };
+  for (frame, taken) in [
+    // Review 2's 57: version zero, ancillary bytes.
+    (vbri([0, 0], 0, 0), true),
+    (vbri([0, 0], 4096, 20), true),
+    (vbri([0, 2], 4096, 20), true),
+    (vbri([1, 1], 4096, 20), true),
+    (vbri([0, 1], 0, 0), true),
+    (vbri([0, 1], 4096, 0), false),
+    (vbri([0, 1], 0, 20), false),
+    (vbri([0, 1], 1, 0), false),
+    (vbri([0, 1], 0, 1 << 24), false),
+  ] {
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    let judged = writer.frame(&frame).map(|_| ());
+    if taken {
+      assert_eq!(judged, Ok(()), "{:x?}", &frame[36..54]);
+    } else {
+      assert_eq!(
+        judged,
+        Err(FrameRefusal::XingFrame {
+          signature: *b"VBRI"
+        }),
+        "{:x?}",
+        &frame[36..54]
+      );
+    }
+  }
+  // A free format frame that ends before the version, or the counts:
+  // read by FFmpeg from what follows, so refused — but of a version it
+  // holds that is not 1.
+  let short = header(Version::Mpeg2, Layer::III, 9, 0, false, ChannelMode::Mono);
+  for (len, version, taken) in [
+    (40, None, false),
+    (41, None, false),
+    (42, Some([0, 1]), false),
+    (53, Some([0, 1]), false),
+    (42, Some([0, 0]), true),
+    (53, Some([0, 2]), true),
+    (54, Some([0, 1]), true),
+  ] {
+    let mut frame = free_frame(short, len, false, 1);
+    frame[4..].fill(0);
+    frame[36..40].copy_from_slice(b"VBRI");
+    if let Some(version) = version {
+      frame[40..42].copy_from_slice(&version);
+    }
+    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+    assert_eq!(
+      writer.frame(&frame).map(|_| ()).is_ok(),
+      taken,
+      "{len} bytes, version {version:?}"
+    );
+  }
+}
+
+/// **W14 — where FFmpeg opens a stream is reported: the frames it skips,
+/// and a stream it opens none of.** FFmpeg's demuxer opens a stream at
+/// the first two consecutive frames alike in all but the CRC bit, the bit
+/// rate, the padding, the private bit and the mode extension, the first
+/// of them starting within 64 KiB of where the audio starts; and opens
+/// none where the file ends within that search — where the stream, with
+/// the ID3v1 tag after it and a free format stream's Xing frame before
+/// it, is of no more than 65,538 bytes, as its last look reads four bytes
+/// from the 65,536th (`mp3_read_header`, `libavformat/mp3dec.c` 414–431
+/// in FFmpeg 9.0.1); the ID3v2 tag, which it reads first, it does not
+/// count. A first frame unlike the rest in a bit FFmpeg compares is
+/// named skipped, and in a bit it does not, nothing; two first frames
+/// unlike the rest and each other, both; and of two frames, the stream is
+/// named short. Frames each unlike the next are named short at 65,538
+/// bytes and not at 65,539, with the ID3v1 tag and without, and with an
+/// ID3v2 tag before them; a pair that starts at the 65,536th byte is
+/// found, the frames before it named skipped, and one a byte later is
+/// not, and nothing is named. A free format stream, of whose headers FFmpeg reads none, is
+/// named short at 65,538 bytes, its Xing frame counted, and not at
+/// 65,539, and no frame of it is named skipped.
+#[test]
+fn w14_where_ffmpeg_opens_the_stream_is_reported() {
+  let plain = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let flipped =
+    |header: FrameHeader, bits: u32| FrameHeader::from_bits(header.bits() ^ bits).unwrap();
+  // The report, but for the count, which FFmpeg drops over a pipe, of
+  // every stream with a Xing frame: held to that here, and set aside.
+  let report = |options: &Options<'_>, frames: &[Vec<u8>]| {
+    let (_, finished) = write(options, frames.iter().map(Vec::as_slice), |_| {});
+    let lines = finished.report().uncarried();
+    let is_count = |line: &&Uncarried| matches!(line, Uncarried::FrameCountUnheeded { .. });
+    let count = finished.patch().map(|patch| {
+      let audio: usize = frames.iter().map(Vec::len).sum();
+      Uncarried::FrameCountUnheeded {
+        bytes: (patch.bytes().len() + audio) as u32,
+        by_path: false,
+      }
+    });
+    assert_eq!(
+      lines.iter().filter(is_count).copied().collect::<Vec<_>>(),
+      Vec::from_iter(count)
+    );
+    lines
+      .iter()
+      .filter(|line| !is_count(line))
+      .copied()
+      .collect::<Vec<_>>()
+  };
+  let seekable = Options::new(Layer::III);
+
+  // Bit by bit.
+  for (bit, first, compared) in [
+    ("channel mode", flipped(plain, 1 << 6), true),
+    ("copyright", flipped(plain, 1 << 3), true),
+    ("original", flipped(plain, 1 << 2), true),
+    ("emphasis", flipped(plain, 1), true),
+    ("CRC", flipped(plain, 1 << 16), false),
+    (
+      "bit rate",
+      header(
+        Version::Mpeg1,
+        Layer::III,
+        10,
+        0,
+        false,
+        ChannelMode::Stereo,
+      ),
+      false,
+    ),
+    ("padding", flipped(plain, 1 << 9), false),
+    ("private", flipped(plain, 1 << 8), false),
+    ("mode extension", flipped(plain, 3 << 4), false),
+  ] {
+    let mut frames = vec![silent(plain); 20];
+    frames[0] = silent(first);
+    let skipped = [Uncarried::FramesSkipped { frames: 1 }];
+    assert_eq!(
+      report(&seekable, &frames),
+      &skipped[..usize::from(compared)],
+      "{bit}"
+    );
+    // Too few for FFmpeg's probe, alike or not (W15).
+    let short = [
+      Uncarried::LowProbeScore { chained: 3 },
+      Uncarried::ShortStream { frames: 2 },
+    ];
+    assert_eq!(
+      report(&seekable, &frames[..2]),
+      &short[..1 + usize::from(compared)],
+      "{bit}"
+    );
+  }
+  let mut frames = vec![silent(plain); 20];
+  frames[0] = silent(flipped(plain, 1 << 3));
+  frames[1] = silent(flipped(plain, 1 << 2));
+  assert_eq!(
+    report(&seekable, &frames),
+    [Uncarried::FramesSkipped { frames: 2 }]
+  );
+
+  // Miri takes the bits alone: a stream of 64 KiB is slow there.
+  if cfg!(miri) {
+    return;
+  }
+
+  // Frames each unlike the next in the copyright bit, of 128 kbit/s and
+  // 160, the first `padded` of them padded.
+  let frame = |index: usize, bit_rate: u32, padding: bool| {
+    let header = header(
+      Version::Mpeg1,
+      Layer::III,
+      bit_rate,
+      0,
+      padding,
+      ChannelMode::Stereo,
+    );
+    silent(flipped(header, ((index % 2) as u32) << 3))
+  };
+  let alternating = |count: usize, faster: usize, padded: usize| -> Vec<Vec<u8>> {
+    (0..count)
+      .map(|index| frame(index, if index < faster { 10 } else { 9 }, index < padded))
+      .collect()
+  };
+  let bytes = |frames: &[Vec<u8>]| frames.iter().map(Vec::len).sum::<usize>();
+  let id3v1 = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("W14"));
+  // The ID3v2 tag FFmpeg reads before its search, which counts none of it.
+  let title = [TextFrame::new(FrameId::TIT2, "W14")];
+  let id3v2 = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&title));
+  for (options, faster, padded, tagged) in [
+    (&seekable, 0, 69, 0),
+    (&seekable, 0, 70, 0),
+    (&id3v1, 3, 43, 128),
+    (&id3v1, 3, 44, 128),
+    (&id3v2, 0, 69, 0),
+    (&id3v2, 0, 70, 0),
+  ] {
+    let count = 157 - usize::from(tagged > 0);
+    let frames = alternating(count, faster, padded);
+    let searched = bytes(&frames) + tagged;
+    assert!((65_538..=65_539).contains(&searched));
+    let short = [Uncarried::ShortStream {
+      frames: count as u64,
+    }];
+    assert_eq!(
+      report(options, &frames),
+      &short[..usize::from(searched <= 65_538)],
+      "{searched}"
+    );
+  }
+
+  // A pair that starts at the search's last place, and one a byte past
+  // it.
+  for (padded, at) in [(66, 65_535), (67, 65_536)] {
+    let mut frames = alternating(157, 0, padded);
+    frames.extend((0..3).map(|_| frame(157, 9, false)));
+    assert_eq!(bytes(&frames[..157]), at);
+    let skipped = [Uncarried::FramesSkipped { frames: 157 }];
+    assert_eq!(
+      report(&seekable, &frames),
+      &skipped[..usize::from(at < 65_536)],
+      "{at}"
+    );
+  }
+
+  // Free format: frames of 1024 bytes, the first unlike the rest, behind
+  // a Xing frame of 1024, and without one.
+  let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
+  for (options, count, lines) in [
+    (&seekable, 63, &[Uncarried::FreeFormat][..]),
+    (
+      &unseekable,
+      64,
+      &[
+        Uncarried::FrameCount,
+        Uncarried::SeekTable,
+        Uncarried::AudioChecksum,
+        Uncarried::FreeFormat,
+      ][..],
+    ),
+  ] {
+    for padded in [2, 3] {
+      let frames: Vec<Vec<u8>> = (0..count)
+        .map(|index| {
+          let header = if index == 0 {
+            flipped(plain, 1 << 3)
+          } else {
+            plain
+          };
+          free_frame(header, 1024, index < padded, index as u64)
+        })
+        .collect();
+      let short = [Uncarried::ShortStream {
+        frames: count as u64,
+      }];
+      let mut expected = lines.to_vec();
+      expected.push(Uncarried::LowProbeScore { chained: 0 });
+      expected.extend_from_slice(&short[..usize::from(padded == 2)]);
+      assert_eq!(report(options, &frames), expected, "{count} {padded}");
+    }
+  }
+}
+
+/// **W15 — a file FFmpeg's probe is not sure of is reported, by the
+/// frames it chains.** FFmpeg is sure of a file as MPEG audio only
+/// where its probe chains seven frames from where the audio starts, the
+/// Xing frame among them: each at the last's length on, none holding more
+/// than two runs of four bytes alike its header in `MP3_MASK`, the
+/// seventh's header within the 1 MiB the probe reads (`mp3_read_probe`,
+/// B22 holds FFmpeg to it) — or, that chain broken, of a chain from a
+/// later frame past 200 frames, which the writer does not count, and
+/// reports too. Of every version and layer, one to ten
+/// frames, into a sink that seeks and one that does not, with and without
+/// either tag, the report names the frames chained where they are fewer
+/// than seven, and nothing of seven or more — as a model written out here
+/// of the file's bytes, by FFmpeg's own frame lengths, says
+/// ([`probe_report`]). Runs alike a frame's header end the chain at that
+/// frame: three within it — one of them starting right after its header,
+/// or five bytes before its end — or two and one reading on into the next frame's header or the ID3v1 tag's
+/// `TAG`, but not into the file's end, four bytes short of which the
+/// probe stops reading; and of the Xing frame, three in the encoder's
+/// name and the replay gain's peak. A tag that puts the
+/// seventh frame's header past the probe's 1 MiB is reported, a byte
+/// shorter not; a tag within 16 bytes of 1 MiB, which the probe does not
+/// skip, chains none; a tag of 1 MiB, which it scores 48 by, is not.
+#[test]
+fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
+  let unsure = |finished: &mpegoat::Finished| {
+    finished
+      .report()
+      .uncarried()
+      .iter()
+      .find_map(|line| match line {
+        Uncarried::LowProbeScore { chained } => Some(*chained),
+        _ => None,
+      })
+  };
+  let check = |options: &Options<'_>, frames: &[Vec<u8>], chained: Option<u64>, what: &str| {
+    let (stream, finished) = write(options, frames.iter().map(Vec::as_slice), |_| {});
+    assert_eq!(unsure(&finished), chained, "{what}");
+    let modelled = chained.map(|chained| Uncarried::LowProbeScore { chained });
+    assert_eq!(probe_report(&stream), modelled, "{what}: the model");
+  };
+
+  // Every version and layer.
+  let text = [TextFrame::new(FrameId::TIT2, "W15")];
+  // Miri takes the shortest frames, about the seventh, with both tags or
+  // neither.
+  let (counts, rates, tags): (&[u64], &[_], &[_]) = if cfg!(miri) {
+    (
+      &[6, 7],
+      &[(1, 2, ChannelMode::Mono)],
+      &[(false, false), (true, true)],
+    )
+  } else {
+    (
+      &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      &[
+        (1, 0, ChannelMode::Mono),
+        (1, 2, ChannelMode::Mono),
+        (14, 0, ChannelMode::Stereo),
+      ],
+      &[(false, false), (true, false), (false, true), (true, true)],
+    )
+  };
+  for version in [Version::Mpeg1, Version::Mpeg2, Version::Mpeg25] {
+    for layer in [Layer::I, Layer::II, Layer::III] {
+      for &(bit_rate, sample_rate, mode) in rates {
+        let frame = silent(header(version, layer, bit_rate, sample_rate, false, mode));
+        for &count in counts {
+          let frames = vec![frame.clone(); count as usize];
+          for sink in [Sink::Seekable, Sink::Unseekable] {
+            for &(id3v2, id3v1) in tags {
+              let mut options = Options::new(layer).with_sink(sink);
+              if id3v2 {
+                options = options.with_id3v2(Id3v2::new().with_text(&text));
+              }
+              if id3v1 {
+                options = options.with_id3v1(Id3v1::new().with_title("W15"));
+              }
+              let xing = u64::from(layer == Layer::III && sink == Sink::Seekable);
+              let chained = count + xing;
+              let what = format!(
+                "{version:?} {layer:?} {bit_rate} {sample_rate}: {count}, {sink:?}, {id3v2} {id3v1}"
+              );
+              check(&options, &frames, (chained < 7).then_some(chained), &what);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Runs alike a frame's header: copies of it, after its own, eight
+  // bytes apart.
+  let alike = |mut frame: Vec<u8>, runs: usize| {
+    let bytes = [frame[0], frame[1], frame[2], frame[3]];
+    for run in 0..runs {
+      frame[8 + 8 * run..12 + 8 * run].copy_from_slice(&bytes);
+    }
+    frame
+  };
+  // MPEG-1 layer III in joint stereo, marked original: under the mask, a
+  // last byte `0x44`, which `T` (0x54) is.
+  let joint = FrameHeader::from_bits(
+    header(
+      Version::Mpeg1,
+      Layer::III,
+      9,
+      0,
+      false,
+      ChannelMode::JointStereo,
+    )
+    .bits()
+      | 0x04,
+  )
+  .unwrap();
+  let bare = Options::new(Layer::III).with_sink(Sink::Unseekable);
+  let tailed = bare.with_id3v1(Id3v1::new().with_title("W15"));
+  for at in 0..7 {
+    for (runs, chained) in [(2, None), (3, Some(at as u64))] {
+      let mut frames = vec![silent(joint); 7];
+      frames[at] = alike(frames[at].clone(), runs);
+      check(
+        &bare,
+        &frames,
+        chained,
+        &format!("{runs} runs in frame {at}"),
+      );
+    }
+  }
+  // Two runs, and the frame's last bytes: its header whole, which the
+  // probe reads where anything follows; or its first three bytes, which
+  // read on into `TAG`'s `T` alike it, but not into the next frame's
+  // header.
+  let len = silent(joint).len();
+  for (last, ends) in [(4, [true, true, false]), (3, [true, false, false])] {
+    let mut seventh = alike(silent(joint), 2);
+    seventh[len - last..].copy_from_slice(&joint.to_bytes()[..last]);
+    let mut frames = vec![silent(joint); 6];
+    frames.push(seventh);
+    let [tag, more, end] = ends;
+    let ended = |ends: bool| ends.then_some(6);
+    check(
+      &tailed,
+      &frames,
+      ended(tag),
+      &format!("the last {last} before the ID3v1 tag"),
+    );
+    let mut eight = frames.clone();
+    eight.push(silent(joint));
+    check(
+      &bare,
+      &eight,
+      ended(more),
+      &format!("the last {last} before an eighth frame"),
+    );
+    check(
+      &bare,
+      &frames,
+      ended(end),
+      &format!("the last {last} at the file's end"),
+    );
+  }
+  // MPEG-1 layer III in one channel, marked copyright and original, of
+  // the emphasis CCITT J.17: under the mask a last byte `0xCF`, which the
+  // next header's first, `0xFF`, is. A frame ending in its header's first
+  // three bytes reads on into the next frame as a run alike it — but at
+  // the file's end, into nothing.
+  let marked = FrameHeader::from_bits(
+    header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Mono).bits() | 0x0F,
+  )
+  .unwrap();
+  let ending = |frame: Vec<u8>| {
+    let mut frame = alike(frame, 2);
+    frame[len - 3..].copy_from_slice(&marked.to_bytes()[..3]);
+    frame
+  };
+  for (at, chained) in [(3, Some(3)), (6, None)] {
+    let mut frames = vec![silent(marked); 7];
+    frames[at] = ending(frames[at].clone());
+    check(
+      &bare,
+      &frames,
+      chained,
+      &format!("frame {at} ending in its header"),
+    );
+  }
+  let mut frames = vec![silent(marked); 7];
+  frames[3] = alike(frames[3].clone(), 2);
+  check(&bare, &frames, None, "two runs in frame 3, and no more");
+  // A run five bytes before a frame's end, the last the probe reads within
+  // the frame alone: of the third, it ends the chain there.
+  for (runs, chained) in [(1, None), (2, Some(3))] {
+    let mut frames = vec![silent(joint); 7];
+    let mut third = alike(frames[3].clone(), runs);
+    third[len - 5..len - 1].copy_from_slice(&joint.to_bytes());
+    frames[3] = third;
+    check(
+      &bare,
+      &frames,
+      chained,
+      &format!("{runs} runs and one five bytes before frame 3's end"),
+    );
+  }
+  // A run from the byte after the header, the first the probe reads: with
+  // two more, it ends the chain at its frame; with one more, it does not.
+  for at in [0, 3, 6] {
+    for (runs, chained) in [(1, None), (2, Some(at as u64))] {
+      let mut frames = vec![silent(joint); 7];
+      let mut frame = alike(frames[at].clone(), runs);
+      frame[4..8].copy_from_slice(&joint.to_bytes());
+      frames[at] = frame;
+      check(
+        &bare,
+        &frames,
+        chained,
+        &format!("{runs} runs and one right after frame {at}'s header"),
+      );
+    }
+  }
+  // The Xing frame's runs alike its own header: two in the encoder's name
+  // and one in the replay gain's peak end the chain at it, before seven
+  // frames; the name's two alone do not.
+  let seekable = Options::new(Layer::III);
+  let (_, finished) = write(&seekable, [&silent(joint)[..]], |_| {});
+  let xing: [u8; 4] = *finished
+    .patch()
+    .expect("a patch")
+    .bytes()
+    .first_chunk()
+    .unwrap();
+  // Alike it under the mask, of no zero byte, as the name must be: the
+  // bit rate's and the mode extension's bits set, which the mask leaves.
+  let run = [xing[0], xing[1], xing[2] | 0xF0, xing[3] | 0x30];
+  let mut name = [b' '; 9];
+  name[..4].copy_from_slice(&run);
+  name[5..].copy_from_slice(&run);
+  let named = seekable.with_encoder(Encoder::new(&name).expect("a name"));
+  let frames = vec![silent(joint); 7];
+  for (peak, chained) in [(0, None), (u32::from_be_bytes(run), Some(0))] {
+    let (stream, finished) = write(&named, frames.iter().map(Vec::as_slice), |writer| {
+      writer.set_replay_gain(ReplayGain::new().with_peak(peak));
+    });
+    let what = format!("the Xing frame's runs, of a peak of {peak:#x}");
+    assert_eq!(unsure(&finished), chained, "{what}");
+    let modelled = chained.map(|chained| Uncarried::LowProbeScore { chained });
+    assert_eq!(probe_report(&stream), modelled, "{what}: the model");
+  }
+
+  // The 1 MiB the probe reads, of ten frames of 417 bytes: the seventh's
+  // header starts 2502 bytes after the tag, and is read where its four
+  // bytes end within the 1 MiB.
+  if cfg!(miri) {
+    return;
+  }
+  let frames = vec![
+    silent(header(
+      Version::Mpeg1,
+      Layer::III,
+      9,
+      0,
+      false,
+      ChannelMode::Stereo
+    ));
+    10
+  ];
+  const MIB: u64 = 1 << 20;
+  for sink in [Sink::Seekable, Sink::Unseekable] {
+    let sized = |len: u64| {
+      let options = Options::new(Layer::III).with_sink(sink);
+      let base = Writer::open(&options.with_id3v2(Id3v2::new().with_text(&text).with_padding(0)))
+        .unwrap()
+        .1
+        .len();
+      let padding = u32::try_from(len - base).unwrap();
+      let tag = Id3v2::new().with_text(&text).with_padding(padding);
+      let (_, head) = Writer::open(&options.with_id3v2(tag)).unwrap();
+      assert_eq!(head.len(), len);
+      options.with_id3v2(tag)
+    };
+    let seventh = 6 * 417;
+    for (len, chained) in [
+      (MIB - 4 - seventh - 1, None),
+      (MIB - 4 - seventh, Some(6)),
+      (MIB - 17, Some(1)),
+      (MIB - 16, Some(0)),
+      (MIB - 1, Some(0)),
+      (MIB, None),
+    ] {
+      check(
+        &sized(len),
+        &frames,
+        chained,
+        &format!("a tag of {len} bytes, {sink:?}"),
+      );
+    }
+  }
+}
