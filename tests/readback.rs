@@ -4183,13 +4183,13 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       );
 
       // libmpg123 read as a stream — by its path, over a pipe, and fed,
-      // of its default flags: the frames written, where they were
-      // written, to the samples written, and at the track's end, or where
-      // the feed is spent, the samples written as the length. Before, over
-      // a pipe it knows no length (`MPG123_ERR`); fed, it states where it
-      // stands, 0; by its path, it guesses by the file's size (printed).
-      // Of free format, over a pipe it fails, as of the frames written
-      // whole.
+      // of its default flags but gapless decoding: the frames written,
+      // where they were written, to the samples written, and at the
+      // track's end, or where the feed is spent, the samples written as
+      // the length. Before, over a pipe it knows no length (`MPG123_ERR`);
+      // fed, it states where it stands, 0; by its path, it guesses by the
+      // file's size (printed). Of free format, over a pipe it fails, as of
+      // the frames written whole.
       let read = corpus.mpg123_streams(&file);
       for (how, read, whole, end) in [
         ("path", &read.path, &streamed.path, support::MPG123_DONE),
