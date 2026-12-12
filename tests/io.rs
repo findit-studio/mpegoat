@@ -429,9 +429,16 @@ fn a3_a_sinks_fault_is_named_and_never_written_over() {
           Err(error) => error,
         };
         // With a fault of `finish`'s own, what the stream was is handed
-        // back as `Ok` would have handed it.
+        // back as `Ok` would have handed it — but after the patch was
+        // taken whole, where the sink may not have delivered it: none.
         if fault.is_none() {
-          assert_eq!(stated(error.finished()), stated(&model), "{what}");
+          let after_patch = fails >= clean.len() - 3;
+          assert_eq!(error.may_be_torn(), after_patch, "{what}");
+          assert_eq!(
+            error.finished().map(stated),
+            (!after_patch).then(|| stated(&model)),
+            "{what}"
+          );
         }
         let (later, _, _) = error.into_parts();
         match fault {
@@ -738,7 +745,10 @@ fn a6_a_sink_that_appends_is_told_of() {
     writer.write_frame(frame).expect("a frame");
   }
   let error = writer.finish().expect_err("the patch went elsewhere");
-  moved((error.fault(), error.finished()), "in memory");
+  moved(
+    (error.fault(), error.finished().expect("handed back")),
+    "in memory",
+  );
   assert!(sink.held == appended);
 
   // POSIX states it of a file opened with `O_APPEND`: the offset is set
@@ -760,7 +770,10 @@ fn a6_a_sink_that_appends_is_told_of() {
       writer.write_frame(frame).expect("a frame");
     }
     let error = writer.finish().expect_err("the patch went elsewhere");
-    moved((error.fault(), error.finished()), "a file");
+    moved(
+      (error.fault(), error.finished().expect("handed back")),
+      "a file",
+    );
     assert!(std::fs::read(&path).expect("read") == appended);
 
     // Written to and never back: a whole stream, and the loss by name.
@@ -835,8 +848,9 @@ fn a7_a_moved_sinks_report_is_handed_back() {
 
   let error = unfinished(true).finish().expect_err("the sink was moved");
   assert!(error.fault().is_moved(), "{error}");
-  assert_eq!(*error.finished().report(), *finished.report());
-  assert_eq!(stated(error.finished()), stated(&finished));
+  let handed = error.finished().expect("handed back");
+  assert_eq!(*handed.report(), *finished.report());
+  assert_eq!(stated(handed), stated(&finished));
   let (_, mut file, _) = error.into_parts();
   let mut held = Vec::new();
   file.seek(SeekFrom::Start(0)).unwrap();
@@ -907,7 +921,7 @@ fn a8_a_sink_that_appends_is_told_of_whatever_befalls_the_tail() {
       ),
       "{what}"
     );
-    assert_eq!(stated(error.finished()), stated(&model), "{what}");
+    assert_eq!(error.finished().map(stated), Some(stated(&model)), "{what}");
     assert!(sink.held == appended[..kept], "{what}");
     assert_eq!(sink.flushes, usize::from(kept == appended.len()), "{what}");
   }
@@ -985,6 +999,238 @@ fn a9_a_sink_that_puts_the_byte_elsewhere_gets_nothing_more() {
       at + 1
     )
   );
-  assert_eq!(stated(error.finished()), stated(&model));
+  assert_eq!(error.finished().map(stated), Some(stated(&model)));
   assert!(sink.inner.get_ref() == &astray);
+}
+
+/// What a [`Tearing`] sink fails after it took the patch whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+  /// The seek back to where the frames end.
+  SeekBack,
+  /// The tail's write.
+  Tail,
+  /// The flush.
+  Flush,
+}
+
+/// A sink in memory that, once sent back to the patch's place, takes the
+/// patch's first byte, then of the rest `keep` bytes, at most `most` a
+/// write, each write that takes some after one interrupted where
+/// `interrupts` — and then fails every write: by an error, or by taking
+/// nothing where `zero`. Of `keep` none, it takes the rest whole, and
+/// fails what `then` names, where it names one.
+#[derive(Debug, Default)]
+struct Tearing {
+  inner: Cursor<Vec<u8>>,
+  back: bool,
+  first: bool,
+  keep: Option<usize>,
+  most: usize,
+  interrupts: bool,
+  interrupted: bool,
+  zero: bool,
+  then: Option<Then>,
+  patched: bool,
+}
+
+impl Write for Tearing {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    if !self.back {
+      return self.inner.write(bytes);
+    }
+    if !self.first {
+      self.first = true;
+      return self.inner.write(&bytes[..1]);
+    }
+    if self.patched {
+      if self.then == Some(Then::Tail) {
+        return Err(io::Error::other("the tail fails"));
+      }
+      return self.inner.write(bytes);
+    }
+    let room = self.keep.unwrap_or(usize::MAX);
+    if room == 0 {
+      return match self.zero {
+        true => Ok(0),
+        false => Err(io::Error::other("the patch fails")),
+      };
+    }
+    if self.interrupts && !self.interrupted {
+      self.interrupted = true;
+      return Err(io::ErrorKind::Interrupted.into());
+    }
+    self.interrupted = false;
+    let took = self
+      .inner
+      .write(&bytes[..bytes.len().min(self.most).min(room)])?;
+    if let Some(keep) = &mut self.keep {
+      *keep -= took;
+    }
+    Ok(took)
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    match self.then {
+      Some(Then::Flush) => Err(io::Error::other("the flush fails")),
+      _ => Ok(()),
+    }
+  }
+}
+
+impl Seek for Tearing {
+  fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+    if let SeekFrom::Start(_) = to {
+      if self.back {
+        // The seek back to where the frames end: the patch was taken.
+        self.patched = true;
+        if self.then == Some(Then::SeekBack) {
+          return Err(io::Error::other("the seek back fails"));
+        }
+      }
+      self.back = true;
+    }
+    self.inner.seek(to)
+  }
+}
+
+/// **A10 — a patch the sink took only part of is told of as torn, and
+/// hands back no account of the stream.** The rest of the patch, after
+/// its first byte, is written by `Write::write` with the bytes the sink
+/// takes counted — of a write that fails it took none — an interrupted
+/// write tried again and a write of nothing taken for a sink that takes no
+/// more. A sink that takes `K` bytes of the rest and then fails, by an
+/// error or by taking nothing, whether it takes them at once or a few at
+/// a write, interrupted before each or not: of `K` none, the Xing frame is
+/// as reserved, and `finish` answers the sink's error at the patch, with
+/// what the stream was, as before; of `K` some — one, the header's last
+/// bytes, the tag's, the counts', the table's, the LAME extension's, all
+/// but one — the frame is part patch, part reservation, and `finish`
+/// answers it torn, naming the bytes taken, with the sink's own error and
+/// no account of the stream. The sink holds the stream to the frames'
+/// end, no tail, its frame the patch's first `K + 1` bytes and the
+/// reservation's after. A sink that takes the rest whole, interrupted,
+/// a few bytes a write, is finished. One that takes it whole and then
+/// fails the seek back, the tail or the flush answers that fault, with no
+/// account of the stream either: it may hold the patch undelivered.
+#[test]
+fn a10_a_patch_taken_in_part_is_told_of_as_torn() {
+  let text = [TextFrame::new(FrameId::TIT2, "A10")];
+  let options = Options::new(Layer::III)
+    .with_id3v2(Id3v2::new().with_text(&text))
+    .with_id3v1(Id3v1::new().with_title("A10"));
+  let frames = frames(Layer::III, 10);
+  let (patched, model) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  let patch = model.patch().expect("a patch");
+  let (at, bytes) = (patch.offset() as usize, patch.bytes());
+  let end = patched.len() - model.tail().len();
+  let reserved = support::reserved(bytes, &frames[0]);
+  let rest = bytes.len() - 1;
+  let mut cut = patched[..end].to_vec();
+  cut[at..at + bytes.len()].copy_from_slice(&reserved);
+
+  // `finish`'s own answer, as large as it is for the reason `finish`
+  // allows it: it hands back what the stream was by value.
+  #[allow(clippy::result_large_err)]
+  let finish = |sink: Tearing| {
+    let mut writer = SinkWriter::open(sink, &options).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    writer.finish()
+  };
+
+  // The tag's place in the frame: after the header and side information.
+  let tag = 4 + 32;
+  for keep in [
+    0,
+    1,
+    2,
+    3,
+    tag - 1,
+    tag + 2,
+    tag + 6,
+    tag + 10,
+    tag + 60,
+    tag + 130,
+    tag + 150,
+    rest - 1,
+  ] {
+    for (most, interrupts, zero) in [
+      (usize::MAX, false, false),
+      (5, true, false),
+      (7, false, true),
+      (usize::MAX, true, true),
+    ] {
+      let what = format!("{keep} of {rest}, {most} a write, interrupted {interrupts}, zero {zero}");
+      let error = finish(Tearing {
+        keep: Some(keep),
+        most,
+        interrupts,
+        zero,
+        ..Tearing::default()
+      })
+      .expect_err("the sink fails the patch");
+      let fault = error.fault();
+      assert_eq!(fault.stage(), Stage::Patch, "{what}");
+      assert!(!fault.is_moved() && !fault.is_after_failure(), "{what}");
+      let kind = if zero {
+        io::ErrorKind::WriteZero
+      } else {
+        io::ErrorKind::Other
+      };
+      assert_eq!(fault.io_error().map(io::Error::kind), Some(kind), "{what}");
+      assert_eq!(fault.is_torn(), keep > 0, "{what}");
+      assert_eq!(error.may_be_torn(), keep > 0, "{what}");
+      assert_eq!(
+        error.finished().map(stated),
+        (keep == 0).then(|| stated(&model)),
+        "{what}"
+      );
+      if keep > 0 {
+        assert!(
+          fault.to_string().starts_with(&format!(
+            "Patch: the sink took {keep} of the {rest} bytes of the patch after its first, and \
+               failed: "
+          )),
+          "{what}: {fault}"
+        );
+      }
+      let (_, sink, _) = error.into_parts();
+      let mut torn = cut.clone();
+      torn[at..at + 1 + keep].copy_from_slice(&bytes[..1 + keep]);
+      assert!(*sink.inner.get_ref() == torn, "{what}");
+    }
+  }
+
+  // The rest taken whole, interrupted, a few bytes a write.
+  let (sink, finished) = finish(Tearing {
+    most: 3,
+    interrupts: true,
+    ..Tearing::default()
+  })
+  .expect("finished");
+  assert!(*sink.inner.get_ref() == patched);
+  assert_eq!(stated(&finished), stated(&model));
+
+  // And then the seek back, the tail or the flush failing.
+  for (then, stage) in [
+    (Then::SeekBack, Stage::Patch),
+    (Then::Tail, Stage::Tail),
+    (Then::Flush, Stage::Flush),
+  ] {
+    let error = finish(Tearing {
+      most: usize::MAX,
+      then: Some(then),
+      ..Tearing::default()
+    })
+    .expect_err("the sink fails after the patch");
+    let fault = error.fault();
+    assert_eq!(fault.stage(), stage, "{then:?}");
+    assert!(!fault.is_torn() && fault.io_error().is_some(), "{then:?}");
+    assert!(
+      error.may_be_torn() && error.finished().is_none(),
+      "{then:?}"
+    );
+  }
 }

@@ -22,7 +22,9 @@
 //! written, and the next may be handed in. A fault of `finish`'s is a
 //! [`FinishError`], which hands back the sink and what the stream was —
 //! the report whole, the lines only `finish` learns of among it — as
-//! `Ok` would have, by value: nothing is allocated for it.
+//! `Ok` would have, by value: nothing is allocated for it. But where the
+//! Xing frame on the sink may be torn, it hands back no account of the
+//! stream at all ([below](#what-a-fault-of-finish-leaves)).
 //!
 //! # The one seek back
 //!
@@ -63,6 +65,36 @@
 //! not find it, for the stray byte before the tag sends it looking for a
 //! frame, past the tag. Any other sink gets nothing more. Open such a sink with
 //! [`SinkWriter::open_unseekable`]: it is written to, and never back.
+//!
+//! # What a fault of `finish` leaves
+//!
+//! Over a sink that seeks, `finish` asks where the sink stands, seeks to
+//! the patch's place, writes the patch's first byte, asks where the sink
+//! stands again, writes the rest of the patch, seeks back to where the
+//! frames end, writes the tail, and flushes; over a sink that does not,
+//! it writes the tail and flushes. A write the sink fails took none of
+//! that write's bytes, as `Write::write` promises, so the adapter counts
+//! the bytes of the patch it took. What a sink took it may still hold
+//! undelivered — a `BufWriter` holds what it takes until it is flushed or
+//! seeks — and a fault in delivering it may leave any part of it out: of
+//! every fault, the file ends where the sink stopped delivering, or
+//! sooner. Beyond that, by the fault [`FinishError`] carries:
+//!
+//! | the fault | what the sink holds | what the stream was ([`FinishError::finished`]) |
+//! |---|---|---|
+//! | after an earlier write failed ([`SinkFault::is_after_failure`]) | the stream cut where that write failed, the Xing frame as reserved | handed back |
+//! | moved, before a byte was written ([`SinkFault::is_moved`]) | the frames, the Xing frame as reserved, no tail | handed back |
+//! | moved, the patch's first byte put where the frames end: a sink that appends | the frames, the Xing frame as reserved, the stray byte, and the tail — missing or partial where writing it or the flush failed | handed back |
+//! | moved, the first byte put elsewhere | the frames, the Xing frame as reserved, no tail, and the byte where the sink put it | handed back |
+//! | the sink's error asking where it stands, seeking to the patch's place, writing the patch's first byte, or asking where it stands after it (`Stage::Patch`) | the frames, the Xing frame as reserved — the first byte is the reservation's own, wherever the sink put it — no tail | handed back |
+//! | the sink's error writing the rest of the patch, of none of it taken (`Stage::Patch`) | the same: the Xing frame as reserved, no tail | handed back |
+//! | torn: the sink took some of the rest, not all, and failed ([`SinkFault::is_torn`]) | the Xing frame part patch, part reservation, no tail: a file to throw away | none ([`FinishError::may_be_torn`]) |
+//! | the sink's error seeking back after taking the patch whole (`Stage::Patch`), writing the tail (`Stage::Tail`) or flushing (`Stage::Flush`) | the patch taken, but not known to be delivered — a sink that holds it may have delivered part, and the frame be torn — and the tail missing, partial or undelivered: a file to throw away | none ([`FinishError::may_be_torn`]) |
+//! | of a sink that does not seek, the sink's error writing the tail or flushing | the frames and the tail as far as the sink delivered them | handed back |
+//!
+//! No reader's account of a torn frame is to be trusted, and the adapter
+//! works out nothing of which bytes of it landed: a file of which
+//! [`FinishError::may_be_torn`] is true is not the stream.
 
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -117,6 +149,17 @@ enum FaultCause {
   /// place, after the patch's first byte is.
   #[error("the sink stands at byte {found}, and the stream has it at {expected}")]
   Moved { expected: u64, found: u64 },
+  /// The sink took some of the patch after its first byte, not all, and
+  /// failed.
+  #[error(
+    "the sink took {taken} of the {of} bytes of the patch after its first, and failed: {error}"
+  )]
+  Torn {
+    taken: usize,
+    of: usize,
+    #[source]
+    error: io::Error,
+  },
 }
 
 impl SinkFault {
@@ -132,12 +175,22 @@ impl SinkFault {
     self.stage
   }
 
-  /// The sink's own error, where the fault is one.
+  /// The sink's own error, where the fault is one — a torn patch's
+  /// among them.
   pub const fn io_error(&self) -> Option<&io::Error> {
     match &self.cause {
-      FaultCause::Io(error) => Some(error),
+      FaultCause::Io(error) | FaultCause::Torn { error, .. } => Some(error),
       _ => None,
     }
+  }
+
+  /// Whether the sink took some of the patch after its first byte, not
+  /// all, and failed: the Xing frame on the sink is then part patch, part
+  /// reservation — torn — and no reader's account of it is to be trusted.
+  /// `finish` hands back nothing of what the stream was with it
+  /// ([`FinishError::finished`]).
+  pub const fn is_torn(&self) -> bool {
+    matches!(self.cause, FaultCause::Torn { .. })
   }
 
   /// Whether this is the answer to a call made after an earlier write
@@ -186,13 +239,15 @@ pub enum WriteError {
 }
 
 /// Why [`SinkWriter::finish`] did not end the stream: the sink's fault,
-/// and with it the sink and what the stream was — its report among it,
-/// the lines only `finish` learns of too — handed back all the same, by
-/// value, as `Ok` hands them.
+/// and with it the sink and — unless the Xing frame on the sink may be
+/// torn — what the stream was, its report among it, the lines only
+/// `finish` learns of too, handed back all the same, by value, as `Ok`
+/// hands them. What each fault leaves on the sink, the module says
+/// ([`self`](crate::io#what-a-fault-of-finish-leaves)).
 pub struct FinishError<W> {
   fault: SinkFault,
   sink: W,
-  finished: Finished,
+  finished: Option<Finished>,
 }
 
 impl<W> FinishError<W> {
@@ -203,8 +258,23 @@ impl<W> FinishError<W> {
 
   /// What the stream was: its report, its tail and its patch, as `Ok`
   /// would have handed them — whatever of them the fault left unwritten.
-  pub const fn finished(&self) -> &Finished {
-    &self.finished
+  /// None where the Xing frame on the sink may be torn
+  /// ([`may_be_torn`](Self::may_be_torn)): no account of a whole stream
+  /// is handed back with a file that may not hold one.
+  pub const fn finished(&self) -> Option<&Finished> {
+    self.finished.as_ref()
+  }
+
+  /// Whether the Xing frame on the sink may be torn — part patch, part
+  /// reservation — so that the file is to be thrown away: where the sink
+  /// took some of the patch after its first byte and failed
+  /// ([`SinkFault::is_torn`]), or took it all and `finish` then failed —
+  /// seeking back to where the frames end, writing the tail, or flushing —
+  /// for a sink may hold what it took and not yet have delivered it, as a
+  /// `BufWriter` does until it is flushed or seeks, and fail delivering
+  /// part of it. Nothing is worked out of which bytes landed.
+  pub const fn may_be_torn(&self) -> bool {
+    self.finished.is_none()
   }
 
   /// The sink.
@@ -212,8 +282,9 @@ impl<W> FinishError<W> {
     &self.sink
   }
 
-  /// The fault, the sink and what the stream was.
-  pub fn into_parts(self) -> (SinkFault, W, Finished) {
+  /// The fault, the sink and what the stream was, where it is handed back
+  /// ([`finished`](Self::finished)).
+  pub fn into_parts(self) -> (SinkFault, W, Option<Finished>) {
     (self.fault, self.sink, self.finished)
   }
 }
@@ -390,11 +461,27 @@ impl<W: Write> SinkWriter<W> {
     let finished = writer.finish();
     match end(&mut sink, &finished, seek, start, failed) {
       Ok(()) => Ok((sink, finished)),
-      Err(fault) => Err(FinishError {
+      Err(Ended { fault, may_be_torn }) => Err(FinishError {
         fault,
         sink,
-        finished,
+        finished: (!may_be_torn).then_some(finished),
       }),
+    }
+  }
+}
+
+/// A fault of `finish`'s, and whether the Xing frame on the sink may be
+/// torn by it ([`FinishError::may_be_torn`]).
+struct Ended {
+  fault: SinkFault,
+  may_be_torn: bool,
+}
+
+impl From<SinkFault> for Ended {
+  fn from(fault: SinkFault) -> Self {
+    Self {
+      fault,
+      may_be_torn: false,
     }
   }
 }
@@ -407,13 +494,19 @@ fn end<W: Write>(
   seek: Option<fn(&mut W, SeekFrom) -> io::Result<u64>>,
   start: u64,
   failed: bool,
-) -> Result<(), SinkFault> {
+) -> Result<(), Ended> {
   if failed {
-    return Err(SinkFault {
-      stage: Stage::Tail,
-      cause: FaultCause::Failed,
-    });
+    return Err(
+      SinkFault {
+        stage: Stage::Tail,
+        cause: FaultCause::Failed,
+      }
+      .into(),
+    );
   }
+  // Whether the sink took the patch whole: a fault after it may leave the
+  // frame torn all the same, for the sink may not have delivered it.
+  let mut patched = false;
   let tail = finished.tail();
   // The fault of a sink that writes at its end wherever it was sent: told
   // once the tail is written after the patch's first byte.
@@ -430,7 +523,7 @@ fn end<W: Write>(
     let end = seek(sink, SeekFrom::Current(0)).map_err(fault)?;
     let expected = start.saturating_add(finished.len() - tail.len() as u64);
     if end != expected {
-      return Err(moved(expected, end));
+      return Err(moved(expected, end).into());
     }
     let at = start.saturating_add(patch.offset());
     seek(sink, SeekFrom::Start(at)).map_err(fault)?;
@@ -443,15 +536,53 @@ fn end<W: Write>(
     sink.write_all(first).map_err(fault)?;
     let found = seek(sink, SeekFrom::Current(0)).map_err(fault)?;
     if found == at.saturating_add(1) {
-      sink.write_all(rest).map_err(fault)?;
-      seek(sink, SeekFrom::Start(end)).map_err(fault)?;
+      // The rest, by `Write::write`, counting the bytes the sink takes —
+      // not `write_all`, which loses the count where it fails. Of a write
+      // that fails, `Write::write` says: "If an error is returned then no
+      // bytes in the buffer were written to this writer." So the bytes
+      // taken are those of the calls before, and none more. As
+      // `write_all`, it tries an interrupted write again, and takes a
+      // write of nothing for a sink that takes no more.
+      let mut taken = 0;
+      while taken < rest.len() {
+        let error = match sink.write(&rest[taken..]) {
+          Ok(0) => io::Error::from(io::ErrorKind::WriteZero),
+          Ok(took) => {
+            taken += took.min(rest.len() - taken);
+            continue;
+          }
+          Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+          Err(error) => error,
+        };
+        // Of none taken, the frame is as reserved: its first byte is the
+        // reservation's. Of some, it is torn.
+        return Err(match taken {
+          0 => fault(error).into(),
+          _ => Ended {
+            fault: SinkFault {
+              stage: Stage::Patch,
+              cause: FaultCause::Torn {
+                taken,
+                of: rest.len(),
+                error,
+              },
+            },
+            may_be_torn: true,
+          },
+        });
+      }
+      patched = true;
+      seek(sink, SeekFrom::Start(end)).map_err(|error| Ended {
+        fault: fault(error),
+        may_be_torn: true,
+      })?;
     } else if found == end.saturating_add(1) {
       // It put the byte where the frames end: it writes at its end, and the
       // tail written after the byte still ends the file, as an ID3v1 tag
       // must.
       appends = Some(moved(at.saturating_add(1), found));
     } else {
-      return Err(moved(at.saturating_add(1), found));
+      return Err(moved(at.saturating_add(1), found).into());
     }
   }
   let written = if tail.is_empty() {
@@ -470,7 +601,10 @@ fn end<W: Write>(
   // is not written, and only a sink opened unseekable is written whole —
   // whatever then befell the tail or the flush.
   match appends {
-    Some(moved) => Err(moved),
-    None => flushed,
+    Some(moved) => Err(moved.into()),
+    None => flushed.map_err(|fault| Ended {
+      fault,
+      may_be_torn: patched,
+    }),
   }
 }

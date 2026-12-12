@@ -4138,11 +4138,12 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       .finish()
       .expect_err("the sink appends");
     assert!(error.fault().is_moved(), "{name}: {error}");
-    let patch = error.finished().patch().expect("a patch");
+    let handed = error.finished().expect("handed back");
+    let patch = handed.patch().expect("a patch");
     let head = patch.offset() as usize;
     let patch = patch.bytes().to_vec();
     let reserved = patch.len();
-    let tail = error.finished().tail().len();
+    let tail = handed.tail().len();
     let other = open("moved", false);
     let mut another = other.try_clone().expect("a second handle");
     let writer = written(other);
