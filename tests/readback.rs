@@ -4420,7 +4420,10 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// of a Xing frame holding three runs alike its header — in the encoder's
 /// name and the replay gain's peak — which ends the probe's chain at it —
 /// layers I and II hold neither tag nor a Xing frame, so one stream of
-/// each count — read through libavformat's
+/// each count — and of ten frames of layer I and seven of layer III, into
+/// a sink that does not seek, of a fourth frame holding runs alike its
+/// header from the byte after it on, three of which end the probe's chain
+/// there and two of which do not — read through libavformat's
 /// API as an application reads a stream, by its name of `.mp3` or `.mp2`,
 /// by a name of no extension, and over a pipe: the report names the probe
 /// unsure ([`Uncarried::LowProbeScore`]) of exactly the files FFmpeg's
@@ -4430,9 +4433,12 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// than the samples written, is reported: unsure, or of no two frames
 /// alike ([`Uncarried::ShortStream`]). Every file reported neither way
 /// FFmpeg decodes in all three to the samples written — frame by frame,
-/// the samples of the first frames of a stream of twelve. libmpg123's
-/// API decodes the same samples of every frame of every file — by its
-/// path, over a pipe and fed — but a lone frame of no Xing frame
+/// the samples of the first frames of a stream of twelve; of the runs, of
+/// no stream of twelve, every frame of layer I and every frame of layer
+/// III but the fourth, whose side information, a run's bytes, asks 511
+/// bytes of the frames before it. libmpg123's API decodes the same
+/// samples of every frame of every file — by its path, over a pipe and
+/// fed; of the runs, every frame — but a lone frame of no Xing frame
 /// ([`Uncarried::Unsynced`]): its probe takes no part.
 #[test]
 #[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
@@ -4494,8 +4500,11 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
   }
 
   let text = [TextFrame::new(FrameId::TIT2, "B22")];
-  // Each stream: its name, its source, its frames, and its report.
-  let mut streams: Vec<(String, usize, usize, Vec<Uncarried>)> = Vec::new();
+  // Each stream: its name, its source — none of a stream whose frames are
+  // not a source's — its frames, the frames FFmpeg decodes of them, and its
+  // report.
+  type Stream = (String, Option<usize>, usize, usize, Vec<Uncarried>);
+  let mut streams: Vec<Stream> = Vec::new();
   let (mut named, mut bare) = (Vec::new(), Vec::new());
   for (index, (source, layer, frames)) in sources.iter().enumerate() {
     let extension = if *layer == Layer::III { "mp3" } else { "mp2" };
@@ -4570,9 +4579,59 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
         assert_eq!(unsure, Vec::from_iter(probe_report(&stream)), "{name}");
         named.push(corpus.put(&format!("{name}.{extension}"), &stream));
         bare.push(corpus.put(&name, &stream));
-        streams.push((name, index, count, report));
+        streams.push((name, Some(index), count, count, report));
       }
     }
+  }
+  // Runs alike a frame's header from the byte after it, the first the
+  // probe reads (W15): in the fourth frame of ten of MPEG-1 layer I at
+  // 224 kbit/s and 32 kHz in one channel, at 4, 100 and 200 — which
+  // FFmpeg scores 1 — or at 4 and 100; and in the fourth of seven of
+  // layer III in joint stereo, marked original, at 4, 8 and 16 or at 4
+  // and 8. Their frames are no source's, and of them the frames each
+  // reader decodes are counted: every frame, but that FFmpeg decodes none
+  // of layer III's fourth, whose side information then opens with a
+  // main_data_begin of 511 bytes, more than the frames before it left —
+  // the frame's own, not the probe's — where libmpg123 decodes it.
+  let joint = FrameHeader::from_bits(
+    header(
+      Version::Mpeg1,
+      Layer::III,
+      9,
+      0,
+      false,
+      ChannelMode::JointStereo,
+    )
+    .bits()
+      | 0x04,
+  )
+  .unwrap();
+  let layer_one = header(Version::Mpeg1, Layer::I, 7, 2, false, ChannelMode::Mono);
+  for (first, count, decodable, ats) in [
+    (layer_one, 10, 10, &[4, 100, 200][..]),
+    (layer_one, 10, 10, &[4, 100]),
+    (joint, 7, 6, &[4, 8, 16]),
+    (joint, 7, 6, &[4, 8]),
+  ] {
+    let mut frames = vec![silent(first); count];
+    for &at in ats {
+      frames[3][at..at + 4].copy_from_slice(&first.to_bytes());
+    }
+    let layer = first.layer();
+    let options = Options::new(layer).with_sink(Sink::Unseekable);
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    let name = format!("runs-{layer:?}-{}", ats.len());
+    let report = finished.report().uncarried().to_vec();
+    let unsure: Vec<_> = report
+      .iter()
+      .filter(|line| matches!(line, Uncarried::LowProbeScore { .. }))
+      .copied()
+      .collect();
+    assert_eq!(unsure, Vec::from_iter(probe_report(&stream)), "{name}");
+    let extension = if layer == Layer::III { "mp3" } else { "mp2" };
+    named.push(corpus.put(&format!("{name}.{extension}"), &stream));
+    bare.push(corpus.put(&name, &stream));
+    streams.push((name, None, count, decodable, report));
   }
   let readings: [(&str, Vec<_>); 3] = [
     ("by its name", corpus.avformat_read(&named, false)),
@@ -4584,7 +4643,7 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
   let twelve = |index: usize| {
     streams
       .iter()
-      .position(|(_, of, count, _)| *of == index && *count == 12)
+      .position(|(_, of, count, _, _)| *of == Some(index) && *count == 12)
       .expect("the stream of twelve")
   };
   let decoded: Vec<_> = (0..sources.len())
@@ -4601,7 +4660,7 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
     .collect();
 
   let (mut unsure, mut misread) = (0, 0);
-  for (at, (name, index, count, report)) in streams.iter().enumerate() {
+  for (at, (name, index, count, decodable, report)) in streams.iter().enumerate() {
     let probed_unsure = report
       .iter()
       .any(|line| matches!(line, Uncarried::LowProbeScore { .. }));
@@ -4609,13 +4668,17 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
       frames: *count as u64,
     });
     unsure += usize::from(probed_unsure);
-    let (of_twelve, whole) = &decoded[*index];
-    let written = &of_twelve[..*count];
+    let source = index.map(|index| &decoded[index]);
+    let written = source.map(|(of_twelve, _)| &of_twelve[..*count]);
     for (how, read) in &readings {
       let read = &read[at];
       let what = format!("{name}, {how}: {report:?}, {read:?}, written {written:?}");
       assert_eq!(probed_unsure, !read.sure(), "{what}");
-      let right = read.opened == 0 && read.format == "mp3" && read.frames == written;
+      let right = read.opened == 0
+        && read.format == "mp3"
+        && written.map_or(read.frames.len() == *decodable, |written| {
+          read.frames == written
+        });
       if !right {
         misread += 1;
         assert!(probed_unsure || short, "{what}");
@@ -4630,12 +4693,13 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
     // Xing frame, reported.
     let streamed = corpus.mpg123_streams(&bare[at]);
     for (how, read, of_twelve) in [
-      ("path", &streamed.path, &whole.path),
-      ("pipe", &streamed.pipe, &whole.pipe),
-      ("feed", &streamed.feed, &whole.feed),
+      ("path", &streamed.path, source.map(|(_, whole)| &whole.path)),
+      ("pipe", &streamed.pipe, source.map(|(_, whole)| &whole.pipe)),
+      ("feed", &streamed.feed, source.map(|(_, whole)| &whole.feed)),
     ] {
-      let same =
-        support::mpg123_audio(&read.frames) == support::mpg123_audio(&of_twelve.frames)[..*count];
+      let same = of_twelve.map_or(read.frames.len() == *count, |of_twelve| {
+        support::mpg123_audio(&read.frames) == support::mpg123_audio(&of_twelve.frames)[..*count]
+      });
       if !same {
         assert!(
           report.contains(&Uncarried::Unsynced) && *count == 1,

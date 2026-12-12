@@ -1833,8 +1833,8 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
 /// than seven, and nothing of seven or more — as a model written out here
 /// of the file's bytes, by FFmpeg's own frame lengths, says
 /// ([`probe_report`]). Runs alike a frame's header end the chain at that
-/// frame: three within it — one of them starting five bytes before its
-/// end — or two and one reading on into the next frame's header or the ID3v1 tag's
+/// frame: three within it — one of them starting right after its header,
+/// or five bytes before its end — or two and one reading on into the next frame's header or the ID3v1 tag's
 /// `TAG`, but not into the file's end, four bytes short of which the
 /// probe stops reading; and of the Xing frame, three in the encoder's
 /// name and the replay gain's peak. A tag that puts the
@@ -2020,6 +2020,22 @@ fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
       chained,
       &format!("{runs} runs and one five bytes before frame 3's end"),
     );
+  }
+  // A run from the byte after the header, the first the probe reads: with
+  // two more, it ends the chain at its frame; with one more, it does not.
+  for at in [0, 3, 6] {
+    for (runs, chained) in [(1, None), (2, Some(at as u64))] {
+      let mut frames = vec![silent(joint); 7];
+      let mut frame = alike(frames[at].clone(), runs);
+      frame[4..8].copy_from_slice(&joint.to_bytes());
+      frames[at] = frame;
+      check(
+        &bare,
+        &frames,
+        chained,
+        &format!("{runs} runs and one right after frame {at}'s header"),
+      );
+    }
   }
   // The Xing frame's runs alike its own header: two in the encoder's name
   // and one in the replay gain's peak end the chain at it, before seven
