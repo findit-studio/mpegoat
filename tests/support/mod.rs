@@ -991,21 +991,88 @@ impl Corpus {
         decoded: length[2].as_i64().expect("a length"),
       },
     };
-    let frames = read["frames"]
-      .as_array()
-      .expect("the frames")
-      .iter()
-      .map(|frame| Mpg123Frame {
-        at: frame[0].as_u64().expect("an offset"),
-        fresh: frame[1].as_u64().expect("a flag") != 0,
-        len: frame[2].as_u64().expect("a length"),
-        audio: Mpg123Audio {
-          bytes: frame[3].as_u64().expect("a count"),
-          digest: frame[4].as_u64().expect("a digest"),
-        },
-      })
-      .collect();
+    let frames = mpg123_frames_of(&read["frames"]);
     (Mpg123Tags { v1, v2 }, decoded, frames)
+  }
+
+  /// What libmpg123's API decodes of `file` read as an application reads
+  /// a stream (`mpg123-tags --stream`): by its path, over a pipe, where
+  /// it knows no file's length, and fed, 4096 bytes at a time — each of
+  /// the library's default flags, but gapless decoding off, a frame at a
+  /// time; and what it printed of warnings, reading it so.
+  pub fn mpg123_streams(&self, file: &Path) -> Mpg123Streams {
+    let output = Command::new("mpg123-tags")
+      .current_dir(self.dir.path())
+      .arg("--stream")
+      .arg(file)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| {
+        panic!("this law requires mpg123-tags (ci/tools.sh), and it does not run: {error}")
+      });
+    assert!(
+      output.status.success(),
+      "mpg123-tags --stream fails on {file:?}: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let read: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let one = |read: &serde_json::Value| Mpg123Stream {
+      opened: read["open"].as_i64().expect("a code"),
+      end: read["end"].as_i64().expect("a code"),
+      pcm: read["pcm"].as_u64().expect("a count") as usize,
+      length: (
+        read["length"][0].as_i64().expect("a length"),
+        read["length"][1].as_i64().expect("a length"),
+      ),
+      frames: mpg123_frames_of(&read["frames"]),
+    };
+    Mpg123Streams {
+      path: one(&read["path"]),
+      pipe: one(&read["pipe"]),
+      feed: one(&read["feed"]),
+      warnings: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+  }
+
+  /// Where FFmpeg lands, seeking `file` to the sample `target` as an
+  /// application seeks — `av_seek_frame`, backward, after
+  /// `avformat_find_stream_info`, with `AVFMT_FLAG_FAST_SEEK` where
+  /// `fast` — and what it says of it (`avformat-tags --seek`): of each of
+  /// the 64 frames it decodes after, the time it hands over with it,
+  /// its samples, and where in the audio FFmpeg decodes of `reference`
+  /// those samples stand.
+  pub fn avformat_seek(&self, file: &Path, reference: &Path, fast: bool, target: i64) -> AvSeek {
+    let output = Command::new("avformat-tags")
+      .current_dir(self.dir.path())
+      .args(["--seek", if fast { "fast" } else { "default" }])
+      .arg(target.to_string())
+      .arg(file)
+      .arg(reference)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| {
+        panic!("this law requires avformat-tags (ci/tools.sh), and it does not run: {error}")
+      });
+    assert!(
+      output.status.success(),
+      "avformat-tags --seek fails on {file:?}: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let read: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    AvSeek {
+      seek: read["seek"].as_i64().expect("a code"),
+      frames: read["frames"]
+        .as_array()
+        .expect("the frames")
+        .iter()
+        .map(|frame| AvSeekFrame {
+          pts: frame[0].as_i64().expect("a time"),
+          samples: frame[1].as_i64().expect("a count"),
+          found: Some(frame[2].as_i64().expect("a place")).filter(|&at| at >= 0),
+          matches: frame[3].as_u64().expect("a count"),
+        })
+        .collect(),
+    }
   }
 
   /// What libavformat's API hands an application of `file` once
@@ -1185,6 +1252,110 @@ pub struct Mpg123Picture {
 /// `mpg123_read`'s code of the track's end (`MPG123_DONE`, `mpg123.h` in
 /// mpg123 1.34.1).
 pub const MPG123_DONE: i64 = -12;
+
+/// The code of a feed spent (`MPG123_NEED_MORE`, `mpg123.h`).
+pub const MPG123_NEED_MORE: i64 = -10;
+
+/// `mpg123_length64`'s answer where it knows no length (`MPG123_ERR`).
+pub const MPG123_ERR: i64 = -1;
+
+/// The frames of `mpg123-tags`' output.
+fn mpg123_frames_of(frames: &serde_json::Value) -> Vec<Mpg123Frame> {
+  frames
+    .as_array()
+    .expect("the frames")
+    .iter()
+    .map(|frame| Mpg123Frame {
+      at: frame[0].as_u64().expect("an offset"),
+      fresh: frame[1].as_u64().expect("a flag") != 0,
+      len: frame[2].as_u64().expect("a length"),
+      audio: Mpg123Audio {
+        bytes: frame[3].as_u64().expect("a count"),
+        digest: frame[4].as_u64().expect("a digest"),
+      },
+    })
+    .collect()
+}
+
+/// A file as libmpg123's API reads it as a stream, one way
+/// ([`Corpus::mpg123_streams`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123Stream {
+  /// What opening answered: `MPG123_OK`, 0.
+  pub opened: i64,
+  /// The code decoding ended with: [`MPG123_DONE`] at the track's end,
+  /// [`MPG123_NEED_MORE`] where the feed is spent.
+  pub end: i64,
+  /// The bytes of audio decoded: 16-bit samples, the channels
+  /// interleaved.
+  pub pcm: usize,
+  /// The length `mpg123_length64` states once the format is known (-1
+  /// where it never is), and once decoding ended.
+  pub length: (i64, i64),
+  /// The frames decoded, as [`Corpus::mpg123_frames`] states them.
+  pub frames: Vec<Mpg123Frame>,
+}
+
+/// A file as libmpg123's API reads it as a stream: by its path, over a
+/// pipe and fed ([`Corpus::mpg123_streams`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123Streams {
+  /// By its path (`mpg123_open`).
+  pub path: Mpg123Stream,
+  /// Over a pipe (`mpg123_open_fd`).
+  pub pipe: Mpg123Stream,
+  /// Fed (`mpg123_open_feed`, `mpg123_feed`).
+  pub feed: Mpg123Stream,
+  /// What the library printed reading it the three ways.
+  pub warnings: String,
+}
+
+/// Where FFmpeg lands seeking a file ([`Corpus::avformat_seek`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvSeek {
+  /// What `av_seek_frame` answered: 0, or an error below it.
+  pub seek: i64,
+  /// The frames decoded after the seek, in order.
+  pub frames: Vec<AvSeekFrame>,
+}
+
+/// A frame FFmpeg decodes after a seek ([`AvSeek`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvSeekFrame {
+  /// The time FFmpeg hands over with it, in samples.
+  pub pts: i64,
+  /// Its samples.
+  pub samples: i64,
+  /// The first sample of the reference's decoded audio at which its
+  /// audio stands whole: the frame's true place, where it is anywhere —
+  /// not of the first frames after a seek, which a decoder decodes before
+  /// its state is whole again.
+  pub found: Option<i64>,
+  /// At how many samples of the reference its audio stands whole.
+  pub matches: u64,
+}
+
+impl AvSeek {
+  /// Of each frame decoded after the seek whose audio stands at one
+  /// place only of the reference: where that places the first sample
+  /// decoded after the seek — the frame's place, less the samples decoded
+  /// before it — and the time FFmpeg hands over with the frame, less its
+  /// place. A frame of silence, or of a signal that repeats, stands at
+  /// many places, and places nothing.
+  pub fn placed(&self) -> Vec<(i64, i64)> {
+    self
+      .frames
+      .iter()
+      .scan(0, |before, frame| {
+        let at = *before;
+        *before += frame.samples;
+        Some((at, frame))
+      })
+      .filter(|(_, frame)| frame.matches == 1)
+      .filter_map(|(before, frame)| frame.found.map(|found| (found - before, frame.pts - found)))
+      .collect()
+  }
+}
 
 /// What libmpg123's API decodes of a file ([`Corpus::mpg123_decoded`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

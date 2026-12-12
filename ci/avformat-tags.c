@@ -26,10 +26,30 @@
  * it — a gain in hundred-thousandths of a decibel, `INT32_MIN` where
  * unknown, a peak in hundred-thousandths of full scale, zero where
  * unknown. Strings and data as numbers of their bytes, so no text is
- * converted on the way. */
+ * converted on the way.
+ *
+ * `avformat-tags --seek fast|default SAMPLE FILE REFERENCE` seeks as an
+ * application does, and finds where it landed. It decodes REFERENCE
+ * whole (`avcodec_send_packet`, `avcodec_receive_frame`); opens FILE, with
+ * `AVFMT_FLAG_FAST_SEEK` where "fast", finds its stream's parameters
+ * (`avformat_find_stream_info`), seeks its first stream to SAMPLE, in
+ * samples (`av_seek_frame`, `AVSEEK_FLAG_BACKWARD`), and decodes
+ * sixty-four frames after it — over a second of audio, so that a frame
+ * of it stands at one place only even where a test signal is silent or
+ * repeats for a second. One line of JSON:
+ *
+ *   {"seek": n, "frames": [[pts, samples, found, matches], ...]}
+ *
+ * `seek` is what `av_seek_frame` answered; of each frame decoded, the
+ * time FFmpeg hands over with it, in samples (`pts`), its samples, the
+ * first sample of REFERENCE's decoded audio at which the frame's audio —
+ * every sample of every channel, as the decoder's floats — stands whole
+ * (`found`, -1 where nowhere), and at how many samples it does. */
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/replaygain.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static void bytes(const unsigned char *p, size_t n) {
   putchar('[');
@@ -57,8 +77,104 @@ static void dictionary(const AVDictionary *d) {
   putchar(']');
 }
 
+/* The first stream of `path`, opened with `flags`, its decoder ready. */
+static int opened(const char *path, int flags, AVFormatContext **f, AVCodecContext **c) {
+  *f = avformat_alloc_context();
+  if (!*f)
+    return 0;
+  (*f)->flags |= flags;
+  if (avformat_open_input(f, path, NULL, NULL) < 0)
+    return 0;
+  if (avformat_find_stream_info(*f, NULL) < 0 || (*f)->nb_streams < 1)
+    return 0;
+  const AVCodec *codec = avcodec_find_decoder((*f)->streams[0]->codecpar->codec_id);
+  *c = avcodec_alloc_context3(codec);
+  if (!codec || !*c || avcodec_parameters_to_context(*c, (*f)->streams[0]->codecpar) < 0 ||
+      avcodec_open2(*c, codec, NULL) < 0)
+    return 0;
+  return 1;
+}
+
+/* A frame's samples, the channels interleaved, into `out` from `at`,
+ * grown as needed: the count after them. */
+static size_t interleaved(const AVFrame *fr, float **out, size_t *room, size_t at) {
+  int channels = fr->ch_layout.nb_channels;
+  size_t need = at + (size_t)fr->nb_samples * channels;
+  if (need > *room) {
+    *room = need * 2;
+    *out = realloc(*out, *room * sizeof **out);
+  }
+  for (int i = 0; i < fr->nb_samples; ++i)
+    for (int ch = 0; ch < channels; ++ch)
+      (*out)[at + (size_t)i * channels + ch] =
+          fr->format == AV_SAMPLE_FMT_FLTP ? ((const float *)fr->extended_data[ch])[i]
+                                           : ((const float *)fr->extended_data[0])[i * channels + ch];
+  return need;
+}
+
+/* `--seek`, as above. */
+static int sought(int fast, long long target, const char *path, const char *reference) {
+  AVFormatContext *f = NULL;
+  AVCodecContext *c = NULL;
+  AVPacket *pkt = av_packet_alloc();
+  AVFrame *fr = av_frame_alloc();
+  float *ref = NULL, *got = NULL;
+  size_t ref_len = 0, ref_room = 0, got_room = 0;
+  if (!pkt || !fr || !opened(reference, 0, &f, &c))
+    return 0;
+  int channels = c->ch_layout.nb_channels;
+  while (av_read_frame(f, pkt) >= 0) {
+    if (pkt->stream_index == 0 && avcodec_send_packet(c, pkt) >= 0)
+      while (avcodec_receive_frame(c, fr) >= 0)
+        ref_len = interleaved(fr, &ref, &ref_room, ref_len);
+    av_packet_unref(pkt);
+  }
+  avcodec_send_packet(c, NULL);
+  while (avcodec_receive_frame(c, fr) >= 0)
+    ref_len = interleaved(fr, &ref, &ref_room, ref_len);
+  avcodec_free_context(&c);
+  avformat_close_input(&f);
+
+  if (!opened(path, fast ? AVFMT_FLAG_FAST_SEEK : 0, &f, &c))
+    return 0;
+  AVStream *st = f->streams[0];
+  AVRational samples = {1, c->sample_rate};
+  int ret = av_seek_frame(f, 0, av_rescale_q(target, samples, st->time_base), AVSEEK_FLAG_BACKWARD);
+  avcodec_flush_buffers(c);
+  printf("{\"seek\":%d,\"frames\":[", ret);
+  int n = 0;
+  while (n < 64 && av_read_frame(f, pkt) >= 0) {
+    if (pkt->stream_index == 0 && avcodec_send_packet(c, pkt) >= 0)
+      while (n < 64 && avcodec_receive_frame(c, fr) >= 0) {
+        size_t len = interleaved(fr, &got, &got_room, 0);
+        long long found = -1, matches = 0;
+        for (size_t at = 0; len && at + len <= ref_len; at += channels)
+          if (!memcmp(ref + at, got, len * sizeof *got)) {
+            if (found < 0)
+              found = (long long)(at / channels);
+            ++matches;
+          }
+        printf(n ? ",[%lld,%d,%lld,%lld]" : "[%lld,%d,%lld,%lld]",
+               fr->pts == AV_NOPTS_VALUE ? -1LL : (long long)av_rescale_q(fr->pts, st->time_base, samples),
+               fr->nb_samples, found, matches);
+        ++n;
+      }
+    av_packet_unref(pkt);
+  }
+  printf("]}\n");
+  free(ref);
+  free(got);
+  av_frame_free(&fr);
+  av_packet_free(&pkt);
+  avcodec_free_context(&c);
+  avformat_close_input(&f);
+  return 1;
+}
+
 int main(int argc, char **argv) {
   av_log_set_level(AV_LOG_QUIET);
+  if (argc == 6 && !strcmp(argv[1], "--seek"))
+    return sought(!strcmp(argv[2], "fast"), atoll(argv[3]), argv[4], argv[5]) ? 0 : 1;
   for (int a = 1; a < argc; ++a) {
     AVFormatContext *f = NULL;
     int ret = avformat_open_input(&f, argv[a], NULL, NULL);
