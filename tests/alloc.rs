@@ -165,6 +165,39 @@ impl std::io::Seek for FailsBack<'_> {
   }
 }
 
+/// A sink over the caller's buffer that another hand writes a byte to, at
+/// its end, once `after` bytes are in — the frames, before `finish` — as
+/// a second handle to a file does: it then stands a byte past where the
+/// stream ends.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct Meddled<'a> {
+  inner: std::io::Cursor<&'a mut [u8]>,
+  after: u64,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Meddled<'_> {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    let taken = self.inner.write(bytes)?;
+    if self.inner.position() == self.after {
+      self.inner.write_all(b"!")?;
+    }
+    Ok(taken)
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for Meddled<'_> {
+  fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+    self.inner.seek(to)
+  }
+}
+
 /// A checksum of the bytes a stream yields, so that the law keeps none.
 fn fold(sum: u64, bytes: &[u8]) -> u64 {
   bytes.iter().fold(sum, |sum, &byte| {
@@ -183,8 +216,9 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 /// stream. The adapter over a sink (with `std`), writing the same stream
 /// into a buffer of the caller's, asks for none either — nor where
 /// `finish` fails: at the tail, of a sink a byte short; at the patch, of
-/// a sink that appends and of one whose write of the patch's first byte
-/// fails; each error handing back the sink and what the stream was.
+/// a sink another hand wrote a byte to before `finish`, of a sink that
+/// appends and of one whose write of the patch's first byte fails; each
+/// error handing back the sink and what the stream was.
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
@@ -346,10 +380,40 @@ fn m1_the_writer_allocates_nothing() {
           );
           assert_eq!(handed, (mpegoat::io::Stage::Tail, len - 1, len), "{what}");
 
-          // A stream that owes a patch, over a sink that appends: told of
-          // at the patch's first byte, it takes the tail after the byte.
-          // And over one whose write of that byte fails.
+          // A stream that owes a patch, over a sink another hand wrote a
+          // byte to: told of before a byte more, where `finish` finds it
+          // standing past the frames' end. Over a sink that appends: told
+          // of at the patch's first byte, it takes the tail after the
+          // byte. And over one whose write of that byte fails.
           if sink_kind == Sink::Seekable {
+            // The frames end before the ID3v1 tag's 128 bytes.
+            let end = len - 128;
+            let (handed, asked, first) = watched(|| {
+              let meddled = Meddled {
+                inner: Cursor::new(&mut sink[..]),
+                after: end,
+              };
+              let mut writer = SinkWriter::open(meddled, &options).expect("opened");
+              for frame in &frames {
+                writer.write_frame(frame).expect("a frame");
+              }
+              writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
+              let error = writer.finish().expect_err("another hand wrote");
+              let (stage, moved) = (error.fault().stage(), error.fault().is_moved());
+              let (_, meddled, finished) = error.into_parts();
+              (stage, moved, meddled.inner.position(), finished.len())
+            });
+            assert_eq!(
+              asked, 0,
+              "{what}: the adapter's sink written to by another asked for memory, first \
+               at\n{first}"
+            );
+            assert_eq!(
+              handed,
+              (mpegoat::io::Stage::Patch, true, end + 1, len),
+              "{what}"
+            );
+
             let (handed, asked, first) = watched(|| {
               let appending = Appending {
                 buffer: &mut sink[..],

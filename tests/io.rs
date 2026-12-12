@@ -619,13 +619,14 @@ fn a5_a_moved_sink_is_not_patched() {
 /// writes at its end all the same, as a file opened to append does. It
 /// holds at most `room` bytes, where that is stated — a write past them
 /// takes what fits, and the next fails, as a full disk does — and fails
-/// to flush where `flush_fails`.
+/// to flush where `flush_fails`. It counts the flushes asked of it.
 #[derive(Debug, Default)]
 struct Appending {
   held: Vec<u8>,
   at: u64,
   room: Option<usize>,
   flush_fails: bool,
+  flushes: usize,
 }
 
 impl Write for Appending {
@@ -643,6 +644,7 @@ impl Write for Appending {
   }
 
   fn flush(&mut self) -> io::Result<()> {
+    self.flushes += 1;
     if self.flush_fails {
       return Err(io::Error::other("flush failed"));
     }
@@ -857,7 +859,8 @@ fn a7_a_moved_sinks_report_is_handed_back() {
 /// not written whatever the tail did, and the sink must be opened
 /// unseekable to be written whole. The sink holds the stream with its
 /// frame as reserved, the stray byte, and what it took of the tail — none,
-/// half or all; the error hands back what the stream was.
+/// half or all; it is flushed once where it took the tail whole, and not
+/// where it failed it; the error hands back what the stream was.
 #[test]
 fn a8_a_sink_that_appends_is_told_of_whatever_befalls_the_tail() {
   let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("A8"));
@@ -906,6 +909,7 @@ fn a8_a_sink_that_appends_is_told_of_whatever_befalls_the_tail() {
     );
     assert_eq!(stated(error.finished()), stated(&model), "{what}");
     assert!(sink.held == appended[..kept], "{what}");
+    assert_eq!(sink.flushes, usize::from(kept == appended.len()), "{what}");
   }
 }
 
