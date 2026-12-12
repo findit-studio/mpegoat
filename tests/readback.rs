@@ -4403,7 +4403,8 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// pipe.** Before it opens a file, FFmpeg scores it by every format's
 /// probe; MPEG audio's is sure — above the 25 FFmpeg asks before the
 /// file's end — only of seven frames chained from where the audio starts,
-/// the Xing frame among them. Of fewer it scores 25 at most, and FFmpeg
+/// the Xing frame among them, or of a chain from a later frame past 200
+/// frames, longer than any stream here. Of fewer it scores 25 at most, and FFmpeg
 /// picks at the file's end against every format's score: MPEG-TS's 2 of
 /// a stream of 26-byte frames before an ID3v1 tag — `0x47` of its `TAG`
 /// among the bytes MPEG-TS counts — over MPEG audio's 1, or H.266's 12 of
@@ -4414,8 +4415,11 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// two sample rates and the most in two, of silence; of LAME's layer III
 /// frames at four rates and of FFmpeg's layer II at two: one to ten
 /// frames, into a sink that seeks and one that does not, with and without
-/// an ID3v2 tag and an ID3v1 tag — layers I and II hold neither tag nor a
-/// Xing frame, so one stream of each count — read through libavformat's
+/// an ID3v2 tag and an ID3v1 tag, and of layer III into a sink that seeks
+/// of a Xing frame holding three runs alike its header — in the encoder's
+/// name and the replay gain's peak — which ends the probe's chain at it —
+/// layers I and II hold neither tag nor a Xing frame, so one stream of
+/// each count — read through libavformat's
 /// API as an application reads a stream, by its name of `.mp3` or `.mp2`,
 /// by a name of no extension, and over a pipe: the report names the probe
 /// unsure ([`Uncarried::LowProbeScore`]) of exactly the files FFmpeg's
@@ -4494,26 +4498,44 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
   let (mut named, mut bare) = (Vec::new(), Vec::new());
   for (index, (source, layer, frames)) in sources.iter().enumerate() {
     let extension = if *layer == Layer::III { "mp3" } else { "mp2" };
-    let variants: &[(Sink, bool, bool)] = match layer {
+    // Into a sink that seeks or not, with an ID3v2 tag or none and an
+    // ID3v1 tag or none; and into one that seeks, of a Xing frame holding
+    // three runs alike its own header — two in the encoder's name, one in
+    // the replay gain's peak — which ends the probe's chain at it.
+    let variants: &[(Sink, bool, bool, bool)] = match layer {
       Layer::III => &[
-        (Sink::Seekable, false, false),
-        (Sink::Seekable, true, false),
-        (Sink::Seekable, false, true),
-        (Sink::Seekable, true, true),
-        (Sink::Unseekable, false, false),
-        (Sink::Unseekable, true, false),
-        (Sink::Unseekable, false, true),
-        (Sink::Unseekable, true, true),
+        (Sink::Seekable, false, false, false),
+        (Sink::Seekable, true, false, false),
+        (Sink::Seekable, false, true, false),
+        (Sink::Seekable, true, true, false),
+        (Sink::Unseekable, false, false, false),
+        (Sink::Unseekable, true, false, false),
+        (Sink::Unseekable, false, true, false),
+        (Sink::Unseekable, true, true, false),
+        (Sink::Seekable, false, false, true),
       ],
-      _ => &[(Sink::Seekable, false, false)],
+      _ => &[(Sink::Seekable, false, false, false)],
     };
+    // A run alike the Xing frame's header under the mask, of no zero byte,
+    // as the name must be: the bit rate's and the mode extension's bits
+    // set, which the mask leaves.
+    let run = (*layer == Layer::III).then(|| {
+      let (_, finished) = write(&Options::new(Layer::III), [&frames[0][..]], |_| {});
+      let xing: [u8; 4] = *finished
+        .patch()
+        .expect("a patch")
+        .bytes()
+        .first_chunk()
+        .unwrap();
+      [xing[0], xing[1], xing[2] | 0xF0, xing[3] | 0x30]
+    });
     // The stream of twelve, into a sink that cannot seek and of no tag,
     // first: the samples written of each frame.
-    let twelve = [(Sink::Unseekable, false, false)];
+    let twelve = [(Sink::Unseekable, false, false, false)];
     for (count, variants) in
       std::iter::once((12, &twelve[..])).chain((1..=10).map(|count| (count, variants)))
     {
-      for &(sink, id3v2, id3v1) in variants {
+      for &(sink, id3v2, id3v1, runs) in variants {
         let mut options = Options::new(*layer).with_sink(sink);
         if id3v2 {
           options = options.with_id3v2(Id3v2::new().with_text(&text));
@@ -4521,8 +4543,22 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
         if id3v1 {
           options = options.with_id3v1(Id3v1::new().with_title("B22"));
         }
-        let (stream, finished) = write(&options, frames[..count].iter().map(Vec::as_slice), |_| {});
-        let name = format!("{source}-{count}-{sink:?}-{id3v2}-{id3v1}");
+        let mut peak = 0;
+        if let (true, Some(run)) = (runs, run) {
+          let mut name = [b' '; 9];
+          name[..4].copy_from_slice(&run);
+          name[5..].copy_from_slice(&run);
+          options = options.with_encoder(Encoder::new(&name).expect("a name"));
+          peak = u32::from_be_bytes(run);
+        }
+        let (stream, finished) = write(
+          &options,
+          frames[..count].iter().map(Vec::as_slice),
+          |writer| {
+            writer.set_replay_gain(ReplayGain::new().with_peak(peak));
+          },
+        );
+        let name = format!("{source}-{count}-{sink:?}-{id3v2}-{id3v1}-{runs}");
         let report = finished.report().uncarried().to_vec();
         // The frames the report names chained are the model's.
         let unsure: Vec<_> = report

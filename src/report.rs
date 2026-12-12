@@ -286,8 +286,12 @@ pub enum Uncarried {
   /// seven chained from where the audio starts, the Xing frame among
   /// them, it scores 52, and FFmpeg takes the file for MPEG audio at
   /// once. Of fewer it scores 25 at most — 25 of four to six that fill
-  /// more than half the bytes, 1 of fewer — no more than FFmpeg asks a
-  /// format to pass before the file's end, so it picks at the end, by the
+  /// more than half the bytes, 1 of fewer — but where a chain broken among
+  /// the first seven runs on from a later frame past 200 frames over more
+  /// than half the bytes, which it scores 50, and is sure of: the writer
+  /// counts no chain past the seventh frame, and reports that file too. Of
+  /// 25 or less, no more than FFmpeg asks a format to pass before the
+  /// file's end, it picks at the end, by the
   /// highest score of every format's, and of two alike none
   /// (`mp3_read_probe`, `libavformat/mp3dec.c` 68–131, and
   /// `av_probe_input_format3` and `av_probe_input_buffer2`,
@@ -784,7 +788,8 @@ impl fmt::Display for Uncarried {
       Self::LowProbeScore { chained } => write!(
         f,
         "the file, to FFmpeg's probe: {chained} frames chained from where the audio starts, \
-         fewer than the seven within 1 MiB it takes MPEG audio by at once, and so picked at its \
+         fewer than the seven within 1 MiB it takes MPEG audio by at once, and so, but for a later \
+         chain past 200 frames, picked at its \
          end, by a score of 25 at most, against every other format's"
       ),
       Self::ShortStream { frames } => write!(

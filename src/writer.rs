@@ -117,7 +117,9 @@
 //! Before its demuxer, FFmpeg's probe takes a file for MPEG audio at
 //! once only where it chains seven frames from where the audio starts,
 //! the Xing frame among them, within the 1 MiB it reads (`mp3_read_probe`,
-//! `libavformat/mp3dec.c` 68–131 in FFmpeg 9.0.1). Of fewer it picks a
+//! `libavformat/mp3dec.c` 68–131 in FFmpeg 9.0.1) — or, that chain broken,
+//! where one from a later frame runs past 200 frames, which the writer
+//! does not count, and reports as it reports the rest. Of fewer it picks a
 //! format at the file's end, by every format's score, and can take the
 //! file for another — by its name or not, and over a pipe. `finish`
 //! reports it ([`Uncarried::LowProbeScore`]), of the frames as the probe
@@ -675,7 +677,11 @@ struct Opening {
 /// FFmpeg 9.0.1) — no more than the 25 it asks a format to pass before
 /// the file's end (`AVPROBE_SCORE_RETRY`, `av_probe_input_buffer2`,
 /// `libavformat/format.c` 289–333) — and so it picks a format only at the
-/// end, by the highest score of any, by name or not.
+/// end, by the highest score of any, by name or not. But a chain broken
+/// among the first seven that runs on from a later frame past 200 frames,
+/// over more than half the bytes read, scores 50 (`mp3dec.c` 123): the
+/// writer counts no chain that far, and reports such a file all the same,
+/// the report the more where FFmpeg is sure, never the less.
 const PROBED: u8 = 7;
 
 /// The bytes FFmpeg's probe reads of a file at most (`PROBE_BUF_MAX`,
@@ -1394,7 +1400,9 @@ impl Writer {
     // seventh's header within the 1 MiB it reads; or where the tag is all
     // it reads, a tag of 1 MiB or more, which it takes for MPEG audio's
     // by a score of 48. Otherwise it picks at the file's end, by a score
-    // of 25 at most, against every other format's.
+    // of 25 at most, against every other format's — but where a chain from
+    // a later frame runs past 200 frames, which scores 50, and is not
+    // counted here: reported too.
     let xing = patch.as_ref().map(|patch| &patch.frame);
     let tail = id3v1.map(|tag| [tag[0], tag[1], tag[2]]);
     let chained = probe.chained(head_len, xing, first, tail);
