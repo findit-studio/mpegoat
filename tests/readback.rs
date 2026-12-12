@@ -3950,12 +3950,12 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// the same samples as of those frames, of the file named with its
 /// extension and with none; of the file that appends, both read the ID3v1
 /// tag. Seeking to about a quarter, a half and nine tenths of the stream,
-/// by its default seek and its fast one, FFmpeg lands within a tenth of
-/// the stream of the target, and hands over a time within a tenth of the
-/// stream of where it landed — by the default seek, exactly where it
-/// landed, the start of the frame the target falls in. The duration it
-/// states is its estimate by the bit rate: printed, not held. FFmpeg
-/// decodes no free format stream ([`Uncarried::FreeFormat`]).
+/// by its default seek FFmpeg lands at the start of the frame the target
+/// falls in, and hands over that time exactly; by its fast one, it lands,
+/// and hands over a time, each within less than a frame of where it does
+/// of the frames written whole. The duration it states is its estimate by
+/// the bit rate: printed, not held. FFmpeg decodes no free format stream
+/// ([`Uncarried::FreeFormat`]).
 #[test]
 #[cfg(feature = "std")]
 #[ignore = "requires the ffmpeg, ffprobe and lame CLIs, mpg123-tags and avformat-tags"]
@@ -4072,6 +4072,30 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     if let Some(pcm) = &ffmpeg_pcm {
       assert_eq!((pcm.len() / (2 * channels)) as i64, samples, "{name}");
     }
+    let samples_per_frame = first.samples() as i64;
+    // Of the frames written whole, where FFmpeg's fast seek lands at each
+    // target, as (landed - target, time - landed), the reserved frame's
+    // to be held to.
+    let shares = [25, 50, 90];
+    let plain_fast: Vec<(i64, i64)> = shares
+      .iter()
+      .filter(|_| *ffmpeg_decodes)
+      .map(|share| {
+        let target = samples * share / 100;
+        let seek = corpus.avformat_seek(&plain, &plain, true, target);
+        let placed = seek.placed();
+        let said = format!("{name}, written whole: fast, to {target}: {seek:?}");
+        assert_eq!(seek.seek, 0, "{said}");
+        let Some(&(start, off)) = placed.first() else {
+          panic!("{said}: no frame decoded stands at one place only")
+        };
+        assert!(
+          placed.iter().all(|&placed| placed == (start, off)),
+          "{said}"
+        );
+        (start - target, off)
+      })
+      .collect();
 
     // The three files the patch never reaches.
     let path = |what: &str| corpus.path(&format!("{name}-{what}.mp3"));
@@ -4133,7 +4157,6 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     let streamed = corpus.mpg123_streams(&plain);
     let free = first.bit_rate_index() == 0;
     assert_eq!(streamed.pipe.end == support::MPG123_ERR, free, "{name}");
-    let samples_per_frame = first.samples() as i64;
 
     let audio = frames.iter().map(Vec::len).sum::<usize>();
     let offsets: Vec<u64> = frames
@@ -4270,36 +4293,44 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         // index it reads from the stream's start, and its fast one
         // (`AVFMT_FLAG_FAST_SEEK`), which places the target by the file's
         // size where no Xing frame states the stream's bytes. The audio
-        // decoded after either stands — as the frames of it found at one
-        // place only of the audio decoded of the frames written whole
-        // place it — within a tenth of the stream of the target, and the
-        // time FFmpeg hands over with each such frame within a tenth of
-        // the stream of where it stands. By the default seek, that time is
-        // exact, and the audio starts at the start of the frame the target
-        // falls in.
-        let near = samples / 10;
+        // decoded after either stands at one place — as the frames of it
+        // found at one place only of the audio decoded of the frames
+        // written whole place it — and FFmpeg hands over one time with
+        // each such frame, less its place. By the default seek, that time
+        // is exact, and the audio starts at the start of the frame the
+        // target falls in; by the fast one, both stand within less than a
+        // frame of where they stand of the frames written whole.
         for fast in [false, true] {
           let mut landed = Vec::new();
-          for share in [25, 50, 90] {
+          for (index, share) in shares.iter().enumerate() {
             let target = samples * share / 100;
             let seek = corpus.avformat_seek(&file, &plain, fast, target);
             let placed = seek.placed();
             let said = format!("{what}: fast {fast}, to {target}: {seek:?}");
             assert_eq!(seek.seek, 0, "{said}");
-            let Some(&(start, _)) = placed.first() else {
+            let Some(&(start, off)) = placed.first() else {
               panic!("{said}: no frame decoded stands at one place only")
             };
-            assert!(placed.iter().all(|&(at, _)| at == start), "{said}");
-            assert!((start - target).abs() <= near, "{said}");
-            assert!(placed.iter().all(|&(_, off)| off.abs() <= near), "{said}");
-            if !fast {
-              assert!(placed.iter().all(|&(_, off)| off == 0), "{said}");
+            assert!(
+              placed.iter().all(|&placed| placed == (start, off)),
+              "{said}"
+            );
+            if fast {
+              let (plain_start, plain_off) = plain_fast[index];
+              assert!(
+                (start - target - plain_start).abs() < samples_per_frame
+                  && (off - plain_off).abs() < samples_per_frame,
+                "{said}: of the frames written whole, {:?}",
+                plain_fast[index]
+              );
+            } else {
+              assert_eq!(off, 0, "{said}");
               assert!(
                 target - samples_per_frame < start && start <= target,
                 "{said}"
               );
             }
-            landed.push((start - target, placed[0].1));
+            landed.push((start - target, off));
           }
           duration.push_str(&format!(
             "; {} seek, as (landed - target, time - landed): {landed:?}",
