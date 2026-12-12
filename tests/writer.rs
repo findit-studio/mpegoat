@@ -1820,7 +1820,7 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
 }
 
 /// **W15 — a file FFmpeg's probe is not sure of is reported, by the
-/// frames it chains.** FFmpeg takes a file for MPEG audio at once only
+/// frames it chains.** FFmpeg is sure of a file as MPEG audio only
 /// where its probe chains seven frames from where the audio starts, the
 /// Xing frame among them: each at the last's length on, none holding more
 /// than two runs of four bytes alike its header in `MP3_MASK`, the

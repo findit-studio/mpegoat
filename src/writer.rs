@@ -114,18 +114,27 @@
 //! every frame, but of a single frame without a Xing frame — a sink
 //! that cannot seek — nothing.
 //!
-//! Before its demuxer, FFmpeg's probe takes a file for MPEG audio at
-//! once only where it chains seven frames from where the audio starts,
-//! the Xing frame among them, within the 1 MiB it reads (`mp3_read_probe`,
-//! `libavformat/mp3dec.c` 68–131 in FFmpeg 9.0.1) — or, that chain broken,
-//! where one from a later frame runs past 200 frames, which the writer
-//! does not count, and reports as it reports the rest. Of fewer it picks a
-//! format at the file's end, by every format's score, and can take the
-//! file for another — by its name or not, and over a pipe. `finish`
-//! reports it ([`Uncarried::LowProbeScore`]), of the frames as the probe
-//! reads them: a frame among the first seven holding more than two runs
+//! Before its demuxer, FFmpeg's probe scores a file by every format's
+//! probe, in rounds — of its first 2048 bytes, then twice as many each
+//! round, to the 1 MiB it reads — and takes the first format to score
+//! above 25 in a round (`av_probe_input_buffer2`, `libavformat/format.c`
+//! 289–333 in FFmpeg 9.0.1). MPEG audio's is sure of a file only where it
+//! chains seven frames from where the audio starts, the Xing frame among
+//! them, within a round's bytes (`mp3_read_probe`, `libavformat/mp3dec.c`
+//! 68–131): the first round, of frames of about 340 bytes or fewer, and a
+//! later one of longer frames — or, that chain broken, where one from a
+//! later frame runs past 200 frames, which the writer does not count, and
+//! reports as it reports the rest. Of fewer it picks a format at the
+//! file's end, by every format's score, and can take the file for another
+//! — by its name or not, and over a pipe. `finish` reports it
+//! ([`Uncarried::LowProbeScore`]), of the frames as the probe reads them,
+//! each whole: a frame among the first seven holding more than two runs
 //! of four bytes alike its header ends the chain, so the writer reads
-//! those frames' bytes for them, and no others.
+//! those frames' bytes for them, and no others. It models MPEG audio's own
+//! score, at the round where FFmpeg settles, and no other format's: in the
+//! rounds before FFmpeg reads seven frames, where MPEG audio's scores 25
+//! at most, another format's scoring above 25 would take the file, and no
+//! sweep found one that does on these streams.
 //!
 //! A delay and padding stated ([`Writer::set_gapless`]) are held to the
 //! stream at `finish`: more of them than its frames' samples are written
@@ -681,7 +690,13 @@ struct Opening {
 /// among the first seven that runs on from a later frame past 200 frames,
 /// over more than half the bytes read, scores 50 (`mp3dec.c` 123): the
 /// writer counts no chain that far, and reports such a file all the same,
-/// the report the more where FFmpeg is sure, never the less.
+/// the report the more where FFmpeg is sure, never the less. FFmpeg reads
+/// the file in rounds, of 2048 bytes and then twice as many each round:
+/// seven frames of about 340 bytes or fewer lie within the first, and
+/// longer ones within a later one, before which MPEG audio's probe scores
+/// 25 at most and another format's above 25 would take the file. The
+/// writer models MPEG audio's own score, at the round where FFmpeg
+/// settles, and no other format's.
 const PROBED: u8 = 7;
 
 /// The bytes FFmpeg's probe reads of a file at most (`PROBE_BUF_MAX`,

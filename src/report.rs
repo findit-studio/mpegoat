@@ -276,46 +276,52 @@ pub enum Uncarried {
     album: i16,
   },
   /// The file, to FFmpeg: one it may take for another format, and so read
-  /// none of its audio and none of its tags — by its name or not, read
-  /// from a path or a pipe. Before it opens a file, FFmpeg asks every
-  /// format's probe for a score, of the bytes from where the audio starts,
-  /// after an ID3v2 tag, to 1 MiB. MPEG audio's chains frames, each a
-  /// frame's length after the last, to the first it reads no header of —
-  /// a free format frame's — or finds more than two runs of four bytes
-  /// alike its header in, in `MP3_MASK` ([`Self::FramesSkipped`]); of
-  /// seven chained from where the audio starts, the Xing frame among
-  /// them, it scores 52, and FFmpeg takes the file for MPEG audio at
-  /// once. Of fewer it scores 25 at most — 25 of four to six that fill
-  /// more than half the bytes, 1 of fewer — but where a chain broken among
-  /// the first seven runs on from a later frame past 200 frames over more
-  /// than half the bytes, which it scores 50, and is sure of: the writer
-  /// counts no chain past the seventh frame, and reports that file too. Of
-  /// 25 or less, no more than FFmpeg asks a format to pass before the
-  /// file's end, it picks at the end, by the
-  /// highest score of every format's, and of two alike none
-  /// (`mp3_read_probe`, `libavformat/mp3dec.c` 68–131, and
+  /// none of its audio and none of its tags — by its name or not, read from a
+  /// path or a pipe. Before it opens a file, FFmpeg asks every format's probe
+  /// for a score, of the bytes from where the audio starts, after an ID3v2
+  /// tag, in rounds: of the file's first 2048 bytes, then twice as many each
+  /// round, to 1 MiB. It takes the first format to score above 25 in a round.
+  /// MPEG audio's chains frames, each a frame's length after the last, to the
+  /// first it reads no header of — a free format frame's — or finds more than
+  /// two runs of four bytes alike its header in, in `MP3_MASK`
+  /// ([`Self::FramesSkipped`]); of seven chained from where the audio starts,
+  /// the Xing frame among them, within the round's bytes, it scores 52, and
+  /// FFmpeg takes the file for MPEG audio at that round: the first, of frames
+  /// of about 340 bytes or fewer past no tag, and a later one of longer
+  /// frames — the second, of frames of 417 bytes at 128 kbit/s and 44.1 kHz.
+  /// Of fewer it scores 25 at most — 25 of four to six that fill more than
+  /// half the bytes, 1 of fewer — but where a chain broken among the first
+  /// seven runs on from a later frame past 200 frames over more than half the
+  /// bytes, which it scores 50, and is sure of: the writer counts no chain
+  /// past the seventh frame, and reports that file too. Of 25 or less, no
+  /// more than FFmpeg asks a format to pass before the file's end, it picks
+  /// at the end, by the highest score of every format's, and of two alike
+  /// none (`mp3_read_probe`, `libavformat/mp3dec.c` 68–131, and
   /// `av_probe_input_format3` and `av_probe_input_buffer2`,
-  /// `libavformat/format.c` 156–346, in FFmpeg 9.0.1). Other formats'
-  /// probes score bytes of the frames and of an ID3v1 tag: MPEG-TS's 2 of
-  /// a file of 204 bytes or more holding a `0x47` byte it counts — the
-  /// `G` of `TAG` among them — and H.266's 12 of some of LAME's frames,
-  /// each over MPEG audio's 1, which FFmpeg then opens as that format, of
-  /// no sample. The name lends MPEG audio's probe little: a score of 1 at
-  /// least, or 24 beside an ID3v2 tag of more than half the bytes. Where
-  /// the score is 25, no other format's probe was seen to reach it; the
-  /// writer does not model the others'. It reports every file FFmpeg's
-  /// probe is unsure of, as FFmpeg itself warns of it (`detected only with
-  /// low score`). It may also report one FFmpeg is sure of: of a chain
-  /// from a later frame past 200 frames, above; or of a seventh frame
-  /// whose third run alike its header lies past the end of the bytes of
-  /// an earlier round of the probe's — FFmpeg reads 2048 bytes, then twice
-  /// as many, and so on — which FFmpeg takes at that round, of seven
-  /// frames, the seventh read in part, where the writer reads it whole.
-  /// Of an ID3v2 tag of 1 MiB or more, which is
-  /// all the probe reads, MPEG audio's scores 48, by the tag, and FFmpeg
-  /// takes it at once; of one within 16 bytes short of 1 MiB, it scores
-  /// it 24. mpg123 reads no format's probe, and decodes every frame of
-  /// such a stream as of a longer one. A file of no byte reports nothing.
+  /// `libavformat/format.c` 156–346, in FFmpeg 9.0.1). Other formats' probes
+  /// score bytes of the frames and of an ID3v1 tag: MPEG-TS's 2 of a file of
+  /// 204 bytes or more holding a `0x47` byte it counts — the `G` of `TAG`
+  /// among them — and H.266's 12 of some of LAME's frames, each over MPEG
+  /// audio's 1, which FFmpeg then opens as that format, of no sample. The
+  /// name lends MPEG audio's probe little: a score of 1 at least, or 24
+  /// beside an ID3v2 tag of more than half the bytes. The writer models MPEG
+  /// audio's own score, at the round where FFmpeg settles, and no other
+  /// format's: where MPEG audio's is 25, at the file's end, no other format's
+  /// probe was seen to reach it; and in the rounds before FFmpeg reads seven
+  /// frames, where MPEG audio's is 25 at most, no sweep found another
+  /// format's scoring above 25 on these streams, which would take the file.
+  /// It reports every file FFmpeg's probe is unsure of, as FFmpeg itself
+  /// warns of it (`detected only with low score`). It may also report one
+  /// FFmpeg is sure of: of a chain from a later frame past 200 frames, above;
+  /// or of a seventh frame whose third run alike its header lies past the end
+  /// of an earlier round's bytes, which FFmpeg takes at that round, of seven
+  /// frames, the seventh read in part, where the writer reads it whole. Of an
+  /// ID3v2 tag of 1 MiB or more, which is all the probe reads, MPEG audio's
+  /// scores 48 by the tag at the round of 1 MiB, and FFmpeg takes it then —
+  /// of the rounds before, it scores 12, or 50 by the name; of one within 16
+  /// bytes short of 1 MiB, it scores it 24. mpg123 reads no format's probe,
+  /// and decodes every frame of such a stream as of a longer one. A file of
+  /// no byte reports nothing.
   LowProbeScore {
     /// The frames FFmpeg's probe chains from where the audio starts, the
     /// Xing frame among them, each read whole, within the 1 MiB it reads:
