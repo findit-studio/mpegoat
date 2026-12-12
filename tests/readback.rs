@@ -3931,11 +3931,13 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// files: one opened to append, which takes the patch's first byte after
 /// the frames and the ID3v1 tag after it; one another handle wrote a byte
 /// to before `finish`, which writes nothing more; and one cut before
-/// `finish`, its sink taken back without it. Of every stream, the
-/// reserved header differs from the first frame's in what FFmpeg compares
-/// (`MP3_MASK`), and the patch's is the reserved one but for the original
-/// bit: of the streams alike the Xing frame's header, the first frame's
-/// like in what FFmpeg compares.
+/// `finish`, its sink taken back without it — each with an ID3v1 tag, and
+/// again behind an ID3v2 tag too, which moves the reserved frame and the
+/// frames after it by its length. Of every stream, the reserved header
+/// differs from the first frame's in what FFmpeg compares (`MP3_MASK`),
+/// and the patch's is the reserved one but for the original bit: of the
+/// streams alike the Xing frame's header, the first frame's like in what
+/// FFmpeg compares.
 ///
 /// Of each file, libmpg123's API decodes each frame at the offset it was
 /// written at, and none other, to the samples it decodes of the frames
@@ -3948,14 +3950,16 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// whole, but of the stray byte before the ID3v1 tag. Over a pipe it
 /// fails on free format, as of the frames written whole. FFmpeg decodes
 /// the same samples as of those frames, of the file named with its
-/// extension and with none; of the file that appends, both read the ID3v1
-/// tag. Seeking to about a quarter, a half and nine tenths of the stream,
-/// by its default seek FFmpeg lands at the start of the frame the target
-/// falls in, and hands over that time exactly; by its fast one, it lands,
-/// and hands over a time, each within less than a frame of where it does
-/// of the frames written whole. The duration it states is its estimate by
-/// the bit rate: printed, not held. FFmpeg decodes no free format stream
-/// ([`Uncarried::FreeFormat`]).
+/// extension and with none, and through its API over a pipe, sure of the
+/// format, frame by frame as of those frames by their path. Of the file
+/// that appends, both read the ID3v1 tag, and of every file behind an
+/// ID3v2 tag, its title. Seeking to about a quarter, a half and nine
+/// tenths of the stream, by its default seek FFmpeg lands at the start of
+/// the frame the target falls in, and hands over that time exactly; by
+/// its fast one, it lands, and hands over a time, each within less than a
+/// frame of where it does of the frames written whole. The duration it
+/// states is its estimate by the bit rate: printed, not held. FFmpeg
+/// decodes no free format stream ([`Uncarried::FreeFormat`]).
 #[test]
 #[cfg(feature = "std")]
 #[ignore = "requires the ffmpeg, ffprobe and lame CLIs, mpg123-tags and avformat-tags"]
@@ -4051,8 +4055,14 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     streams.push((name.to_owned(), frames, decoded));
   }
 
-  let options = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("B21"));
-  for (name, frames, ffmpeg_decodes) in &streams {
+  let v1 = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("B21"));
+  let title = [TextFrame::new(FrameId::TIT2, "B21 v2")];
+  let v2 = v1.with_id3v2(Id3v2::new().with_text(&title));
+  let runs = streams.iter().flat_map(|(name, frames, decodes)| {
+    [("v1", v1, false), ("v2", v2, true)]
+      .map(|(tags, options, v2)| (format!("{name}-{tags}"), frames, *decodes, options, v2))
+  });
+  for (name, frames, ffmpeg_decodes, options, v2) in runs {
     let first = FrameHeader::parse(*frames[0].first_chunk().unwrap()).unwrap();
     let channels = first.channels() as usize;
     let samples = frames.len() as i64 * first.samples() as i64;
@@ -4073,13 +4083,22 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       assert_eq!((pcm.len() / (2 * channels)) as i64, samples, "{name}");
     }
     let samples_per_frame = first.samples() as i64;
-    // Of the frames written whole, where FFmpeg's fast seek lands at each
-    // target, as (landed - target, time - landed), the reserved frame's
-    // to be held to.
+    // Of the frames written whole, FFmpeg's read through its API by the
+    // path, frame by frame; and where its fast seek lands at each target,
+    // as (landed - target, time - landed), the reserved frame's to be held
+    // to.
     let shares = [25, 50, 90];
+    let plain_read = ffmpeg_decodes.then(|| {
+      let read = corpus
+        .avformat_read(std::slice::from_ref(&plain), false)
+        .remove(0);
+      assert!(read.sure() && read.opened == 0, "{name}: {read:?}");
+      assert_eq!(read.samples() as i64, samples, "{name}");
+      read
+    });
     let plain_fast: Vec<(i64, i64)> = shares
       .iter()
-      .filter(|_| *ffmpeg_decodes)
+      .filter(|_| ffmpeg_decodes)
       .map(|share| {
         let target = samples * share / 100;
         let seek = corpus.avformat_seek(&plain, &plain, true, target);
@@ -4118,7 +4137,9 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       .finish()
       .expect_err("the sink appends");
     assert!(error.fault().is_moved(), "{name}: {error}");
-    let patch = error.finished().patch().expect("a patch").bytes().to_vec();
+    let patch = error.finished().patch().expect("a patch");
+    let head = patch.offset() as usize;
+    let patch = patch.bytes().to_vec();
     let reserved = patch.len();
     let tail = error.finished().tail().len();
     let other = open("moved", false);
@@ -4141,7 +4162,8 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     const MP3_MASK: u32 = 0xFFFE_0CCF;
     let word = |bytes: &[u8]| u32::from_be_bytes(*bytes.first_chunk().unwrap());
     let cut = std::fs::read(path("cut")).expect("the file");
-    let (as_reserved, as_patched, first_word) = (word(&cut), word(&patch), word(&frames[0]));
+    let (as_reserved, as_patched, first_word) =
+      (word(&cut[head..]), word(&patch), word(&frames[0]));
     assert_ne!((as_reserved ^ first_word) & MP3_MASK, 0, "{name}");
     assert_eq!(as_patched, as_reserved & !0x04, "{name}");
     assert_eq!(
@@ -4161,23 +4183,23 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     let audio = frames.iter().map(Vec::len).sum::<usize>();
     let offsets: Vec<u64> = frames
       .iter()
-      .scan(reserved as u64, |at, frame| {
+      .scan((head + reserved) as u64, |at, frame| {
         let start = *at;
         *at += frame.len() as u64;
         Some(start)
       })
       .collect();
     for (what, len, tagged) in [
-      ("appends", reserved + audio + 1 + tail, true),
-      ("moved", reserved + audio + 1, false),
-      ("cut", reserved + audio, false),
+      ("appends", head + reserved + audio + 1 + tail, true),
+      ("moved", head + reserved + audio + 1, false),
+      ("cut", head + reserved + audio, false),
     ] {
       let file = path(what);
       let what = format!("{name}, {what}");
       let held = std::fs::read(&file).expect("the file");
       assert_eq!(held.len(), len, "{what}");
       assert!(
-        held[reserved..reserved + audio] == frames.concat()[..],
+        held[head + reserved..head + reserved + audio] == frames.concat()[..],
         "{what}"
       );
 
@@ -4198,10 +4220,15 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       assert_eq!(decoded.pcm, pcm, "{what}");
       assert_eq!(decoded.length.scanned, Some(samples), "{what}");
       assert_eq!(decoded.length.decoded, samples, "{what}");
-      let v1 = corpus.mpg123_tags(&file).v1;
+      let tags = corpus.mpg123_tags(&file);
       assert_eq!(
-        v1.map(|tag| c_string(&tag.fields[0]).to_vec()),
+        tags.v1.map(|tag| c_string(&tag.fields[0]).to_vec()),
         tagged.then(|| b"B21".to_vec()),
+        "{what}"
+      );
+      assert_eq!(
+        tags.v2.and_then(|tag| tag.fields[0].clone()),
+        v2.then(|| b"B21 v2".to_vec()),
         "{what}"
       );
 
@@ -4263,7 +4290,7 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         "Note: Illegal Audio-MPEG-Header 0xff544147 at offset {}.\n\
          Note: Trying to resync...\n\
          Note: Hit end of (available) data during resync.\n",
-        reserved + audio
+        head + reserved + audio
       );
       let said = read.warnings.replace(&stray, "");
       assert!(!said.contains("Xing"), "{what}: {said}");
@@ -4271,12 +4298,18 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         assert_eq!(said, streamed.warnings, "{what}");
       }
 
-      // FFmpeg: the same samples, and the tag.
+      // FFmpeg: the same samples, and the tag — the ID3v2 tag's title
+      // where there is one, and the ID3v1 tag's where it is the only one.
       let mut duration = String::from("none: free format");
-      if let Some(ffmpeg_pcm) = &ffmpeg_pcm {
+      if let (Some(ffmpeg_pcm), Some(plain_read)) = (&ffmpeg_pcm, &plain_read) {
         assert!(corpus.decode(&file) == *ffmpeg_pcm, "{what}");
         let read = corpus.avformat_tags(&file);
-        assert_eq!(read.get("title"), tagged.then_some(&b"B21"[..]), "{what}");
+        let title = match (v2, tagged) {
+          (true, _) => Some(&b"B21 v2"[..]),
+          (false, true) => Some(&b"B21"[..]),
+          (false, false) => None,
+        };
+        assert_eq!(read.get("title"), title, "{what}");
         let probed = corpus.probe(&["-show_entries", "format=duration"], &file);
         duration = format!(
           "{} s",
@@ -4287,6 +4320,18 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         let bare = corpus.path(&what.replace(", ", "-"));
         std::fs::copy(&file, &bare).expect("a copy");
         assert!(corpus.decode(&bare) == *ffmpeg_pcm, "{what}, no extension");
+        // Over a pipe, through its API, sure of the format by the bytes
+        // alone: frame by frame the samples it decodes of the frames
+        // written whole by their path.
+        let piped = corpus
+          .avformat_read(std::slice::from_ref(&file), true)
+          .remove(0);
+        assert!(
+          piped.sure() && piped.opened == 0,
+          "{what}, over a pipe: {piped:?}"
+        );
+        assert!(piped.frames == plain_read.frames, "{what}, over a pipe");
+        duration.push_str(&format!(", over a pipe {} samples", piped.duration));
 
         // Seeking as an application does, to about a quarter, a half and
         // nine tenths of the stream: by FFmpeg's default seek, through the
