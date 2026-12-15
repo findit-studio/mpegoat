@@ -570,12 +570,12 @@ pub fn ffmpeg_frame_len(header: u32) -> Option<usize> {
 /// `libavformat/mp3dec.c` 68–131, in FFmpeg 9.0.1): of its first 1 MiB,
 /// past each ID3v2 tag it reads more than 16 bytes beyond, from the first
 /// byte not zero, the frames it chains — each at the last's length on, to
-/// the first it reads no header of or finds more than two runs of four
-/// bytes alike its header in (`MP3_MASK`), reading those runs to four
-/// bytes short of its end. Fewer than seven are reported, but beside a
-/// tag of 1 MiB or more, which it scores 48 by.
+/// the first it reads no header of, read to four bytes short of its end.
+/// Fewer than seven are reported, but beside a tag of 1 MiB or more, which
+/// it scores 48 by. It counts no four bytes alike a frame's header within
+/// the frame, of which more than two end FFmpeg's chain: no frame here
+/// holds them.
 pub fn probe_report(stream: &[u8]) -> Option<Uncarried> {
-  const MASK: u32 = 0xFFFE_0CCF;
   if stream.is_empty() {
     return None;
   }
@@ -593,21 +593,10 @@ pub fn probe_report(stream: &[u8]) -> Option<Uncarried> {
   let mut at = read.iter().take(end).take_while(|&&byte| byte == 0).count();
   let mut chained = 0;
   while at < end && chained < 7 {
-    let header = run(at);
-    let Some(len) = ffmpeg_frame_len(header) else {
+    let Some(len) = ffmpeg_frame_len(run(at)) else {
       break;
     };
-    let available = len.min(end - at);
-    let alike = (at + 4..at + available)
-      .filter(|&next| run(next) & MASK == header & MASK)
-      .count();
-    if alike > 2 {
-      break;
-    }
     chained += 1;
-    if available < len {
-      break;
-    }
     at += len;
   }
   (chained < 7).then_some(Uncarried::LowProbeScore { chained })

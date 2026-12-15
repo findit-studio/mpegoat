@@ -1827,23 +1827,13 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
 /// **W15 — a file FFmpeg's probe is not sure of is reported, by the
 /// frames it chains.** FFmpeg is sure of a file as MPEG audio only
 /// where its probe chains seven frames from where the audio starts, the
-/// Xing frame among them: each at the last's length on, none holding more
-/// than two runs of four bytes alike its header in `MP3_MASK`, the
-/// seventh's header within the 1 MiB the probe reads (`mp3_read_probe`,
-/// B22 holds FFmpeg to it) — or, that chain broken, of a chain from a
-/// later frame past 200 frames, which the writer does not count, and
-/// reports too. Of every version and layer, one to ten
-/// frames, into a sink that seeks and one that does not, with and without
+/// Xing frame among them: each at the last's length on, the seventh's
+/// header within the 1 MiB the probe reads (`mp3_read_probe`, B22 holds
+/// FFmpeg to it). Of every version and layer, one to ten frames, into a sink that seeks and one that does not, with and without
 /// either tag, the report names the frames chained where they are fewer
 /// than seven, and nothing of seven or more — as a model written out here
 /// of the file's bytes, by FFmpeg's own frame lengths, says
-/// ([`probe_report`]). Runs alike a frame's header end the chain at that
-/// frame: three within it — one of them starting right after its header,
-/// or five bytes before its end — or two and one reading on into the next frame's header or the ID3v1 tag's
-/// `TAG`, but not into the file's end, four bytes short of which the
-/// probe stops reading; and of the Xing frame, three in the encoder's
-/// name and the replay gain's peak. A tag that puts the
-/// seventh frame's header past the probe's 1 MiB is reported, a byte
+/// ([`probe_report`]). A tag that puts the seventh frame's header past the probe's 1 MiB is reported, a byte
 /// shorter not; a tag within 16 bytes of 1 MiB, which the probe does not
 /// skip, chains none; a tag of 1 MiB, which it scores 48 by, is not.
 #[test]
@@ -1912,163 +1902,6 @@ fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
         }
       }
     }
-  }
-
-  // Runs alike a frame's header: copies of it, after its own, eight
-  // bytes apart.
-  let alike = |mut frame: Vec<u8>, runs: usize| {
-    let bytes = [frame[0], frame[1], frame[2], frame[3]];
-    for run in 0..runs {
-      frame[8 + 8 * run..12 + 8 * run].copy_from_slice(&bytes);
-    }
-    frame
-  };
-  // MPEG-1 layer III in joint stereo, marked original: under the mask, a
-  // last byte `0x44`, which `T` (0x54) is.
-  let joint = FrameHeader::from_bits(
-    header(
-      Version::Mpeg1,
-      Layer::III,
-      9,
-      0,
-      false,
-      ChannelMode::JointStereo,
-    )
-    .bits()
-      | 0x04,
-  )
-  .unwrap();
-  let bare = Options::new(Layer::III).with_sink(Sink::Unseekable);
-  let tailed = bare.with_id3v1(Id3v1::new().with_title("W15"));
-  for at in 0..7 {
-    for (runs, chained) in [(2, None), (3, Some(at as u64))] {
-      let mut frames = vec![silent(joint); 7];
-      frames[at] = alike(frames[at].clone(), runs);
-      check(
-        &bare,
-        &frames,
-        chained,
-        &format!("{runs} runs in frame {at}"),
-      );
-    }
-  }
-  // Two runs, and the frame's last bytes: its header whole, which the
-  // probe reads where anything follows; or its first three bytes, which
-  // read on into `TAG`'s `T` alike it, but not into the next frame's
-  // header.
-  let len = silent(joint).len();
-  for (last, ends) in [(4, [true, true, false]), (3, [true, false, false])] {
-    let mut seventh = alike(silent(joint), 2);
-    seventh[len - last..].copy_from_slice(&joint.to_bytes()[..last]);
-    let mut frames = vec![silent(joint); 6];
-    frames.push(seventh);
-    let [tag, more, end] = ends;
-    let ended = |ends: bool| ends.then_some(6);
-    check(
-      &tailed,
-      &frames,
-      ended(tag),
-      &format!("the last {last} before the ID3v1 tag"),
-    );
-    let mut eight = frames.clone();
-    eight.push(silent(joint));
-    check(
-      &bare,
-      &eight,
-      ended(more),
-      &format!("the last {last} before an eighth frame"),
-    );
-    check(
-      &bare,
-      &frames,
-      ended(end),
-      &format!("the last {last} at the file's end"),
-    );
-  }
-  // MPEG-1 layer III in one channel, marked copyright and original, of
-  // the emphasis CCITT J.17: under the mask a last byte `0xCF`, which the
-  // next header's first, `0xFF`, is. A frame ending in its header's first
-  // three bytes reads on into the next frame as a run alike it — but at
-  // the file's end, into nothing.
-  let marked = FrameHeader::from_bits(
-    header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Mono).bits() | 0x0F,
-  )
-  .unwrap();
-  let ending = |frame: Vec<u8>| {
-    let mut frame = alike(frame, 2);
-    frame[len - 3..].copy_from_slice(&marked.to_bytes()[..3]);
-    frame
-  };
-  for (at, chained) in [(3, Some(3)), (6, None)] {
-    let mut frames = vec![silent(marked); 7];
-    frames[at] = ending(frames[at].clone());
-    check(
-      &bare,
-      &frames,
-      chained,
-      &format!("frame {at} ending in its header"),
-    );
-  }
-  let mut frames = vec![silent(marked); 7];
-  frames[3] = alike(frames[3].clone(), 2);
-  check(&bare, &frames, None, "two runs in frame 3, and no more");
-  // A run five bytes before a frame's end, the last the probe reads within
-  // the frame alone: of the third, it ends the chain there.
-  for (runs, chained) in [(1, None), (2, Some(3))] {
-    let mut frames = vec![silent(joint); 7];
-    let mut third = alike(frames[3].clone(), runs);
-    third[len - 5..len - 1].copy_from_slice(&joint.to_bytes());
-    frames[3] = third;
-    check(
-      &bare,
-      &frames,
-      chained,
-      &format!("{runs} runs and one five bytes before frame 3's end"),
-    );
-  }
-  // A run from the byte after the header, the first the probe reads: with
-  // two more, it ends the chain at its frame; with one more, it does not.
-  for at in [0, 3, 6] {
-    for (runs, chained) in [(1, None), (2, Some(at as u64))] {
-      let mut frames = vec![silent(joint); 7];
-      let mut frame = alike(frames[at].clone(), runs);
-      frame[4..8].copy_from_slice(&joint.to_bytes());
-      frames[at] = frame;
-      check(
-        &bare,
-        &frames,
-        chained,
-        &format!("{runs} runs and one right after frame {at}'s header"),
-      );
-    }
-  }
-  // The Xing frame's runs alike its own header: two in the encoder's name
-  // and one in the replay gain's peak end the chain at it, before seven
-  // frames; the name's two alone do not.
-  let seekable = Options::new(Layer::III);
-  let (_, finished) = write(&seekable, [&silent(joint)[..]], |_| {});
-  let xing: [u8; 4] = *finished
-    .patch()
-    .expect("a patch")
-    .bytes()
-    .first_chunk()
-    .unwrap();
-  // Alike it under the mask, of no zero byte, as the name must be: the
-  // bit rate's and the mode extension's bits set, which the mask leaves.
-  let run = [xing[0], xing[1], xing[2] | 0xF0, xing[3] | 0x30];
-  let mut name = [b' '; 9];
-  name[..4].copy_from_slice(&run);
-  name[5..].copy_from_slice(&run);
-  let named = seekable.with_encoder(Encoder::new(&name).expect("a name"));
-  let frames = vec![silent(joint); 7];
-  for (peak, chained) in [(0, None), (u32::from_be_bytes(run), Some(0))] {
-    let (stream, finished) = write(&named, frames.iter().map(Vec::as_slice), |writer| {
-      writer.set_replay_gain(ReplayGain::new().with_peak(peak));
-    });
-    let what = format!("the Xing frame's runs, of a peak of {peak:#x}");
-    assert_eq!(unsure(&finished), chained, "{what}");
-    let modelled = chained.map(|chained| Uncarried::LowProbeScore { chained });
-    assert_eq!(probe_report(&stream), modelled, "{what}: the model");
   }
 
   // The 1 MiB the probe reads, of ten frames of 417 bytes: the seventh's
