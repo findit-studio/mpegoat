@@ -60,15 +60,13 @@
  * its own length.
  *
  * `mpg123-tags --stream FILE...` reads each file instead as an
- * application reads a stream, three ways, of the library's default flags
+ * application reads a stream, two ways, of the library's default flags
  * — warnings to the standard error, as they print — but gapless decoding
  * off, a frame at a time as `frames` above: by its path
- * (`mpg123_open`); over a pipe a child writes the file into
- * (`mpg123_open_fd`), where the library knows no file's length; and fed
- * (`mpg123_open_feed`, `mpg123_feed`), 4096 bytes at a time, as it asks
- * for more. For each file, one line of JSON:
+ * (`mpg123_open`); and fed (`mpg123_open_feed`, `mpg123_feed`), 4096
+ * bytes at a time, as it asks for more. For each file, one line of JSON:
  *
- *   {"path": read, "pipe": read, "feed": read}
+ *   {"path": read, "feed": read}
  *
  * each read being {"open": n, "end": n, "pcm": n, "length": [known, end],
  * "vbr": n, "frames": [...]}: what opening answered; the code decoding
@@ -79,12 +77,9 @@
  * once decoding ended (`vbr`: `MPG123_CBR` 0, `MPG123_VBR` 1, `MPG123_ABR`
  * 2), or -1 where it states none; and the frames, as `frames` above. */
 #include <mpg123.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static void bytes(const unsigned char *p, size_t n) {
   putchar('[');
@@ -192,30 +187,7 @@ static int frames(const char *path) {
   return 1;
 }
 
-/* A pipe a child writes `path` into: its end to read, or -1. */
-static int piped(const char *path, pid_t *child) {
-  int fd[2];
-  if (pipe(fd))
-    return -1;
-  *child = fork();
-  if (*child < 0)
-    return -1;
-  if (*child == 0) {
-    close(fd[0]);
-    FILE *f = fopen(path, "rb");
-    unsigned char b[4096];
-    size_t n;
-    while (f && (n = fread(b, 1, sizeof b, f)) > 0)
-      if (write(fd[1], b, n) < 0)
-        break;
-    _exit(0);
-  }
-  close(fd[1]);
-  return fd[0];
-}
-
-/* `path` read as `how` says — "path", "pipe" or "feed" — as `--stream`
- * above. */
+/* `path` read as `how` says — "path" or "feed" — as `--stream` above. */
 static void streamed(const char *path, const char *how) {
   int err, opened;
   mpg123_handle *mh = mpg123_new(NULL, &err);
@@ -224,15 +196,10 @@ static void streamed(const char *path, const char *how) {
     return;
   }
   mpg123_param(mh, MPG123_REMOVE_FLAGS, MPG123_GAPLESS, 0);
-  pid_t child = 0;
-  int fd = -1;
   FILE *fed = NULL;
   if (!strcmp(how, "path"))
     opened = mpg123_open(mh, path);
-  else if (!strcmp(how, "pipe")) {
-    fd = piped(path, &child);
-    opened = fd < 0 ? MPG123_ERR : mpg123_open_fd(mh, fd);
-  } else {
+  else {
     fed = fopen(path, "rb");
     opened = fed ? mpg123_open_feed(mh) : MPG123_ERR;
   }
@@ -280,12 +247,6 @@ static void streamed(const char *path, const char *how) {
   mpg123_delete(mh);
   if (fed)
     fclose(fed);
-  if (fd >= 0)
-    close(fd);
-  if (child > 0) {
-    kill(child, SIGKILL);
-    waitpid(child, NULL, 0);
-  }
 }
 
 int main(int argc, char **argv) {
@@ -295,8 +256,6 @@ int main(int argc, char **argv) {
     for (int a = 2; a < argc; ++a) {
       putchar('{');
       streamed(argv[a], "path");
-      putchar(',');
-      streamed(argv[a], "pipe");
       putchar(',');
       streamed(argv[a], "feed");
       printf("}\n");

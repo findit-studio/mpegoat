@@ -1147,7 +1147,7 @@ fn named(line: &Uncarried) -> (bool, bool) {
     | Uncarried::Id3v2EmptyValuesDropped { .. }
     | Uncarried::Id3v2ChaptersUnread => (false, true),
     Uncarried::Id3v1Cut { .. } | Uncarried::Id3v1Respelled { .. } => (true, true),
-    Uncarried::FrameCountUnheeded { .. } | Uncarried::DecoderDelayTrimmed { .. } => (false, false),
+    Uncarried::DecoderDelayTrimmed { .. } => (false, false),
     other => panic!("a line of no tag: {other:?}"),
   }
 }
@@ -1543,9 +1543,8 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
       .all(|&count| count > 50)
   );
   assert!(places > 300, "{places}");
-  // Every line a tag can have, beside the count's and the decoder's
-  // delay's.
-  assert_eq!(lines.len(), 2 + 17, "{lines:?}");
+  // Every line a tag can have, beside the decoder's delay's.
+  assert_eq!(lines.len(), 1 + 17, "{lines:?}");
 }
 
 /// **L3 — as many pictures as FFmpeg opens a file of are read back, and

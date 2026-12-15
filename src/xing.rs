@@ -943,8 +943,8 @@ impl XingFrame {
   /// It states no count, for every count it could state of a stream not
   /// finished is false, and readers act on one: a count of bytes
   /// libmpg123 takes for the file's length where it does not know it —
-  /// over a pipe, or fed (`parse.c` 231–232) — and FFmpeg for the file's
-  /// size where it seeks fast (`mp3_seek`, `mp3dec.c` 562–590).
+  /// fed, say (`parse.c` 231–232) — and FFmpeg for the file's size where
+  /// it seeks fast (`mp3_seek`, `mp3dec.c` 562–590).
   ///
   /// It is signed `Info`, not `Xing`, though the stream may prove of a
   /// variable bit rate: libmpg123 takes a `Xing` frame for a variable bit
@@ -952,8 +952,8 @@ impl XingFrame {
   /// `MPG123_VBR`) whatever the frames, where of an `Info` frame, as of no
   /// tag frame, it states a constant one (`MPG123_CBR`, `frame.c` 528) —
   /// what it states of the frames written whole (law B21). Otherwise the
-  /// two read alike: libmpg123's samples, lengths and seeks, by its path,
-  /// over a pipe and fed; FFmpeg's samples, duration and seeks, default
+  /// two read alike: libmpg123's samples, lengths and seeks, by its path
+  /// and fed; FFmpeg's samples, duration and seeks, default
   /// and fast; symphonia's packets, counts and seeks. FFmpeg takes an
   /// `Info` tag for a constant bit rate (`mp3dec.c` 183) even where it
   /// then refuses it for want of a count (350), and so, of a stream never

@@ -1234,7 +1234,7 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
     let coded = reference.audio().len() as u64 * header.samples() as u64;
     // The samples FFmpeg decodes of the frames under `encoder` and
     // `gapless` — stated, or not — per channel, and what the writer
-    // reported of FFmpeg, but the count it drops over a pipe.
+    // reported of FFmpeg.
     let heard = |encoder: Encoder, gapless: Option<Gapless>| {
       let options = like(source, &xing).with_encoder(encoder);
       let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
@@ -1248,10 +1248,9 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
       report.retain(|line| {
         !matches!(
           line,
-          Uncarried::FrameCountUnheeded { .. }
-            | Uncarried::DecoderDelayTrimmed {
-              reader: Reader::Mpg123
-            }
+          Uncarried::DecoderDelayTrimmed {
+            reader: Reader::Mpg123
+          }
         )
       });
       (decoded / (source.channels as u64 * 2), report)
@@ -1304,9 +1303,8 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
 /// LAME's string, a delay of 576 and a padding of 1000, and with an
 /// ID3v1 tag and without. Read by the file's path, FFmpeg warns of a
 /// concatenated file exactly where the report names the count as dropped
-/// by the path ([`Uncarried::FrameCountUnheeded`]): there it takes the
-/// delay, and decodes what the count would have cut off; elsewhere it
-/// takes both. Every one the report names as dropped over a pipe.
+/// ([`Uncarried::FrameCountUnheeded`]): there it takes the delay, and
+/// decodes what the count would have cut off; elsewhere it takes both.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f10_ffmpeg_drops_the_count_where_the_report_says() {
@@ -1342,21 +1340,7 @@ fn f10_ffmpeg_drops_the_count_where_the_report_says() {
       let named = finished
         .report()
         .uncarried()
-        .contains(&Uncarried::FrameCountUnheeded {
-          bytes,
-          by_path: true,
-        });
-      assert!(
-        named
-          || finished
-            .report()
-            .uncarried()
-            .contains(&Uncarried::FrameCountUnheeded {
-              bytes,
-              by_path: false
-            }),
-        "{what}"
-      );
+        .contains(&Uncarried::FrameCountUnheeded { bytes });
       assert_eq!(warned, named, "{what}");
       assert_eq!(named, tag && bytes == 1983, "{what}");
       let samples = corpus.decode(&file).len() / (2 * 2);

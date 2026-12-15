@@ -47,15 +47,14 @@
 //! the original and copyright bits being the only ones FFmpeg compares
 //! that change neither the decoding nor the side information's length:
 //! both read back the frames written, no more and no fewer, of a file
-//! read by its path, over a pipe or fed — but of free format, which
+//! read by its path, or fed — but of free format, which
 //! FFmpeg decodes none of and libmpg123 only where it finds the frames'
 //! spacing, finished or not ([`Uncarried::FreeFormat`]). A reader that
 //! knows no `Info` frame decodes it as one frame of silence. Its time is
 //! theirs to estimate: libmpg123 states the samples written after
 //! `mpg123_scan` or decoding to the end, and before, guesses by the
-//! file's size where it knows the file's size, and states no length where
-//! it does not — over a pipe — or, fed, where it stands; FFmpeg states it
-//! by the bit rate, and its fast seek places a time by the file's size.
+//! file's size, or, fed, states where it stands; FFmpeg states it by the
+//! bit rate, and its fast seek places a time by the file's size.
 //!
 //! A sink that cannot seek ([`Sink::Unseekable`]) is owed no patch
 //! either, so no Xing frame is written at all — a frame no patch would
@@ -126,7 +125,7 @@
 //! later frame runs past 200 frames, which the writer does not count, and
 //! reports as it reports the rest. Of fewer it picks a format at the
 //! file's end, by every format's score, and can take the file for another
-//! — by its name or not, and over a pipe. `finish` reports it
+//! — by its name or not. `finish` reports it
 //! ([`Uncarried::LowProbeScore`]), of the frames as the probe reads them,
 //! each whole: a frame among the first seven holding more than two runs
 //! of four bytes alike its header ends the chain, so the writer reads
@@ -266,9 +265,7 @@ impl<'a> Options<'a> {
   /// frame counts, and where they are over a sixteenth of the count — a
   /// stream of fewer than 1984 bytes — it drops the count of frames: it
   /// states the duration by the bit rate, and leaves the padding in.
-  /// `finish` reports such a stream as dropped by the file's path
-  /// ([`Uncarried::FrameCountUnheeded`]); over a pipe FFmpeg drops the
-  /// count of every stream, the tag or none.
+  /// `finish` reports such a stream ([`Uncarried::FrameCountUnheeded`]).
   #[must_use]
   pub const fn with_id3v1(mut self, tag: Id3v1<'a>) -> Self {
     self.id3v1 = Some(tag);
@@ -1345,14 +1342,13 @@ impl Writer {
             report.push(Uncarried::Unsynced);
           }
         }
-        // Counted, and taken for a concatenated file's count by FFmpeg:
-        // over a pipe, of every stream — it knows no size, and takes it
-        // for the largest — and by the file's path where the ID3v1 tag is
-        // over a sixteenth of the count. Named.
-        report.push(Uncarried::FrameCountUnheeded {
-          bytes: bytes as u32,
-          by_path: id3v1.is_some() && concatenated_to_ffmpeg(bytes, ID3V1_LEN as u64),
-        });
+        // Counted, and taken for a concatenated file's count by FFmpeg
+        // where the ID3v1 tag is over a sixteenth of the count. Named.
+        if id3v1.is_some() && concatenated_to_ffmpeg(bytes, ID3V1_LEN as u64) {
+          report.push(Uncarried::FrameCountUnheeded {
+            bytes: bytes as u32,
+          });
+        }
         // Written, and to FFmpeg and symphonia as good as not: named all
         // the same.
         if let Some(gapless) = gapless

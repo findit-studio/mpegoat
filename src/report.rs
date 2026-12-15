@@ -25,7 +25,7 @@
 //! | [`Uncarried::Id3v1Unread`] | at open | an ID3v1 tag of anything FFmpeg reads, beside an ID3v2 tag that gives FFmpeg text, of which it reads none |
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
 //! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
-//! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a Xing frame filled in, which FFmpeg over a pipe takes for a concatenated file's, as it does by the file's path of a stream of fewer than 1984 bytes before an ID3v1 tag |
+//! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a Xing frame filled in, of a stream of fewer than 1984 bytes before an ID3v1 tag, which FFmpeg takes for a concatenated file |
 //! | [`Uncarried::DecoderDelayTrimmed`] | at `finish` | a Xing frame that gives the reader no delay and padding — none stated, or none it takes beside the encoder named — of which mpg123 drops the decoder's 529 samples all the same, and FFmpeg beside an encoder string it knows |
 //! | [`Uncarried::GaplessPastStream`] | at `finish` | a delay and padding together past the samples the frames decode to |
 //! | [`Uncarried::PaddingBelowDecoderDelay`] | at `finish` | a padding below the 529 samples a layer III decoder holds back, which no reader trims to |
@@ -152,10 +152,9 @@ pub enum Uncarried {
     padding: u16,
   },
   /// The count of frames, to FFmpeg, and the padding with it: written,
-  /// into the Xing frame, and dropped where FFmpeg takes the file for a
-  /// concatenated one — over a pipe, of every stream the patch filled
-  /// the frame of, and by the file's path, of a stream so short that the
-  /// ID3v1 tag after it makes it one.
+  /// into the Xing frame, and dropped, as of a stream so short FFmpeg
+  /// takes the ID3v1 tag after it for more stream, and the file for a
+  /// concatenated one.
   ///
   /// FFmpeg's reader measures the bytes from after the Xing frame's
   /// header to the file's end, and where they are more than the frame
@@ -164,29 +163,14 @@ pub enum Uncarried {
   /// FFmpeg 9.0.1): it states the duration by the bit rate, and, as it
   /// cuts the padding off only by the count (263–266), decodes the
   /// padding past the decoder's delay of 529 samples; it still takes the
-  /// delay. Over a pipe, or any input it cannot ask the size of, it takes
-  /// the size for the largest there is (175–177), and so drops the count
-  /// of every stream whose Xing frame counts its bytes, as the writer's
-  /// does: it states no duration, and decodes the padding. By the file's
-  /// path, the ID3v1 tag's 128 bytes are over a sixteenth of a stream of
+  /// delay. The ID3v1 tag's 128 bytes are over a sixteenth of a stream of
   /// fewer than 1984 bytes — about an eighth of a second at 128 kbit/s,
-  /// two seconds at 8 kbit/s; without the ID3v1 tag
+  /// two seconds at 8 kbit/s; without the tag
   /// ([`Options::with_id3v1`](crate::Options::with_id3v1)), FFmpeg takes
-  /// the count of a file it reads by its path.
-  ///
-  /// A Xing frame that counted no bytes would have FFmpeg take the count
-  /// over a pipe too, but its fast seek (`AVFMT_FLAG_FAST_SEEK`) would
-  /// then place the table of contents by the whole file's size, its tags
-  /// among it: of a `Xing` stream behind a picture of 300 000 bytes it
-  /// would fail to seek, where of the count it lands. So the frame counts
-  /// them, and the report names the count.
+  /// the count.
   FrameCountUnheeded {
     /// The bytes the Xing frame counts: its own and the frames'.
     bytes: u32,
-    /// Whether FFmpeg drops the count by the file's path too — of a
-    /// stream of fewer than 1984 bytes before an ID3v1 tag — and not
-    /// only over a pipe.
-    by_path: bool,
   },
   /// The stream's first 529 samples, to the reader named: the decoder's
   /// own delay ([`Gapless::DECODER_DELAY`](crate::Gapless::DECODER_DELAY)),
@@ -325,8 +309,7 @@ pub enum Uncarried {
     album: i16,
   },
   /// The file, to FFmpeg: one it may take for another format, and so read
-  /// none of its audio and none of its tags — by its name or not, read from a
-  /// path or a pipe. Before it opens a file, FFmpeg asks every format's probe
+  /// none of its audio and none of its tags — by its name or not. Before it opens a file, FFmpeg asks every format's probe
   /// for a score, of the bytes from where the audio starts, after an ID3v2
   /// tag, in rounds: of the file's first 2048 bytes, then twice as many each
   /// round, to 1 MiB. It takes the first format to score above 25 in a round.
@@ -834,23 +817,10 @@ impl fmt::Display for Uncarried {
            Lavf or Lavc"
         )
       }
-      Self::FrameCountUnheeded {
-        bytes,
-        by_path: false,
-      } => write!(
+      Self::FrameCountUnheeded { bytes } => write!(
         f,
-        "the count of frames, and the padding with it, to FFmpeg over a pipe: written, and \
-         dropped, as FFmpeg takes a stream of {bytes} bytes it cannot ask the size of for a \
-         concatenated file, and states no duration"
-      ),
-      Self::FrameCountUnheeded {
-        bytes,
-        by_path: true,
-      } => write!(
-        f,
-        "the count of frames, and the padding with it, to FFmpeg over a pipe and by the file's \
-         path: written, and dropped, as the ID3v1 tag after a stream of {bytes} bytes makes the \
-         file a concatenated one to FFmpeg"
+        "the count of frames, and the padding with it, to FFmpeg: written, and dropped, as the \
+         ID3v1 tag after a stream of {bytes} bytes makes the file a concatenated one to FFmpeg"
       ),
       Self::DecoderDelayTrimmed { reader } => write!(
         f,

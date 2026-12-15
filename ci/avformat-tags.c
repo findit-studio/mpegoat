@@ -46,11 +46,9 @@
  * every sample of every channel, as the decoder's floats — stands whole
  * (`found`, -1 where nowhere), and at how many samples it does.
  *
- * `avformat-tags --read path|pipe FILE...` reads each file as an
- * application reads a stream: by its path, the name it is opened by —
- * so by its extension, where it has one — or over a pipe a child writes
- * the file into (`pipe:N`), where FFmpeg knows no name and no length.
- * It probes the input as `avformat_open_input` does
+ * `avformat-tags --read FILE...` reads each file as an application
+ * reads a stream, by its path, the name it is opened by — so by its
+ * extension, where it has one. It probes the input as `avformat_open_input` does
  * (`av_probe_input_buffer2`, on an input of its own); then opens it
  * afresh, finds its stream's parameters and decodes its first stream
  * whole. For each file, one line of JSON:
@@ -68,12 +66,9 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/replaygain.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static void bytes(const unsigned char *p, size_t n) {
   putchar('[');
@@ -211,49 +206,8 @@ static int sought(int fast, long long target, const char *path, const char *refe
   return 1;
 }
 
-/* The read end of a pipe a child writes `path` into, its name `pipe:N`
- * in `url`: -1 where there is none. */
-static int piped(const char *path, pid_t *child, char *url, size_t room) {
-  int fd[2];
-  if (pipe(fd))
-    return -1;
-  *child = fork();
-  if (*child < 0)
-    return -1;
-  if (*child == 0) {
-    close(fd[0]);
-    FILE *f = fopen(path, "rb");
-    unsigned char b[4096];
-    size_t n;
-    while (f && (n = fread(b, 1, sizeof b, f)) > 0)
-      if (write(fd[1], b, n) < 0)
-        break;
-    _exit(0);
-  }
-  close(fd[1]);
-  snprintf(url, room, "pipe:%d", fd[0]);
-  return fd[0];
-}
-
-static void reaped(int fd, pid_t child) {
-  if (fd >= 0)
-    close(fd);
-  if (child > 0) {
-    kill(child, SIGKILL);
-    waitpid(child, NULL, 0);
-  }
-}
-
-/* `--read`, as above: `path` by its path where `pipe` is 0. */
-static void read_as_stream(const char *path, int pipe) {
-  char url[32];
-  pid_t child = -1;
-  int fd = -1;
-  const char *name = path;
-  if (pipe) {
-    fd = piped(path, &child, url, sizeof url);
-    name = url;
-  }
+/* `--read`, as above. */
+static void read_as_stream(const char *name) {
   /* The probe, on an input of its own. */
   AVIOContext *pb = NULL;
   const AVInputFormat *fmt = NULL;
@@ -261,15 +215,10 @@ static void read_as_stream(const char *path, int pipe) {
   if (score >= 0)
     score = av_probe_input_buffer2(pb, &fmt, name, NULL, 0, 0);
   avio_closep(&pb);
-  reaped(fd, child);
   printf("{\"score\":%d,\"probed\":", score);
   string(fmt ? fmt->name : "");
 
   /* The input opened afresh, and decoded whole. */
-  if (pipe) {
-    fd = piped(path, &child, url, sizeof url);
-    name = url;
-  }
   AVFormatContext *f = avformat_alloc_context();
   AVCodecContext *c = NULL;
   AVPacket *pkt = av_packet_alloc();
@@ -321,7 +270,6 @@ static void read_as_stream(const char *path, int pipe) {
   av_packet_free(&pkt);
   avcodec_free_context(&c);
   avformat_close_input(&f);
-  reaped(fd, child);
 }
 
 int main(int argc, char **argv) {
@@ -329,9 +277,8 @@ int main(int argc, char **argv) {
   if (argc == 6 && !strcmp(argv[1], "--seek"))
     return sought(!strcmp(argv[2], "fast"), atoll(argv[3]), argv[4], argv[5]) ? 0 : 1;
   if (argc >= 3 && !strcmp(argv[1], "--read")) {
-    int pipe = !strcmp(argv[2], "pipe");
-    for (int a = 3; a < argc; ++a)
-      read_as_stream(argv[a], pipe);
+    for (int a = 2; a < argc; ++a)
+      read_as_stream(argv[a]);
     return 0;
   }
   for (int a = 1; a < argc; ++a) {

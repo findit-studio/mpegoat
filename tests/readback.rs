@@ -3921,16 +3921,14 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// written at, and none other, to the samples it decodes of the frames
 /// written whole with no Xing frame — the samples written — to the
 /// track's end, and states that many as the length after a scan and after
-/// decoding. So it does read as a stream — by its path, over a pipe, and
-/// fed — stating, before it decodes, no length over a pipe, where it
-/// stands fed, and by its path a guess by the file's size (printed, not
-/// held), and the kind of bit rate it states of those frames
-/// (`mpg123_info2`'s `vbr`); and it warns of nothing it does not of the
-/// frames written whole. Over a pipe it fails on free format, as of the
-/// frames written whole. FFmpeg decodes the same samples as of those
-/// frames, of the file named with its extension and with none, and through
-/// its API over a pipe, sure of the format, frame by frame as of those
-/// frames by their path. Of every file behind an ID3v2 tag, both read its
+/// decoding. So it does read as a stream — by its path, and fed —
+/// stating, before it decodes, where it stands fed, and by its path a
+/// guess by the file's size (printed, not held), and the kind of bit rate
+/// it states of those frames (`mpg123_info2`'s `vbr`); and it warns of
+/// nothing it does not of the frames written whole. FFmpeg decodes the
+/// same samples as of those frames, of the file named with its extension
+/// and with none, and through its API, sure of the format, frame by frame
+/// as of those frames. Of every file behind an ID3v2 tag, both read its
 /// title. Seeking to about a quarter, a half and nine
 /// tenths of the stream, by its default seek FFmpeg lands at the start of
 /// the frame the target falls in, and hands over that time exactly; by
@@ -4067,9 +4065,7 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     // to.
     let shares = [25, 50, 90];
     let plain_read = ffmpeg_decodes.then(|| {
-      let read = corpus
-        .avformat_read(std::slice::from_ref(&plain), false)
-        .remove(0);
+      let read = corpus.avformat_read(std::slice::from_ref(&plain)).remove(0);
       assert!(read.sure() && read.opened == 0, "{name}: {read:?}");
       assert_eq!(read.samples() as i64, samples, "{name}");
       read
@@ -4139,12 +4135,9 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
     );
 
     // The frames written whole, as libmpg123 reads them as a stream: by
-    // their path, over a pipe, and fed. Of free format, over a pipe it
-    // fails ("Cannot look for freeformat frame size with non-seekable and
-    // non-buffered stream").
+    // their path, and fed.
     let streamed = corpus.mpg123_streams(&plain);
     let free = first.bit_rate_index() == 0;
-    assert_eq!(streamed.pipe.end == support::MPG123_ERR, free, "{name}");
 
     let audio = frames.iter().map(Vec::len).sum::<usize>();
     let offsets: Vec<u64> = frames
@@ -4193,18 +4186,15 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         "{what}"
       );
 
-      // libmpg123 read as a stream — by its path, over a pipe, and fed,
-      // of its default flags but gapless decoding: the frames written,
-      // where they were written, to the samples written, and at the
-      // track's end, or where the feed is spent, the samples written as
-      // the length. Before, over a pipe it knows no length (`MPG123_ERR`);
-      // fed, it states where it stands, 0; by its path, it guesses by the
-      // file's size (printed). Of free format, over a pipe it fails, as of
-      // the frames written whole.
+      // libmpg123 read as a stream — by its path, and fed, of its default
+      // flags but gapless decoding: the frames written, where they were
+      // written, to the samples written, and at the track's end, or where
+      // the feed is spent, the samples written as the length. Before, fed,
+      // it states where it stands, 0; by its path, it guesses by the
+      // file's size (printed).
       let read = corpus.mpg123_streams(&file);
       for (how, read, whole, end) in [
         ("path", &read.path, &streamed.path, support::MPG123_DONE),
-        ("pipe", &read.pipe, &streamed.pipe, support::MPG123_DONE),
         (
           "feed",
           &read.feed,
@@ -4212,10 +4202,6 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
           support::MPG123_NEED_MORE,
         ),
       ] {
-        if free && how == "pipe" {
-          assert_eq!(read.end, support::MPG123_ERR, "{what}, {how}");
-          continue;
-        }
         assert_eq!(
           (read.opened, read.end, read.pcm),
           (0, end, pcm),
@@ -4236,13 +4222,6 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         // has it; a `Xing` frame has it state a variable one, whatever
         // the frames.
         assert_eq!(read.vbr, whole.vbr, "{what}, {how}");
-      }
-      if !free {
-        assert!(
-          [support::MPG123_ERR, samples].contains(&read.pipe.length.0),
-          "{what}: {:?}",
-          read.pipe.length
-        );
       }
       assert!(
         [0, samples].contains(&read.feed.length.0),
@@ -4274,18 +4253,12 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         let bare = corpus.path(&what.replace(", ", "-"));
         std::fs::copy(&file, &bare).expect("a copy");
         assert!(corpus.decode(&bare) == *ffmpeg_pcm, "{what}, no extension");
-        // Over a pipe, through its API, sure of the format by the bytes
+        // Through its API, of that name, sure of the format by the bytes
         // alone: frame by frame the samples it decodes of the frames
-        // written whole by their path.
-        let piped = corpus
-          .avformat_read(std::slice::from_ref(&file), true)
-          .remove(0);
-        assert!(
-          piped.sure() && piped.opened == 0,
-          "{what}, over a pipe: {piped:?}"
-        );
-        assert!(piped.frames == plain_read.frames, "{what}, over a pipe");
-        duration.push_str(&format!(", over a pipe {} samples", piped.duration));
+        // written whole.
+        let read = corpus.avformat_read(std::slice::from_ref(&bare)).remove(0);
+        assert!(read.sure() && read.opened == 0, "{what}, its API: {read:?}");
+        assert!(read.frames == plain_read.frames, "{what}, its API");
 
         // Seeking as an application does, to about a quarter, a half and
         // nine tenths of the stream: by FFmpeg's default seek, through the
@@ -4339,17 +4312,16 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       }
       eprintln!(
         "B21 {what}: {samples} samples written; libmpg123 {:?}, as a stream before decoding: \
-         by its path {}, over a pipe {}, fed {}; FFmpeg {duration}",
-        decoded.length, read.path.length.0, read.pipe.length.0, read.feed.length.0
+         by its path {}, fed {}; FFmpeg {duration}",
+        decoded.length, read.path.length.0, read.feed.length.0
       );
     }
   }
 }
 
 /// **B22 — a file FFmpeg's probe is not sure of is reported, and every
-/// other reads back the samples written, by its name, by none, and over a
-/// pipe; and a count of frames FFmpeg drops, over a pipe or by the path,
-/// is reported.** Before it opens a file, FFmpeg scores it by every format's
+/// other reads back the samples written, by its name and by none; and a
+/// count of frames FFmpeg drops is reported.** Before it opens a file, FFmpeg scores it by every format's
 /// probe; MPEG audio's is sure — above the 25 FFmpeg asks before the
 /// file's end — only of seven frames chained from where the audio starts,
 /// the Xing frame among them, or of a chain from a later frame past 200
@@ -4373,9 +4345,9 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// header from the byte after it on, three of which end the probe's chain
 /// there and two of which do not — read through libavformat's
 /// API as an application reads a stream, by its name of `.mp3` or `.mp2`,
-/// by a name of no extension, and over a pipe: the report names the probe
-/// unsure ([`Uncarried::LowProbeScore`]) of every file FFmpeg's probe is
-/// unsure of in any of the three, the frames chained being those a model
+/// and by a name of no extension: the report names the probe unsure
+/// ([`Uncarried::LowProbeScore`]) of every file FFmpeg's probe is unsure
+/// of in either, the frames chained being those a model
 /// of FFmpeg's probe finds of whole frames ([`probe_report`]); and here of
 /// no other, for no stream here holds its seventh frame's third run alike
 /// its header past the end of an earlier round of the probe's bytes,
@@ -4383,13 +4355,12 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// takes for another format, or opens no stream of, or decodes otherwise
 /// than the samples written, is reported: unsure, or of no two frames
 /// alike ([`Uncarried::ShortStream`]). Every file reported neither way
-/// FFmpeg decodes in all three to the samples written — frame by frame,
+/// FFmpeg decodes in both to the samples written — frame by frame,
 /// the samples of the first frames of a stream of twelve; of the runs, of
 /// no stream of twelve, every frame of layer I and every frame of layer
 /// III but the fourth, whose side information, a run's bytes, asks 511
 /// bytes of the frames before it. libmpg123's API decodes the same
-/// samples of every frame of every file — by its path, over a pipe and
-/// fed; of the runs, every frame — but a lone frame of no Xing frame
+/// samples of every frame of every file — by its path, and fed; of the runs, every frame — but a lone frame of no Xing frame
 /// ([`Uncarried::Unsynced`]): its probe takes no part.
 ///
 /// And of layer III into a sink that seeks, of LAME's string, a delay of
@@ -4397,13 +4368,10 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
 /// frames' samples more than those: of each stream whose Xing frame
 /// counts its frames, read to its end as FFmpeg opens it as MPEG audio,
 /// FFmpeg hands over the samples written and states as many as the
-/// duration — but where it drops the count, which the report names
-/// ([`Uncarried::FrameCountUnheeded`]): over a pipe, of every such
-/// stream, as it takes one of a size it cannot ask for a concatenated
-/// file, stating no duration and decoding the padding past the decoder's
-/// delay; and by the file's name, and by none, only where the report
-/// says the ID3v1 tag after a stream of fewer than 1984 bytes drops it
-/// there too. Of these streams, mpg123 decodes every frame.
+/// duration — but where it drops the count, stating the duration by the
+/// bit rate and decoding the padding past the decoder's delay: only of a
+/// stream of fewer than 1984 bytes before an ID3v1 tag, which the report
+/// names ([`Uncarried::FrameCountUnheeded`]). Of these streams, mpg123 decodes every frame.
 #[test]
 #[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
 fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
@@ -4669,10 +4637,9 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
       report,
     });
   }
-  let readings: [(&str, Vec<_>); 3] = [
-    ("by its name", corpus.avformat_read(&named, false)),
-    ("of no extension", corpus.avformat_read(&bare, false)),
-    ("over a pipe", corpus.avformat_read(&bare, true)),
+  let readings: [(&str, Vec<_>); 2] = [
+    ("by its name", corpus.avformat_read(&named)),
+    ("of no extension", corpus.avformat_read(&bare)),
   ];
   // Each source's stream of twelve: where it is, and as FFmpeg decodes
   // it by its name, and libmpg123 as a stream.
@@ -4714,30 +4681,21 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
     unsure += usize::from(probed_unsure);
     let source = stream.source.map(|index| &decoded[index]);
     let written = source.map(|(of_twelve, _)| &of_twelve[..*count]);
-    // Where FFmpeg drops the count the Xing frame states, by the report:
-    // over a pipe, and by the file's path too or not.
-    let unheeded = report.iter().find_map(|line| match *line {
-      Uncarried::FrameCountUnheeded { by_path, .. } => Some(by_path),
-      _ => None,
-    });
+    // Whether FFmpeg drops the count the Xing frame states, by the report.
+    let unheeded = report
+      .iter()
+      .any(|line| matches!(line, Uncarried::FrameCountUnheeded { .. }));
     for (how, read) in &readings {
       let read = &read[at];
       let what = format!("{name}, {how}: {report:?}, {read:?}, written {written:?}");
       assert_eq!(probed_unsure, !read.sure(), "{what}");
       let opened = read.opened == 0 && read.format == "mp3";
-      let piped = *how == "over a pipe";
-      // Whether the report names the count dropped on this road.
-      let named = if piped {
-        unheeded.is_some()
-      } else {
-        unheeded == Some(true)
-      };
       let right = opened
         && match (written, stream.counted) {
           (Some(written), _) => read.frames == written,
           // Trimmed by the delay and padding: the samples written where
           // FFmpeg takes the count, and where it drops it, as below.
-          (None, Some(samples)) if stream.trimmed => named || read.samples() == samples,
+          (None, Some(samples)) if stream.trimmed => unheeded || read.samples() == samples,
           (None, _) => read.frames.len() == *decodable,
         };
       if !right {
@@ -4749,27 +4707,25 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
       }
       // A stream whose Xing frame counts its frames, read to its end as
       // FFmpeg opens it: the samples written, and as many stated as its
-      // duration — but where FFmpeg drops the count, over a pipe of every
-      // such stream, and by the file's path where the report says so
-      // too, which the report names.
+      // duration — but where FFmpeg drops the count, which the report
+      // names.
       if let (Some(samples), true) = (stream.counted, opened) {
         let held = read.duration == samples as i64 && read.samples() == samples;
-        assert_eq!(held, !named, "{what}: {} samples written", samples);
+        assert_eq!(held, !unheeded, "{what}: {} samples written", samples);
         counted += 1;
         dropped += usize::from(!held);
       }
     }
-    // The count is named of every stream whose Xing frame states it.
-    assert_eq!(unheeded.is_some(), stream.counted.is_some(), "{name}");
+    // No count is named of a stream whose Xing frame states none.
+    assert!(!unheeded || stream.counted.is_some(), "{name}");
 
-    // libmpg123: every frame, by its path, over a pipe and fed, to the
-    // samples it decodes of the stream of twelve — but a lone frame of no
-    // Xing frame, reported.
+    // libmpg123: every frame, by its path, and fed, to the samples it
+    // decodes of the stream of twelve — but a lone frame of no Xing frame,
+    // reported.
     let streamed = corpus.mpg123_streams(&bare[at]);
     let count = &stream.count;
     for (how, read, of_twelve) in [
       ("path", &streamed.path, source.map(|(_, whole)| &whole.path)),
-      ("pipe", &streamed.pipe, source.map(|(_, whole)| &whole.pipe)),
       ("feed", &streamed.feed, source.map(|(_, whole)| &whole.feed)),
     ] {
       let same = of_twelve.map_or(read.frames.len() == *count, |of_twelve| {
@@ -4879,7 +4835,7 @@ fn b24_a_longer_sink_is_the_callers_to_cut() {
 
   let read = |path: &Path| {
     let decoded = corpus.mpg123_frames(path);
-    let read = corpus.avformat_read(&[path.to_path_buf()], false).remove(0);
+    let read = corpus.avformat_read(&[path.to_path_buf()]).remove(0);
     (read.frames.len(), decoded.len())
   };
   assert_eq!(read(&empty), (8, 8));
@@ -4987,9 +4943,7 @@ fn b25_the_decoders_delay_a_reader_drops_unasked_is_reported() {
             assert!(!named(Reader::Ffmpeg), "{what}: {report:?}");
             continue;
           };
-          let read = corpus
-            .avformat_read(std::slice::from_ref(&file), false)
-            .remove(0);
+          let read = corpus.avformat_read(std::slice::from_ref(&file)).remove(0);
           let mut left = trimmed(known, Reader::Ffmpeg) + junk;
           // It cuts the end at the sample the count puts it at, which the
           // frames after one skipped do not reach

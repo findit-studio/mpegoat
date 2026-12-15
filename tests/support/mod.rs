@@ -92,28 +92,16 @@ pub fn filled(header: FrameHeader, seed: u64) -> Vec<u8> {
   frame
 }
 
-/// The lines of `finished`'s report but the count of frames FFmpeg drops
-/// over a pipe, which the report names of every stream it filled a Xing
-/// frame in (W9, B22), and the decoder's delay a reader drops unasked,
-/// which it names of every such stream that gives the reader no delay and
-/// padding (W7, B25): each held here to what the patch's bytes say, and
-/// set aside.
+/// The lines of `finished`'s report but the decoder's delay a reader drops
+/// unasked, which it names of every stream whose Xing frame gives the
+/// reader no delay and padding (W7, B25): held here to what the patch's
+/// bytes say, and set aside.
 pub fn beside_delay(finished: &Finished) -> Vec<Uncarried> {
   let lines = finished.report().uncarried();
-  let aside = |line: &&Uncarried| {
-    matches!(
-      line,
-      Uncarried::FrameCountUnheeded { .. } | Uncarried::DecoderDelayTrimmed { .. }
-    )
-  };
-  let mut expected = Vec::new();
-  if let Some(patch) = finished.patch() {
-    expected.push(Uncarried::FrameCountUnheeded {
-      bytes: (finished.len() - patch.offset() - finished.tail().len() as u64) as u32,
-      by_path: false,
-    });
-    expected.extend(dropped_delay(patch.bytes(), lines));
-  }
+  let aside = |line: &&Uncarried| matches!(line, Uncarried::DecoderDelayTrimmed { .. });
+  let expected = finished
+    .patch()
+    .map_or_else(Vec::new, |patch| dropped_delay(patch.bytes(), lines));
   assert_eq!(
     lines.iter().filter(aside).copied().collect::<Vec<_>>(),
     expected,
@@ -1305,10 +1293,10 @@ impl Corpus {
   }
 
   /// What libmpg123's API decodes of `file` read as an application reads
-  /// a stream (`mpg123-tags --stream`): by its path, over a pipe, where
-  /// it knows no file's length, and fed, 4096 bytes at a time — each of
-  /// the library's default flags, but gapless decoding off, a frame at a
-  /// time; and what it printed of warnings, reading it so.
+  /// a stream (`mpg123-tags --stream`): by its path, and fed, 4096 bytes
+  /// at a time — each of the library's default flags, but gapless decoding
+  /// off, a frame at a time; and what it printed of warnings, reading it
+  /// so.
   pub fn mpg123_streams(&self, file: &Path) -> Mpg123Streams {
     let output = Command::new("mpg123-tags")
       .current_dir(self.dir.path())
@@ -1338,7 +1326,6 @@ impl Corpus {
     };
     Mpg123Streams {
       path: one(&read["path"]),
-      pipe: one(&read["pipe"]),
       feed: one(&read["feed"]),
       warnings: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
@@ -1386,19 +1373,18 @@ impl Corpus {
   }
 
   /// Each of `files` read as an application reads a stream through
-  /// libavformat's API (`avformat-tags --read`): by its path, the name it
-  /// is opened by, or `over_pipe`, where FFmpeg knows no name and no
-  /// length — probed as `avformat_open_input` probes, then opened afresh
-  /// and its first stream decoded whole.
+  /// libavformat's API (`avformat-tags --read`), by its path, the name it
+  /// is opened by: probed as `avformat_open_input` probes, then opened
+  /// afresh and its first stream decoded whole.
   ///
   /// # Panics
   ///
   /// Where `avformat-tags` is not installed: a law that asks for it never
   /// passes without running.
-  pub fn avformat_read(&self, files: &[PathBuf], over_pipe: bool) -> Vec<AvRead> {
+  pub fn avformat_read(&self, files: &[PathBuf]) -> Vec<AvRead> {
     let output = Command::new("avformat-tags")
       .current_dir(self.dir.path())
-      .args(["--read", if over_pipe { "pipe" } else { "path" }])
+      .arg("--read")
       .args(files)
       .stdin(Stdio::null())
       .output()
@@ -1632,9 +1618,6 @@ pub const MPG123_DONE: i64 = -12;
 /// The code of a feed spent (`MPG123_NEED_MORE`, `mpg123.h`).
 pub const MPG123_NEED_MORE: i64 = -10;
 
-/// `mpg123_length64`'s answer where it knows no length (`MPG123_ERR`).
-pub const MPG123_ERR: i64 = -1;
-
 /// The frames of `mpg123-tags`' output.
 fn mpg123_frames_of(frames: &serde_json::Value) -> Vec<Mpg123Frame> {
   frames
@@ -1676,17 +1659,15 @@ pub struct Mpg123Stream {
   pub frames: Vec<Mpg123Frame>,
 }
 
-/// A file as libmpg123's API reads it as a stream: by its path, over a
-/// pipe and fed ([`Corpus::mpg123_streams`]).
+/// A file as libmpg123's API reads it as a stream: by its path, and fed
+/// ([`Corpus::mpg123_streams`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mpg123Streams {
   /// By its path (`mpg123_open`).
   pub path: Mpg123Stream,
-  /// Over a pipe (`mpg123_open_fd`).
-  pub pipe: Mpg123Stream,
   /// Fed (`mpg123_open_feed`, `mpg123_feed`).
   pub feed: Mpg123Stream,
-  /// What the library printed reading it the three ways.
+  /// What the library printed reading it both ways.
   pub warnings: String,
 }
 
