@@ -150,9 +150,11 @@
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
 //! are the caller's own, borrowed until the head is written. Of the 9
 //! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — and about 2.5 KiB the
-//! report, which holds every line it can have. Nothing here allocates, so
-//! no allocation can fail.
+//! stream's may be, twice a stated bit rate's — about 2.5 KiB the report,
+//! which holds every line it can have, and 128 bytes the frames' last,
+//! which readers may take for an ID3v1 tag
+//! ([`Uncarried::AudioReadAsId3v1`]). Nothing here allocates, so no
+//! allocation can fail.
 
 use core::fmt;
 
@@ -878,6 +880,10 @@ pub struct Writer {
   /// variable bit rate, or a frame differed in bit rate from the Xing
   /// frame.
   vbr: bool,
+  /// The frames' last 128 bytes, or all of them, at the end of the array:
+  /// readers take the file's last 128 for an ID3v1 tag where they open
+  /// with `TAG` ([`Uncarried::AudioReadAsId3v1`]).
+  end: [u8; ID3V1_LEN],
   /// The CRC-16 of the frames, kept only where a Xing frame states it.
   audio_crc: u16,
   /// The delay and padding the caller stated, or `None` where it stated
@@ -986,6 +992,7 @@ impl Writer {
       free_len: 0,
       free_tail: [0; 3],
       vbr: options.vbr,
+      end: [0; ID3V1_LEN],
       audio_crc: 0,
       gapless: None,
       replay_gain: ReplayGain::new(),
@@ -1227,6 +1234,9 @@ impl Writer {
     self.frames = self.frames.saturating_add(1);
     self.samples = self.samples.saturating_add(header.samples() as u64);
     self.audio_len = self.audio_len.saturating_add(frame.len() as u64);
+    let kept = ID3V1_LEN.saturating_sub(frame.len());
+    self.end.copy_within(ID3V1_LEN - kept.., 0);
+    self.end[kept..].copy_from_slice(&frame[frame.len() + kept - ID3V1_LEN..]);
     if let Some(xing) = &self.xing {
       self.audio_crc = crc::crc16(self.audio_crc, frame);
       self.bag.push(xing.len() as u64 + self.audio_len);
@@ -1258,6 +1268,7 @@ impl Writer {
       opening,
       probe,
       vbr,
+      end,
       audio_crc,
       gapless,
       replay_gain,
@@ -1412,6 +1423,22 @@ impl Writer {
     }
     if id3v1.is_some() {
       len = len.saturating_add(ID3V1_LEN as u64);
+    } else {
+      // No ID3v1 tag, and the file's last 128 bytes one to readers where
+      // they open with `TAG`: of the frames and, where those are fewer,
+      // the end of the Xing frame, as it is filled. Where they are fewer
+      // and no Xing frame is before them, the end of an ID3v2 tag, which
+      // the writer does not hold: named whatever it is.
+      let xing = patch.as_ref().map_or(&[][..], |patch| patch.bytes());
+      let held = audio_len.min(ID3V1_LEN as u64) as usize;
+      let audio = &end[ID3V1_LEN - held..];
+      let read = match (xing.len() + held).checked_sub(ID3V1_LEN) {
+        Some(start) => xing.iter().skip(start).chain(audio).take(3).eq(b"TAG"),
+        None => frames > 0 && head_len > 0,
+      };
+      if read {
+        report.push(Uncarried::AudioReadAsId3v1);
+      }
     }
     // FFmpeg takes the file for MPEG audio surely where its probe chains
     // seven frames from where the audio starts, after the ID3v2 tag, the

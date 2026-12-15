@@ -9,7 +9,7 @@ use mpegoat::{
   Id3v1, Id3v2, Layer, Options, Picture, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use proptest::prelude::*;
-use support::{Parsed, crc16, filled, header, probe_report, silent, write};
+use support::{Parsed, TaggedEnd, crc16, filled, header, probe_report, silent, write};
 
 /// **W1 — a stream is the head, the reserved frame, the frames and the
 /// tail, in that order; and the patch is the reserved frame's bytes, at
@@ -559,8 +559,8 @@ proptest! {
 /// contents is still FFmpeg's, the bag halved eight times over.
 #[test]
 fn w4_a_long_stream_is_written_in_constant_memory() {
-  assert!(size_of::<Writer>() <= 9 * 1024, "{}", size_of::<Writer>());
-  assert!(size_of::<Head<'_>>() <= 1024, "{}", size_of::<Head<'_>>());
+  let (writer, head) = (size_of::<Writer>(), size_of::<Head<'_>>());
+  assert!(writer + head <= 10 * 1024, "{writer} and {head}");
   assert!(
     size_of::<mpegoat::Finished>() <= 6 * 1024,
     "{}",
@@ -2218,4 +2218,115 @@ fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
       );
     }
   }
+}
+
+/// **W16 — a stream of no ID3v1 tag whose last 128 bytes read as one is
+/// reported, and no other is.** Where they open with `TAG` — in the last
+/// frame, in a small frame before it, in the Xing frame before three
+/// small ones, its encoder string — of every layer, beside an ID3v2 tag
+/// and into a sink that cannot seek; not a byte off, nor a letter, not in
+/// an earlier frame, and not before a tag the options state. Held against
+/// the stream's own bytes, of streams of one to twelve small frames, `TAG`
+/// at each place of the last 200 bytes a frame holds it. And a stream of
+/// fewer than 128 bytes of frames after an ID3v2 tag, with no Xing frame,
+/// is named whatever its bytes are: they open in the tag.
+///
+/// Under Miri, of one frame and five, `TAG` only where the 128 open — of
+/// the one, where its header ends — and a byte to either side.
+#[test]
+fn w16_an_end_read_as_an_id3v1_tag_is_reported() {
+  let named = |finished: &mpegoat::Finished| {
+    finished
+      .report()
+      .uncarried()
+      .contains(&Uncarried::AudioReadAsId3v1)
+  };
+  let read = |stream: &[u8]| stream.len() > 128 && stream[stream.len() - 128..].starts_with(b"TAG");
+  let mut found = Vec::new();
+  for case in TaggedEnd::all() {
+    case.with(|stream, finished| {
+      let read = read(stream) && !case.id3v1;
+      assert_eq!(named(finished), read, "{}", case.name);
+      if read {
+        found.push(case.name);
+      }
+    });
+  }
+  assert_eq!(
+    found,
+    [
+      "TAG in the last frame",
+      "TAG in a frame of five before the last",
+      "TAG beside an ID3v2 tag",
+      "TAG and no Xing frame",
+      "TAG in a layer II frame",
+      "TAG in a layer I frame",
+      "TAG in the Xing frame",
+    ]
+  );
+
+  // Frames of 26 bytes and, the last four, of 27: the 128th byte from the
+  // end is then one of a frame's own, past its header.
+  let small = |padding| {
+    silent(header(
+      Version::Mpeg2,
+      Layer::III,
+      1,
+      0,
+      padding,
+      ChannelMode::Mono,
+    ))
+  };
+  assert_eq!((small(false).len(), small(true).len()), (26, 27));
+  let text = [TextFrame::new(FrameId::TALB, "album")];
+  let tagged = Id3v2::new().with_text(&text).with_padding(0);
+  let counts: &[usize] = if cfg!(miri) { &[1, 5] } else { &[1, 4, 5, 12] };
+  let mut ends = 0;
+  for &count in counts {
+    let frames: Vec<Vec<u8>> = (0..count).map(|index| small(index + 4 >= count)).collect();
+    let total: usize = frames.iter().map(Vec::len).sum();
+    for (options, after_tag) in [
+      (Options::new(Layer::III), false),
+      (Options::new(Layer::III).with_sink(Sink::Unseekable), false),
+      (Options::new(Layer::III).with_id3v2(tagged), false),
+      (
+        Options::new(Layer::III)
+          .with_sink(Sink::Unseekable)
+          .with_id3v2(tagged),
+        total < 128,
+      ),
+    ] {
+      let mut start = 0;
+      for (index, frame) in frames.iter().enumerate() {
+        for at in 4..frame.len() - 2 {
+          let to_end = total - (start + at);
+          if to_end > 200 || cfg!(miri) && to_end.abs_diff(128.min(total - 4)) > 1 {
+            continue;
+          }
+          let mut frames = frames.clone();
+          frames[index][at..at + 3].copy_from_slice(b"TAG");
+          let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+          let what = format!("{count} frames, TAG {to_end} bytes to the end, {options:?}");
+          assert_eq!(read(&stream), to_end == 128, "{what}");
+          assert_eq!(named(&finished), to_end == 128 || after_tag, "{what}");
+          if to_end != 128 {
+            continue;
+          }
+          ends += 1;
+          // A letter off is no tag.
+          for near in [b"tAG", b"TaG", b"TAg"] {
+            frames[index][at..at + 3].copy_from_slice(near);
+            let (_, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+            assert!(!named(&finished), "{near:?} for {what}");
+          }
+        }
+        start += frame.len();
+      }
+    }
+  }
+  let long = counts.iter().filter(|&&count| count > 4).count();
+  assert_eq!(ends, 4 * long, "past 128 bytes, once of each option");
+  // Of an ID3v2 tag and no frame, nothing.
+  let (_, finished) = write(&Options::new(Layer::III).with_id3v2(tagged), [], |_| {});
+  assert!(!named(&finished));
 }

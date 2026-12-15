@@ -36,6 +36,7 @@
 //! | [`Uncarried::LowProbeScore`] | at `finish` | a file FFmpeg's probe chains fewer than seven frames of from where the audio starts — a stream of fewer, or of free format, or of a frame among its first seven holding more than two runs of four bytes alike its header — or whose seventh lies past the 1 MiB it reads, which FFmpeg may take for another format, by name or not |
 //! | [`Uncarried::ShortStream`] | at `finish` | a file that ends before FFmpeg finds two consecutive frames alike — of fewer than two frames, of frames each unlike the next, or of free format — of which FFmpeg opens no stream |
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
+//! | [`Uncarried::AudioReadAsId3v1`] | at `finish` | a stream of no ID3v1 tag whose last 128 bytes open with `TAG`, which FFmpeg and mpg123 take for one |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
 //! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short — named also where only the last frame is taken short, whose samples are its own where its audio ends before the bytes left |
 
@@ -477,6 +478,22 @@ pub enum Uncarried {
   ///
   /// [`FrameRefusal::XingFrame`]: crate::FrameRefusal::XingFrame
   Unsynced,
+  /// The audio's end, to FFmpeg and mpg123: of a stream of no ID3v1 tag
+  /// whose last 128 bytes open with `TAG`, which is an ID3v1 tag's place
+  /// and its first three bytes, and all either reader asks of one. mpg123
+  /// hands over the bytes as a tag (`mpg123_id3`), and FFmpeg reads them
+  /// as one where the ID3v2 tag gives it no text (`ff_id3v1_read`,
+  /// `libavformat/id3v1.c` 278–300 in FFmpeg 9.0.1): a title and a genre
+  /// nobody stated. Both decode the frames whole. A frame may hold the
+  /// three bytes there in its ancillary data, or its audio, and is an
+  /// MPEG audio frame all the same; one in 2²⁴ ends so by chance. Only the
+  /// last frames' bytes matter, and no frame is known for the last as it
+  /// is taken, so none is refused for it; a stream that states an ID3v1
+  /// tag of its own ([`Options::with_id3v1`](crate::Options::with_id3v1))
+  /// is not read so. Named too, whatever it ends in, is a stream of fewer
+  /// than 128 bytes of frames after an ID3v2 tag, with no Xing frame
+  /// between them: the 128 bytes open in the ID3v2 tag.
+  AudioReadAsId3v1,
   /// The ID3v2 tag the options held: a layer I or II stream is frames
   /// alone.
   Id3v2,
@@ -916,6 +933,10 @@ impl fmt::Display for Uncarried {
         "the description of picture {picture} of the ID3v2 tag, to FFmpeg: ending in a space, \
          which it drops"
       ),
+      Self::AudioReadAsId3v1 => f.write_str(
+        "the end of the audio, to FFmpeg and mpg123: the file's last 128 bytes open with TAG, \
+         and are read as an ID3v1 tag",
+      ),
       Self::Id3v1 => f.write_str("the ID3v1 tag"),
       Self::Id3v1Cut { field } => write!(f, "the end of the ID3v1 {field}"),
       Self::Id3v1Respelled { field } => {
@@ -955,7 +976,8 @@ impl Report {
   /// decoder's delay, the count not heeded, the replay gain not carried,
   /// not heeded and raised, overridden and its peak unread to each of the
   /// two readers, and cut; the probe's low score, the short stream, the
-  /// frames skipped, free format and unsynced — twenty-two; the ID3v2 tag not carried, misread,
+  /// frames skipped, free format, unsynced, and the audio's end read as an
+  /// ID3v1 tag — twenty-three; the ID3v2 tag not carried, misread,
   /// skipped, its empty text, its list, its genre, its shared key, its
   /// misread chapter, its untitled one, its string opening with a byte
   /// order mark's character, its list's empty values dropped, its
@@ -965,7 +987,7 @@ impl Report {
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 54;
+  const LINES: usize = 55;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

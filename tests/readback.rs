@@ -27,7 +27,7 @@ use mpegoat::{
 };
 use serde_json::Value;
 use support::{
-  ChapterSizes, Corpus, Mpg123Length, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES,
+  ChapterSizes, Corpus, Mpg123Length, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES, TaggedEnd,
   beside_count, header, probe_report, silent, write,
 };
 
@@ -4791,4 +4791,50 @@ fn b22_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
     streams.len()
   );
   assert!(misread > 0 && unsure < streams.len() && dropped > 0 && dropped < counted);
+}
+
+/// **B23 — a stream whose end both readers take for an ID3v1 tag is
+/// reported, and no other is.** libmpg123 hands over an ID3v1 tag
+/// (`mpg123_id3`) of a stream that states none exactly where the report
+/// names it ([`Uncarried::AudioReadAsId3v1`]); FFmpeg, where the ID3v2 tag
+/// gives it no text, presents metadata nobody stated there and nowhere
+/// else. Both decode every frame all the same. Beside a tag the options
+/// state, each hands over that tag.
+#[test]
+#[ignore = "requires avformat-tags and mpg123-tags"]
+fn b23_an_end_read_as_an_id3v1_tag_is_reported() {
+  let corpus = Corpus::new();
+  for case in TaggedEnd::all() {
+    let name = case.name;
+    case.with(|stream, finished| {
+      let report = finished.report().uncarried();
+      let named = report.contains(&Uncarried::AudioReadAsId3v1);
+      let file = corpus.put("b23.mp3", stream);
+      let read = corpus.mpg123_tags(&file);
+      assert_eq!(read.v1.is_some(), named || case.id3v1, "{name}: libmpg123");
+      if case.id3v1 {
+        let v1 = read.v1.as_ref().expect("the tag");
+        assert!(v1.fields[0].starts_with(b"stated\0"), "{name}: {v1:?}");
+      }
+      // FFmpeg opens no stream of three small frames, which is reported
+      // (`Uncarried::ShortStream`).
+      if report
+        .iter()
+        .any(|line| matches!(line, Uncarried::ShortStream { .. }))
+      {
+        return;
+      }
+      let read = corpus.avformat_tags(&file);
+      match (case.id3v2, case.id3v1) {
+        (true, _) => {
+          assert_eq!(read.get("album"), Some(&b"album"[..]), "{name}");
+          assert_eq!(read.get("title"), None, "{name}");
+        }
+        (false, true) => assert_eq!(read.get("title"), Some(&b"stated"[..]), "{name}"),
+        (false, false) => {
+          assert_eq!(read.get("genre").is_some(), named, "{name}: {read:?}");
+        }
+      }
+    });
+  }
 }

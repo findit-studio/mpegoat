@@ -11,8 +11,8 @@ use std::{
 };
 
 use mpegoat::{
-  ChannelMode, Chapter, Finished, FrameHeader, FrameId, Id3v2, Id3v2Version, Layer, Options,
-  Picture, PictureType, TextFrame, Uncarried, Version, Writer,
+  ChannelMode, Chapter, Encoder, Finished, FrameHeader, FrameId, Id3v1, Id3v2, Id3v2Version, Layer,
+  Options, Picture, PictureType, Sink, TextFrame, Uncarried, Version, Writer,
 };
 
 /// The header of a frame of `version` and `layer`, at the bit rate and
@@ -150,6 +150,153 @@ pub fn write<'a>(
   }
   assert_eq!(stream.len() as u64, finished.len());
   (stream, finished)
+}
+
+/// A stream whose last 128 bytes may open with `TAG`, an ID3v1 tag's
+/// place and opening.
+pub struct TaggedEnd {
+  pub name: &'static str,
+  pub layer: Layer,
+  pub sink: Sink,
+  /// Whether an ID3v2 tag is stated: an album, and no padding.
+  pub id3v2: bool,
+  /// Whether an ID3v1 tag is: a title.
+  pub id3v1: bool,
+  pub encoder: &'static [u8],
+  pub frames: Vec<Vec<u8>>,
+}
+
+impl TaggedEnd {
+  /// The streams the laws W16 and B23 are held of: `TAG` in the last
+  /// frame at the 128 bytes' first, a byte before and after it, in an
+  /// earlier frame, in an earlier frame the 128 bytes open in; beside
+  /// either tag; of layers I and II; into a sink that cannot seek; and in
+  /// the Xing frame, as the encoder string, before 79 bytes of frames.
+  /// Seven long frames each, which FFmpeg is sure of; two under Miri,
+  /// where no reader is run and every byte of them is slow.
+  pub fn all() -> Vec<Self> {
+    const LONG: usize = if cfg!(miri) { 2 } else { 7 };
+    let long = || {
+      silent(header(
+        Version::Mpeg1,
+        Layer::III,
+        9,
+        0,
+        false,
+        ChannelMode::Stereo,
+      ))
+    };
+    let small = |padding| {
+      silent(header(
+        Version::Mpeg2,
+        Layer::III,
+        1,
+        0,
+        padding,
+        ChannelMode::Mono,
+      ))
+    };
+    let write = |mut frame: Vec<u8>, at: usize| {
+      frame[at..at + 8].copy_from_slice(b"TAGhello");
+      frame
+    };
+    // Frames of 417 bytes, `TAG` in the last but `after`, at `at`.
+    let tagged = |after: usize, at: usize| {
+      let mut frames = vec![long(); LONG];
+      frames[LONG - 1 - after] = write(long(), at);
+      frames
+    };
+    // Nine of 26 bytes, 234: the 128 open two bytes into the fifth.
+    let nine = |index: usize, at: usize| {
+      let mut frames = vec![small(false); 9];
+      frames[index][at..at + 3].copy_from_slice(b"TAG");
+      frames
+    };
+    let of = |name, frames| Self {
+      name,
+      layer: Layer::III,
+      sink: Sink::Seekable,
+      id3v2: false,
+      id3v1: false,
+      encoder: b"",
+      frames,
+    };
+    let second = |layer, bit_rate| {
+      let frame = silent(header(
+        Version::Mpeg1,
+        layer,
+        bit_rate,
+        0,
+        false,
+        ChannelMode::Stereo,
+      ));
+      let at = frame.len() - 128;
+      let mut frames = vec![frame.clone(); LONG];
+      frames[LONG - 1] = write(frame, at);
+      frames
+    };
+    // The last two of 27 bytes, so the 128 open four bytes into the
+    // fifth, after its header.
+    let mut padded = nine(4, 4);
+    padded[8] = small(true);
+    padded[7] = small(true);
+    vec![
+      of("no tag", vec![long(); LONG]),
+      of("TAG in the last frame", tagged(0, 289)),
+      of("TAG a byte early", tagged(0, 288)),
+      of("TAG a byte late", tagged(0, 290)),
+      of("TAG in the frame before", tagged(1, 289)),
+      of("TAG in a frame of five before the last", padded),
+      of("TAG in a small frame, not there", nine(4, 8)),
+      Self {
+        id3v2: true,
+        ..of("TAG beside an ID3v2 tag", tagged(0, 289))
+      },
+      Self {
+        id3v1: true,
+        ..of("TAG before an ID3v1 tag", tagged(0, 289))
+      },
+      Self {
+        sink: Sink::Unseekable,
+        ..of("TAG and no Xing frame", tagged(0, 289))
+      },
+      Self {
+        layer: Layer::II,
+        ..of("TAG in a layer II frame", second(Layer::II, 8))
+      },
+      Self {
+        layer: Layer::I,
+        ..of("TAG in a layer I frame", second(Layer::I, 8))
+      },
+      Self {
+        encoder: b"TAG enc",
+        ..of(
+          "TAG in the Xing frame",
+          vec![small(false), small(false), small(true)],
+        )
+      },
+      Self {
+        encoder: b"TAG enc",
+        ..of("TAG in the Xing frame, not there", vec![small(false); 3])
+      },
+    ]
+  }
+
+  /// Runs `law` on the options and the frames' stream.
+  pub fn with<R>(&self, law: impl FnOnce(&[u8], &Finished) -> R) -> R {
+    let text = [TextFrame::new(FrameId::TALB, "album")];
+    let mut options = Options::new(self.layer)
+      .with_sink(self.sink)
+      .with_encoder(Encoder::new(self.encoder).expect("an encoder"));
+    if self.id3v2 {
+      options = options.with_id3v2(Id3v2::new().with_text(&text).with_padding(0));
+    }
+    if self.id3v1 {
+      options = options.with_id3v1(Id3v1::new().with_title("stated"));
+    }
+    let (stream, finished) = write(&options, self.frames.iter().map(Vec::as_slice), |_| {});
+    law(&stream, &finished)
+  }
 }
 
 /// CRC-16/ARC by its definition, a bit at a time: none of the crate's
