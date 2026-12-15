@@ -79,7 +79,9 @@ pub fn reserved(patch: &[u8], first: &[u8]) -> Vec<u8> {
 }
 
 /// A frame of `header` whose bytes after the header are told apart by
-/// `seed`: no decoder's, but a writer's and a demuxer's all the same.
+/// `seed`: no decoder's, but a writer's and a demuxer's all the same. Of
+/// layer III its audio starts in the frame itself, as an encoder's first
+/// frame's does.
 pub fn filled(header: FrameHeader, seed: u64) -> Vec<u8> {
   let mut frame = silent(header);
   let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -88,6 +90,13 @@ pub fn filled(header: FrameHeader, seed: u64) -> Vec<u8> {
     state ^= state >> 7;
     state ^= state << 17;
     *byte = state as u8;
+  }
+  if header.layer() == Layer::III {
+    // `main_data_begin`: nine bits of MPEG-1, eight of the others.
+    frame[4] = 0;
+    if header.version() == Version::Mpeg1 {
+      frame[5] &= 0x7F;
+    }
   }
   frame
 }

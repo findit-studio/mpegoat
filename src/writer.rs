@@ -27,6 +27,11 @@
 //!   ([`Uncarried::FrameCount`]), of every one, as it has no place for it
 //!   and a reader that opens the file estimates its length.
 //!
+//! Of a layer III stream's first frame the writer reads one field more
+//! than its header: how far before it its audio starts. An encoder's first
+//! frame starts in itself; one cut from the middle of a stream lacks what
+//! came before, and is reported ([`Uncarried::ReservoirCut`]).
+//!
 //! # The Xing frame, and the one seek back
 //!
 //! What the Xing frame states — the frames, the bytes, the table of
@@ -1101,6 +1106,10 @@ impl Writer {
       }
       if header.bit_rate_index() == 0 {
         self.report.push(Uncarried::FreeFormat);
+      }
+      // Audio the stream does not hold: a cut's first frame.
+      if let Some(bytes @ 1..) = header.main_data_begin(frame) {
+        self.report.push(Uncarried::ReservoirCut { bytes });
       }
     }
     // libmpg123's search for a free format stream's frame length, from

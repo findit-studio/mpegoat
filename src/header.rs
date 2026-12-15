@@ -362,6 +362,21 @@ impl FrameHeader {
     }
   }
 
+  /// The bytes before `frame`, one of this header, its audio starts at:
+  /// the first field of a layer III frame's side information,
+  /// `main_data_begin`, nine bits of MPEG-1 and eight of the lower
+  /// sampling frequencies (ISO/IEC 11172-3 2.4.1.7, 13818-3 2.4.1.7),
+  /// after the header and its CRC. `None` of layers I and II, whose frames
+  /// hold their own audio, and of a frame cut short of it.
+  pub(crate) fn main_data_begin(self, frame: &[u8]) -> Option<u16> {
+    if self.layer() != Layer::III {
+      return None;
+    }
+    let at = 4 + 2 * self.is_protected() as usize;
+    let bits = u16::from_be_bytes(*frame.get(at..)?.first_chunk()?);
+    Some(bits >> if self.version().is_lsf() { 8 } else { 7 })
+  }
+
   /// Whether `other` is a frame of the stream this one opens: of its
   /// version, its layer and its sample rate, and of as many channels.
   pub(crate) const fn same_stream(self, other: Self) -> bool {

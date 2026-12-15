@@ -1146,10 +1146,10 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// the frame otherwise, keeps it from reading the ID3v1 tag — a `TXXX`
 /// of a replay gain among them — so the tag it does not read is named
 /// one line, where six fields it misreads are six; and a layer I or II
-/// stream, which leaves out both tags, judges neither. The most is 37 —
+/// stream, which leaves out both tags, judges neither. The most is 38 —
 /// a sink that cannot seek under a named encoder of a variable bit rate,
-/// a delay and a replay gain, one free format frame, which mpg123 finds no
-/// frame after and FFmpeg's probe chains none of; a version 2.4 tag whose
+/// a delay and a replay gain, one free format frame, which takes audio from before
+/// the stream, which mpg123 finds no frame after and FFmpeg's probe chains none of; a version 2.4 tag whose
 /// text of its own is an empty value and a list that opens with one, a
 /// chapter of a frame of 128 bytes, of which no other line says anything,
 /// a chapter of a genre that opens with a number, a key two frames share
@@ -1162,7 +1162,9 @@ fn w10_the_fullest_report_holds_every_line() {
   use mpegoat::{Chapter, Id3v1Field, Id3v2Version, Place};
 
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
-  let frame = free_frame(first, 500, false, 1);
+  let mut frame = free_frame(first, 500, false, 1);
+  // Its audio starts 1 byte before it.
+  frame[5] |= 0x80;
   // An empty first value, which FFmpeg does not take: FFmpeg takes no
   // text from the tag, and reads the ID3v1 tag. And a list opening with
   // one, which libmpg123 drops.
@@ -1263,6 +1265,7 @@ fn w10_the_fullest_report_holds_every_line() {
       read: BitRateKind::Constant,
     },
     Uncarried::FreeFormat,
+    Uncarried::ReservoirCut { bytes: 1 },
     Uncarried::Gapless {
       delay: 576,
       padding: 1000,
@@ -1272,8 +1275,99 @@ fn w10_the_fullest_report_holds_every_line() {
     Uncarried::LowProbeScore { chained: 0 },
     Uncarried::ShortStream { frames: 1 },
   ]);
-  assert_eq!(every.len(), 37);
+  assert_eq!(every.len(), 38);
   assert_eq!(finished.report().uncarried(), every);
+}
+
+/// **W17 — a stream whose first frame takes audio from before it is
+/// reported, with the bytes it takes, and no other is.** The field is the
+/// first of a layer III frame's side information, after the header and
+/// its CRC: nine bits of MPEG-1 and eight of the lower sampling
+/// frequencies, each bit of it set here by hand. For each version, one
+/// channel and two, with a CRC and without, of a stated bit rate and of
+/// none, into a sink of either kind: the first frame's is named at that
+/// frame, once, of every value that is not zero, whatever the field's
+/// neighbours hold; the second frame's, which looks back within the
+/// stream, is not, nor is a layer I or II frame's, whose bytes there are
+/// something else.
+#[test]
+fn w17_audio_taken_from_before_the_stream_is_reported() {
+  /// `frame` with a CRC, its bit cleared, or as it is; its field's bits
+  /// `value` and every other bit of the 16 there set.
+  fn with(frame: &[u8], crc: bool, lsf: bool, value: u16) -> Vec<u8> {
+    let mut frame = frame.to_vec();
+    if crc {
+      frame[1] &= !1;
+      frame[4..6].copy_from_slice(&[0xFF; 2]);
+    }
+    let at = if crc { 6 } else { 4 };
+    let field = match lsf {
+      true => value << 8 | 0xFF,
+      false => value << 7 | 0x7F,
+    };
+    frame[at..at + 2].copy_from_slice(&field.to_be_bytes());
+    frame
+  }
+  let cut = |finished: &[Uncarried]| -> Vec<u16> {
+    finished
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::ReservoirCut { bytes } => Some(*bytes),
+        _ => None,
+      })
+      .collect()
+  };
+  let mut judged = 0;
+  for (version, lsf) in [
+    (Version::Mpeg1, false),
+    (Version::Mpeg2, true),
+    (Version::Mpeg25, true),
+  ] {
+    let values: &[u16] = match lsf {
+      true => &[0, 1, 2, 4, 8, 16, 32, 64, 128, 255],
+      false => &[0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 255, 489, 511],
+    };
+    for mode in [ChannelMode::JointStereo, ChannelMode::Mono] {
+      let coded = header(version, Layer::III, 8, 0, false, mode);
+      for (plain, crc, sink) in [
+        (filled(coded, 1), false, Sink::Seekable),
+        (filled(coded, 1), true, Sink::Seekable),
+        (filled(coded, 1), false, Sink::Unseekable),
+        (free_frame(coded, 500, false, 1), false, Sink::Seekable),
+        (free_frame(coded, 500, false, 1), true, Sink::Unseekable),
+      ] {
+        for &value in values {
+          let what = format!("{version:?}, {mode:?}, CRC {crc}, {sink:?}, {value}");
+          let first = with(&plain, crc, lsf, value);
+          let second = with(&plain, crc, lsf, 77);
+          let expected: Vec<u16> = (value != 0).then_some(value).into_iter().collect();
+          let options = Options::new(Layer::III).with_sink(sink);
+          let (mut writer, _) = Writer::open(&options).unwrap();
+          writer.frame(&first).unwrap();
+          assert_eq!(cut(writer.report().uncarried()), expected, "{what}");
+          writer.frame(&second).unwrap();
+          let finished = writer.finish();
+          assert_eq!(cut(finished.report().uncarried()), expected, "{what}");
+          judged += 1;
+        }
+      }
+    }
+  }
+  assert_eq!(judged, 5 * 2 * (13 + 10 + 10));
+  for layer in [Layer::I, Layer::II] {
+    let mut frame = filled(
+      header(Version::Mpeg1, layer, 8, 0, false, ChannelMode::Stereo),
+      1,
+    );
+    frame[4..8].copy_from_slice(&[0xFF; 4]);
+    let (_, finished) = write(&Options::new(layer), [&frame[..], &frame[..]], |_| {});
+    assert!(cut(finished.report().uncarried()).is_empty());
+  }
+  assert_eq!(
+    Uncarried::ReservoirCut { bytes: 489 }.to_string(),
+    "the audio the first frames take from before the stream: the 489 bytes before it, which \
+     they are decoded without"
+  );
 }
 
 /// **W11 — an MPEG-1 layer II frame is taken in the modes the standard

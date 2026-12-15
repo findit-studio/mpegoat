@@ -41,6 +41,7 @@
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
 //! | [`Uncarried::AudioReadAsId3v1`] | at `finish` | a stream of no ID3v1 tag whose last 128 bytes open with `TAG`, which FFmpeg and mpg123 take for one |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
+//! | [`Uncarried::ReservoirCut`] | at the first frame | a layer III stream whose first frame takes audio from before it, as one cut from the middle of another does: the first frames are decoded without it |
 //! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short — named also where only the last frame is taken short, whose samples are its own where its audio ends before the bytes left |
 
 use core::fmt;
@@ -409,6 +410,36 @@ pub enum Uncarried {
   ShortStream {
     /// The stream's frames.
     frames: u64,
+  },
+  /// The audio the stream's first frames take from before its start: the
+  /// last `bytes` of it, which the stream does not hold. A layer III frame
+  /// may hold its audio in the frames before it, the **bit reservoir**,
+  /// and says how far back its own starts (`main_data_begin`, ISO/IEC
+  /// 11172-3 2.4.1.7): an encoder's first frame nowhere before itself, and
+  /// the first frame of a stream cut from the middle of another, most
+  /// often, some way. The readers decode what it lacks as silence, and the
+  /// times stay right: of one of LAME's streams of 128 kbit/s, cut where
+  /// the first frame starts 489 bytes back, the first 2,784 samples of
+  /// each channel are not the source's in FFmpeg, 1,729 of them silence,
+  /// and the first 3,275 in libmpg123, 2,352 of them.
+  ///
+  /// Start the cut early, by as many frames as hold those bytes and one
+  /// more, and state them as the delay ([`Gapless`](crate::Gapless)): this
+  /// line is there all the same, and the readers leave the loss out. Or
+  /// encode without a reservoir (`lame --nores`).
+  ///
+  /// The writer looks at the first frame alone, and once. **A join of two
+  /// cuts loses the same at the seam, and no line says so**: there too,
+  /// start the second piece early, so that the loss falls before what is
+  /// wanted of it, or encode it without a reservoir. A cut's first 1,057
+  /// samples, and a joined piece's, are not the source's even so, as a
+  /// decoder carries that much from each frame to the next; the writer
+  /// cannot tell such a stream from a whole one, and no line says that
+  /// either.
+  ReservoirCut {
+    /// The bytes before the stream its first frame's audio starts at: to
+    /// 511 of MPEG-1, and to 255 of the lower sampling frequencies.
+    bytes: u16,
   },
   /// The stream's first frames, to FFmpeg: `frames` of them, which its
   /// demuxer skips as junk. It opens a stream at the first two
@@ -927,6 +958,11 @@ impl fmt::Display for Uncarried {
         "the stream, to mpg123: of frames it finds no spacing of from its first, and decodes \
          none or a part of",
       ),
+      Self::ReservoirCut { bytes } => write!(
+        f,
+        "the audio the first frames take from before the stream: the {bytes} bytes before it, \
+         which they are decoded without"
+      ),
       Self::Id3v2 => f.write_str("the ID3v2 tag"),
       Self::Id3v2Unsynchronised => f.write_str(
         "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \
@@ -1031,8 +1067,9 @@ impl Report {
   /// dropped by each of the two readers, the count not heeded, the replay
   /// gain not carried, not heeded and raised, overridden and its peak
   /// unread to each of the two readers, and cut; the probe's low score, the
-  /// short stream, the frames skipped, free format, unsynced, and the
-  /// audio's end read as an ID3v1 tag — twenty-six; the ID3v2 tag not
+  /// short stream, the frames skipped, free format, unsynced, the bit
+  /// reservoir cut, and the audio's end read as an ID3v1 tag —
+  /// twenty-seven; the ID3v2 tag not
   /// carried, misread, skipped, its empty text, its list, its genre, its
   /// shared key, its misread chapter, its untitled one, its string opening
   /// with a byte order mark's character, its list's empty values dropped,
@@ -1042,7 +1079,7 @@ impl Report {
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 58;
+  const LINES: usize = 59;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

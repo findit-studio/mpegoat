@@ -515,6 +515,7 @@ const LEDGER: [Row; 34] = [
       ("Uncarried::Unsynced", "E6"),
       ("Uncarried::LowProbeScore", "B22"),
       ("Uncarried::AudioReadAsId3v1", "B23"),
+      ("Uncarried::ReservoirCut", "W17"),
     ],
   },
   Row {
