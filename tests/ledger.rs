@@ -143,7 +143,7 @@ const LEDGER: [Row; 34] = [
     by: &["Id3v2::with_version(version)"],
     file: "its byte, and each frame's size and encoding by it",
     ffmpeg: "nothing of it: the same text of either",
-    mpg123: "nothing of it: the same text of either",
+    mpg123: "3 or 4 (`mpg123_id3v2`'s `version`), and the same text of either",
     same: &["I1", "L2"],
     refused: &[("Id3v2Refusal::Supplementary", "I9")],
     reported: &[],
@@ -1022,7 +1022,8 @@ fn frames() -> Vec<Vec<u8>> {
 
 /// Whether both readers hand over the tags of `options` as given, FFmpeg
 /// and libmpg123 each: every text frame, chapter and picture, and every
-/// field of the ID3v1 tag `v1`.
+/// field of the ID3v1 tag `v1`; and to libmpg123 the version of `tag`,
+/// where the file has the tag: 0 where it has none.
 fn as_given(tag: &Id3v2<'_>, v1: Option<V1<'_>>, read: &Read) -> (bool, bool) {
   let given = tag.text();
   let both: Entries = entries(given, true)
@@ -1076,6 +1077,12 @@ fn as_given(tag: &Id3v2<'_>, v1: Option<V1<'_>>, read: &Read) -> (bool, bool) {
       })
       .collect();
   }
+  let given_version = match tag.version() {
+    _ if given.is_empty() && tag.chapters().is_empty() && tag.pictures().is_empty() => 0,
+    Id3v2Version::V3 => 3,
+    Id3v2Version::V4 => 4,
+  };
+  let version = read.mpg123.v2.as_ref().map_or(0, |v2| v2.version);
   let given_texts: Vec<([u8; 4], Vec<u8>)> = given
     .iter()
     .filter(|frame| frame.description().is_none())
@@ -1103,7 +1110,8 @@ fn as_given(tag: &Id3v2<'_>, v1: Option<V1<'_>>, read: &Read) -> (bool, bool) {
     .as_ref()
     .map(|v1| (Some(v1.fields.clone()), v1.genre));
   let given_v1 = v1.map(|v1| (v1.fields(), v1.genre.0));
-  let mpg123 = texts == given_texts
+  let mpg123 = version == given_version
+    && texts == given_texts
     && extras == given_extras
     && pictures == given_pictures
     && tag.chapters().is_empty()

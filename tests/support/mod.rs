@@ -1217,6 +1217,7 @@ impl Corpus {
       genre: u8::try_from(v1["genre"].as_u64().expect("a genre")).expect("a byte"),
     });
     let v2 = read["v2"].as_object().map(|v2| Mpg123V2 {
+      version: u8::try_from(v2["version"].as_u64().expect("a version")).expect("a byte"),
       fields: ["title", "artist", "album", "year", "genre", "comment"]
         .map(|field| bytes(&v2[field])),
       text: v2["text"]
@@ -1560,6 +1561,8 @@ pub struct Mpg123V1 {
 /// parted by zeros.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mpg123V2 {
+  /// The tag's major version: 3 or 4.
+  pub version: u8,
   /// The title, the artist, the album, the year, the genre and the
   /// comment: each where a frame gave it.
   pub fields: [Option<Vec<u8>>; 6],

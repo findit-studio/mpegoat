@@ -11,7 +11,8 @@
  *    "frames": [[offset, fresh, length, bytes, digest], ...],
  *    "v1": null | {"title": [bytes], "artist": [...], "album": [...],
  *                  "year": [...], "comment": [...], "genre": n},
- *    "v2": null | {"title": null | [bytes], "artist", "album", "year",
+ *    "v2": null | {"version": n,
+ *                  "title": null | [bytes], "artist", "album", "year",
  *                  "genre", "comment": likewise,
  *                  "text": [{"id": [bytes], "text": [bytes]}],
  *                  "extra": [{"description": [bytes], "text": [bytes]}],
@@ -19,7 +20,8 @@
  *                               "mime": [bytes], "data": [bytes]}]}}
  *
  * The ID3v1 fields are the tag's bytes as the library holds them, each
- * of its whole width; the ID3v2 ones — the six it links, each text frame
+ * of its whole width; the ID3v2 tag's `version` its major version, 3 or
+ * 4; the ID3v2 ones — the six it links, each text frame
  * by its identifier, and each `TXXX` — are the UTF-8 it converts the text
  * to, the values of a list separated by zeros (`mpg123_string`'s `fill`
  * counts a closing zero, which is left out). The pictures it holds where
@@ -344,7 +346,7 @@ int main(int argc, char **argv) {
       printf("null");
     printf(",\"v2\":");
     if (v2) {
-      printf("{\"title\":");
+      printf("{\"version\":%u,\"title\":", v2->version);
       string(v2->title);
       printf(",\"artist\":");
       string(v2->artist);
