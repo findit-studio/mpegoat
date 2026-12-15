@@ -144,7 +144,8 @@ impl SinkFault {
   /// [`write_frame`](SinkWriter::write_frame) handed the sink's to its
   /// caller: `finish`'s is of the same kind, the same code of the operating
   /// system's and the same text. One a sink made of an error of its own
-  /// (`io::Error::new`) is that in the first alone.
+  /// (`io::Error::new`) is that in the first alone, and the text of one
+  /// that has its own is the only memory the adapter asks for.
   pub const fn io_error(&self) -> Option<&io::Error> {
     match &self.cause {
       FaultCause::Io(error) | FaultCause::Earlier(error) => Some(error),
@@ -446,11 +447,47 @@ impl<W: Write> SinkWriter<W> {
 /// `error` a second time, an [`io::Error`] being none to clone: of the same
 /// code of the operating system's, or of the same kind and text. It is made
 /// where a write fails, once a stream at most, and allocates for an error
-/// of no such code alone.
+/// of a text of its own alone, to hold it: one of a code, or of a kind and
+/// no more, asks for no memory.
 fn again(error: &io::Error) -> io::Error {
-  match error.raw_os_error() {
-    Some(code) => io::Error::from_raw_os_error(code),
-    None => io::Error::new(error.kind(), error.to_string()),
+  use core::fmt::Write as _;
+
+  if let Some(code) = error.raw_os_error() {
+    return io::Error::from_raw_os_error(code);
+  }
+  // A kind alone reads as its kind does.
+  let mut reads = ReadsAs {
+    error,
+    the_same: false,
+  };
+  let _ = write!(reads, "{}", error.kind());
+  match reads.the_same {
+    true => error.kind().into(),
+    false => io::Error::new(error.kind(), error.to_string()),
+  }
+}
+
+/// Takes a text, whole, and learns whether `error` reads the same.
+struct ReadsAs<'a> {
+  error: &'a io::Error,
+  the_same: bool,
+}
+
+impl core::fmt::Write for ReadsAs<'_> {
+  fn write_str(&mut self, text: &str) -> core::fmt::Result {
+    let mut rest = Rest(text);
+    self.the_same = write!(rest, "{}", self.error).is_ok() && rest.0.is_empty();
+    Ok(())
+  }
+}
+
+/// What is left of a text as another is found at its start, part by part.
+struct Rest<'a>(&'a str);
+
+impl core::fmt::Write for Rest<'_> {
+  fn write_str(&mut self, part: &str) -> core::fmt::Result {
+    self.0 = self.0.strip_prefix(part).ok_or(core::fmt::Error)?;
+    Ok(())
   }
 }
 

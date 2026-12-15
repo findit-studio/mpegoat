@@ -1028,7 +1028,7 @@ fn a9_finish_hands_over_the_error_of_the_write_that_failed() {
     io::ErrorKind,
     Option<i32>,
   );
-  let cases: [Case; 4] = [
+  let cases: [Case; 6] = [
     (
       "a code",
       Some(|| io::Error::from_raw_os_error(28)),
@@ -1045,6 +1045,19 @@ fn a9_finish_hands_over_the_error_of_the_write_that_failed() {
       "its own",
       Some(|| io::Error::new(io::ErrorKind::ConnectionReset, "the bucket is gone")),
       io::ErrorKind::ConnectionReset,
+      None,
+    ),
+    // A kind's own words and more, and their start alone.
+    (
+      "more than a kind",
+      Some(|| io::Error::other(format!("{}, and more", io::ErrorKind::Other))),
+      io::ErrorKind::Other,
+      None,
+    ),
+    (
+      "less than a kind",
+      Some(|| io::Error::new(io::ErrorKind::StorageFull, "no")),
+      io::ErrorKind::StorageFull,
       None,
     ),
     ("no byte taken", None, io::ErrorKind::WriteZero, None),

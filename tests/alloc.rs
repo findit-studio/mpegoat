@@ -165,6 +165,36 @@ impl std::io::Seek for FailsBack<'_> {
   }
 }
 
+/// A sink over the caller's buffer that takes `room` bytes, and then fails
+/// every write with a kind of error alone.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct Full<'a> {
+  inner: std::io::Cursor<&'a mut [u8]>,
+  room: u64,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Full<'_> {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    if self.inner.position() >= self.room {
+      return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    self.inner.write(bytes)
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for Full<'_> {
+  fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+    self.inner.seek(to)
+  }
+}
+
 /// A sink over the caller's buffer that another hand writes a byte to, at
 /// its end, once `after` bytes are in — the frames, before `finish` — as
 /// a second handle to a file does: it then stands a byte past where the
@@ -218,7 +248,9 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 /// `finish` fails: at the tail, of a sink a byte short; before the patch,
 /// of a sink another hand wrote a byte to before `finish`; at the patch, of
 /// one whose write of it fails; after it, of a sink that appends; each
-/// error handing back the sink and the account of the stream.
+/// error handing back the sink and the account of the stream — nor where a
+/// frame's write fails with a kind of error alone, which `finish` hands
+/// over again.
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
@@ -392,6 +424,39 @@ fn m1_the_writer_allocates_nothing() {
             "{what}: the adapter's fault asked for memory, first at\n{first}"
           );
           assert_eq!(handed, (mpegoat::io::Stage::Tail, len - 1, len), "{what}");
+
+          // A sink full at a frame, which says so by a kind of error and
+          // no more: handed over by `write_frame`, and again by `finish`.
+          let (handed, asked, first) = watched(|| {
+            let full = Full {
+              inner: Cursor::new(&mut sink[..]),
+              room: len / 2,
+            };
+            let mut writer = match sink_kind {
+              Sink::Seekable => SinkWriter::open(full, &options),
+              Sink::Unseekable => SinkWriter::open_unseekable(full, &options),
+            }
+            .expect("opened");
+            let taken = frames
+              .iter()
+              .take_while(|frame| writer.write_frame(frame).is_ok())
+              .count();
+            assert!(writer.write_frame(&frames[0]).is_err());
+            let error = writer.finish().expect_err("the sink is full");
+            let fault = error.fault();
+            let kind = fault.io_error().map(std::io::Error::kind);
+            (fault.stage(), kind, taken < frames.len())
+          });
+          assert_eq!(
+            asked, 0,
+            "{what}: the adapter's fault at a frame asked for memory, first at\n{first}"
+          );
+          let full = std::io::ErrorKind::StorageFull;
+          assert_eq!(
+            handed,
+            (mpegoat::io::Stage::Frame, Some(full), true),
+            "{what}"
+          );
 
           // A stream that owes a patch, over a sink another hand wrote a
           // byte to: told of before the patch, where `finish` finds it
