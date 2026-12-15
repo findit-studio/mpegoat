@@ -69,13 +69,28 @@
  *   {"path": read, "feed": read}
  *
  * each read being {"open": n, "end": n, "pcm": n, "length": [known, end],
- * "vbr": n, "frames": [...]}: what opening answered; the code decoding
+ * "vbr": n, "abr": n, "frames": [...]}: what opening answered; the code decoding
  * ended on — `MPG123_DONE` (-12) at the track's end, `MPG123_NEED_MORE`
  * (-10) where the feed is spent; the bytes of audio; `mpg123_length64`
  * once the format is known (`MPG123_NEW_FORMAT`, or -1 where it never is)
  * and once decoding ended; the kind of bit rate `mpg123_info2` states
  * once decoding ended (`vbr`: `MPG123_CBR` 0, `MPG123_VBR` 1, `MPG123_ABR`
- * 2), or -1 where it states none; and the frames, as `frames` above. */
+ * 2), or -1 where it states none, and the average rate it was set to, in
+ * kbit/s (`abr_rate`), zero where it states none; and the frames, as
+ * `frames` above.
+ *
+ * `mpg123-tags --open FILE...` reads each file by its path as an
+ * application that plays it does, of the library's default flags, gapless
+ * decoding among them, and writes the audio it is handed, 16-bit, the
+ * channels interleaved, to the file's name with `.mpg123` after it. For
+ * each file, one line of JSON:
+ *
+ *   {"open": n, "length": n, "vbr": n, "end": n, "channels": n, "pcm": n}
+ *
+ * what opening answered; `mpg123_length64` once the format is known and
+ * before anything is decoded, which an application shows as the track's
+ * length; the kind of bit rate `mpg123_info2` states there; the code
+ * decoding ended on; the channels; and the bytes of audio. */
 #include <mpg123.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -240,18 +255,61 @@ static void streamed(const char *path, const char *how) {
     break;
   }
   struct mpg123_frameinfo2 state;
-  int vbr = opened == MPG123_OK && mpg123_info2(mh, &state) == MPG123_OK ? (int)state.vbr : -1;
-  printf("],\"end\":%d,\"pcm\":%zu,\"length\":[%lld,%lld],\"vbr\":%d}", end, pcm, known,
-         (long long)(opened == MPG123_OK ? mpg123_length64(mh) : MPG123_ERR), vbr);
+  int known_kind = opened == MPG123_OK && mpg123_info2(mh, &state) == MPG123_OK;
+  printf("],\"end\":%d,\"pcm\":%zu,\"length\":[%lld,%lld],\"vbr\":%d,\"abr\":%d}", end, pcm,
+         known, (long long)(opened == MPG123_OK ? mpg123_length64(mh) : MPG123_ERR),
+         known_kind ? (int)state.vbr : -1, known_kind ? state.abr_rate : 0);
   mpg123_close(mh);
   mpg123_delete(mh);
   if (fed)
     fclose(fed);
 }
 
+/* `path` played as `--open` above. */
+static int played(const char *path) {
+  char name[4096];
+  if (snprintf(name, sizeof name, "%s.mpg123", path) >= (int)sizeof name)
+    return 0;
+  FILE *out = fopen(name, "wb");
+  int err;
+  mpg123_handle *mh = mpg123_new(NULL, &err);
+  if (!out || !mh)
+    return 0;
+  mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
+  int open = mpg123_open(mh, path), channels = 0, encoding, vbr = -1, end = open;
+  long rate;
+  long long length = -1;
+  size_t pcm = 0;
+  /* Of a stream it finds no frame of, the format is never known. */
+  if (open == MPG123_OK && (end = mpg123_getformat(mh, &rate, &channels, &encoding)) == MPG123_OK) {
+    struct mpg123_frameinfo2 info;
+    length = (long long)mpg123_length64(mh);
+    if (mpg123_info2(mh, &info) == MPG123_OK)
+      vbr = (int)info.vbr;
+    unsigned char buf[16384];
+    size_t done;
+    do {
+      end = mpg123_read(mh, buf, sizeof buf, &done);
+      pcm += fwrite(buf, 1, done, out);
+    } while (end == MPG123_OK || end == MPG123_NEW_FORMAT);
+  }
+  printf("{\"open\":%d,\"length\":%lld,\"vbr\":%d,\"end\":%d,\"channels\":%d,\"pcm\":%zu}\n", open,
+         length, vbr, end, channels, pcm);
+  mpg123_close(mh);
+  mpg123_delete(mh);
+  return fclose(out) == 0;
+}
+
 int main(int argc, char **argv) {
   if (mpg123_init() != MPG123_OK)
     return 1;
+  if (argc > 1 && !strcmp(argv[1], "--open")) {
+    int wrote = 1;
+    for (int a = 2; a < argc && wrote; ++a)
+      wrote = played(argv[a]);
+    mpg123_exit();
+    return !wrote;
+  }
   if (argc > 1 && !strcmp(argv[1], "--stream")) {
     for (int a = 2; a < argc; ++a) {
       putchar('{');

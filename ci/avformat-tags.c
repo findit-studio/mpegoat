@@ -62,7 +62,10 @@
  * name of the format it opened; `duration` the stream's duration as
  * FFmpeg hands it over, in samples, -1 where it states none; and of each
  * frame decoded, its samples of each channel and the 64-bit FNV-1a of
- * their bytes, the decoder's floats, the channels interleaved. */
+ * their bytes, the decoder's floats, the channels interleaved.
+ *
+ * `avformat-tags --open FILE...` does the same, and writes the samples it
+ * decodes — those floats — to the file's name with `.ffmpeg` after it. */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/replaygain.h>
@@ -206,8 +209,8 @@ static int sought(int fast, long long target, const char *path, const char *refe
   return 1;
 }
 
-/* `--read`, as above. */
-static void read_as_stream(const char *name) {
+/* `--read`, as above, and `--open`, which writes the samples to `out`. */
+static void read_as_stream(const char *name, FILE *out) {
   /* The probe, on an input of its own. */
   AVIOContext *pb = NULL;
   const AVInputFormat *fmt = NULL;
@@ -249,6 +252,8 @@ static void read_as_stream(const char *name) {
         if (avcodec_send_packet(c, more ? pkt : NULL) >= 0)
           while (avcodec_receive_frame(c, fr) >= 0) {
             size_t len = interleaved(fr, &got, &room, 0);
+            if (out && fwrite(got, sizeof *got, len, out) != len)
+              exit(2);
             const unsigned char *b = (const unsigned char *)got;
             uint64_t digest = 0xcbf29ce484222325ULL;
             for (size_t i = 0; i < len * sizeof *got; ++i)
@@ -278,7 +283,21 @@ int main(int argc, char **argv) {
     return sought(!strcmp(argv[2], "fast"), atoll(argv[3]), argv[4], argv[5]) ? 0 : 1;
   if (argc >= 3 && !strcmp(argv[1], "--read")) {
     for (int a = 2; a < argc; ++a)
-      read_as_stream(argv[a]);
+      read_as_stream(argv[a], NULL);
+    return 0;
+  }
+  if (argc >= 3 && !strcmp(argv[1], "--open")) {
+    for (int a = 2; a < argc; ++a) {
+      char name[4096];
+      FILE *out = NULL;
+      if (snprintf(name, sizeof name, "%s.ffmpeg", argv[a]) < (int)sizeof name)
+        out = fopen(name, "wb");
+      if (!out)
+        return 1;
+      read_as_stream(argv[a], out);
+      if (fclose(out))
+        return 1;
+    }
     return 0;
   }
   for (int a = 1; a < argc; ++a) {
