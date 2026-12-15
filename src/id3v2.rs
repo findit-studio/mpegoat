@@ -104,7 +104,8 @@
 //! a version 2.3 picture description past 64 characters (ID3v2.3 §4.15),
 //! a second text frame of one identifier or a second `TXXX` of one
 //! description, a second picture of one description or a second of either
-//! file icon type (ID3v2.3 §4.15, ID3v2.4 §4.14), more pictures than the
+//! file icon type (ID3v2.3 §4.15, ID3v2.4 §4.14), a 32×32 file icon that
+//! does not open with such a PNG's header, more pictures than the
 //! 999 FFmpeg opens a file of, more chapters than the `CTOC` counts, a
 //! chapter that ends before it starts, and a tag past the 2²⁸ − 1 bytes
 //! its size field holds. Two pictures of one other type — two front
@@ -409,8 +410,10 @@ pub enum PictureType {
   /// Other.
   #[default]
   Other = 0,
-  /// A 32×32 PNG file icon: a picture of any other data is refused
-  /// ([`Id3v2Refusal::FileIcon`]).
+  /// A 32×32 PNG file icon: a picture that does not open with the header
+  /// of a PNG of that size is refused ([`Id3v2Refusal::FileIcon`]). The
+  /// header is all that is read, as of every picture the signature: one
+  /// cut short after it is taken, and written as given.
   FileIcon = 1,
   /// Another file icon.
   OtherFileIcon = 2,
@@ -732,14 +735,15 @@ pub enum Id3v2Refusal {
     /// The picture.
     picture: usize,
   },
-  /// A picture of the type [`PictureType::FileIcon`] that is no 32×32
-  /// PNG: the type is "32x32 pixels 'file icon' (PNG only)" (ID3v2.3
+  /// A picture of the type [`PictureType::FileIcon`] that does not open as
+  /// a 32×32 PNG: the type is "32x32 pixels 'file icon' (PNG only)" (ID3v2.3
   /// §4.15, ID3v2.4 §4.14), and readers name it so whatever it holds —
   /// FFmpeg presents a 16×16 picture of it as `32x32 pixels 'file icon'`.
   /// Judged by the PNG's signature and its first chunk, an `IHDR` of
-  /// width and height 32 ([`PictureType::FileIcon`]);
-  /// [`PictureType::OtherFileIcon`] holds any other icon.
-  #[error("picture {picture} is a 32x32 file icon, and holds no 32x32 PNG")]
+  /// width and height 32 ([`PictureType::FileIcon`]), and not by whether
+  /// the PNG is whole or decodes; [`PictureType::OtherFileIcon`] holds any
+  /// other icon.
+  #[error("picture {picture} is a 32x32 file icon, and does not open with a 32x32 PNG's header")]
   FileIcon {
     /// The picture.
     picture: usize,
@@ -976,7 +980,7 @@ impl<'a> Id3v2<'a> {
       if entry.mime_type().is_none() {
         return Err(Id3v2Refusal::PictureFormat { picture });
       }
-      if entry.kind == PictureType::FileIcon && !is_png_32(entry.data) {
+      if entry.kind == PictureType::FileIcon && !opens_as_png_32(entry.data) {
         return Err(Id3v2Refusal::FileIcon { picture });
       }
       let icon = matches!(
@@ -1810,11 +1814,11 @@ fn judge_string(string: &str, version: Id3v2Version, at: Place) -> Result<(), Id
 /// ([`Id3v2Refusal::PictureCount`]).
 const PICTURES_MAX: usize = 999;
 
-/// Whether `data` is a PNG of 32×32 pixels: its eight-byte signature,
-/// then its first chunk, the `IHDR` of thirteen bytes, whose width and
-/// height are 32 (ISO/IEC 15948 5.2, 11.2.2) — what the file icon is
-/// (ID3v2.4 §4.14).
-fn is_png_32(data: &[u8]) -> bool {
+/// Whether `data` opens as a PNG of 32×32 pixels: its eight-byte
+/// signature, then its first chunk, the `IHDR` of thirteen bytes, whose
+/// width and height are 32 (ISO/IEC 15948 5.2, 11.2.2) — the size the file
+/// icon is (ID3v2.4 §4.14). Nothing past those 24 bytes is asked for.
+fn opens_as_png_32(data: &[u8]) -> bool {
   const OPENING: [u8; 16] = *b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
   const SIZE: [u8; 8] = [0, 0, 0, 32, 0, 0, 0, 32];
   data.get(..16) == Some(&OPENING[..]) && data.get(16..24) == Some(&SIZE[..])
@@ -3990,7 +3994,7 @@ mod tests {
         at: Place::Picture(1)
       }
     );
-    // A picture of no format; a file icon that is no 32×32 PNG.
+    // A picture of no format; a file icon that opens as no 32×32 PNG.
     assert_eq!(
       picture(Picture::new(&[]).with_description("b")),
       Id3v2Refusal::PictureFormat { picture: 1 }
@@ -4427,13 +4431,16 @@ mod tests {
   /// length, name, width and height.
   const ICON: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x20\0\0\0\x20";
 
-  /// **I19 — a file icon is a PNG of 32×32 pixels, or the tag is refused
-  /// by name.** The PNG's signature, then its first chunk, an `IHDR` of
-  /// thirteen bytes, of width and height 32 — judged of the type alone, in
-  /// both versions; any other picture type holds a picture of any size and
-  /// format (I21). Bytes of no format are refused as such, of any type.
+  /// **I19 — a file icon opens with the header of a PNG of 32×32 pixels,
+  /// or the tag is refused by name.** The PNG's signature, then its first
+  /// chunk, an `IHDR` of thirteen bytes, of width and height 32 — judged of
+  /// the type alone, in both versions; any other picture type holds a
+  /// picture of any size and format (I21). Bytes of no format are refused
+  /// as such, of any type. The header's size is what is judged, and no
+  /// whole picture: those twenty-four bytes are taken alone, which no
+  /// decoder makes a picture of, as with anything after them.
   #[test]
-  fn i19_a_file_icon_is_a_32_by_32_png() {
+  fn i19_a_file_icon_opens_as_a_32_by_32_png() {
     let icon = |data: &[u8], kind: PictureType, version: Id3v2Version| {
       let pictures = [Picture::new(data).with_kind(kind)];
       Id3v2::new()
@@ -4457,6 +4464,7 @@ mod tests {
     let mut wide = sized(32, 32);
     wide[18] = 1;
     for version in [Id3v2Version::V3, Id3v2Version::V4] {
+      assert_eq!(ICON.len(), 24);
       assert_eq!(icon(ICON, PictureType::FileIcon, version), Ok(()));
       let mut whole = ICON.to_vec();
       whole.extend_from_slice(&[0; 100]);
