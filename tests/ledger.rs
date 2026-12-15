@@ -4,12 +4,15 @@
 //! given, refused by name, or reported by name — each by a law that runs.
 //!
 //! The table is [`LEDGER`]. Law L1 holds it to the crate's source: every
-//! public function that takes a value of a stream is in a row, every
-//! refusal, report line and stage of a fault is some row's verdict, and
-//! every law a row cites is one. Laws L2 to L4 hold the tags' rows to both
-//! readers, of tags made at random from the strings that readers are known
-//! to take for something else: what the report does not name is handed
-//! back as given, and what it names is not.
+//! parameter of every public function that takes a value of a stream is in
+//! a row, every refusal, report line and stage of a fault is some row's
+//! verdict, every law a row cites is one, and the table less any one row
+//! is not whole. Laws L2 to L4 hold the tags' rows to both readers, of
+//! tags made at random from the strings that readers are known to take for
+//! something else: what the report does not name is handed back as given,
+//! and what it names is not. Laws L5 and L6 hold every identifier the
+//! crate names to a table written out by hand: its bytes on disk, and the
+//! key FFmpeg hands its text back under.
 
 // The CLIs cannot be run under Miri, nor the sources read.
 #![cfg(not(miri))]
@@ -28,7 +31,9 @@ use support::{AvTags, Corpus, Mpg123Tags, header, silent, write};
 struct Row {
   /// The value, as a caller names it.
   value: &'static str,
-  /// The public functions that take it.
+  /// The parameters of the public functions that take it:
+  /// `Type::function(parameter)`, or no parameter of a function whose call
+  /// alone is the value.
   by: &'static [&'static str],
   /// What the file holds of it.
   file: &'static str,
@@ -49,7 +54,7 @@ const LEDGER: [Row; 34] = [
   // The options.
   Row {
     value: "the layer",
-    by: &["Options::new"],
+    by: &["Options::new(layer)"],
     file: "each frame's header",
     ffmpeg: "the codec: mp1, mp2 or mp3",
     mpg123: "the layer it decodes",
@@ -59,7 +64,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "whether the sink seeks",
-    by: &["Options::with_sink"],
+    by: &["Options::with_sink(sink)"],
     file: "a Xing frame, or none",
     ffmpeg: "the count's duration, or one by the bit rate",
     mpg123: "the count's length, or one it scans",
@@ -73,7 +78,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the ID3v2 tag",
-    by: &["Options::with_id3v2"],
+    by: &["Options::with_id3v2(tag)"],
     file: "the tag, before the first frame; none in layers I and II",
     ffmpeg: "the rows below",
     mpg123: "the rows below",
@@ -83,7 +88,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the ID3v1 tag",
-    by: &["Options::with_id3v1"],
+    by: &["Options::with_id3v1(tag)"],
     file: "128 bytes after the last frame; none in layers I and II",
     ffmpeg: "its fields, where the ID3v2 tag gave no text",
     mpg123: "its fields",
@@ -98,9 +103,9 @@ const LEDGER: [Row; 34] = [
   Row {
     value: "the encoder string",
     by: &[
-      "Options::with_encoder",
-      "Encoder::new",
-      "Encoder::truncated",
+      "Options::with_encoder(encoder)",
+      "Encoder::new(name)",
+      "Encoder::truncated(name)",
     ],
     file: "nine bytes of the LAME extension",
     ffmpeg: "the audio stream's `encoder`",
@@ -114,7 +119,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the encoder's bit rate",
-    by: &["Options::with_bit_rate"],
+    by: &["Options::with_bit_rate(bit_rate)"],
     file: "the Xing frame's own length, and nothing else",
     ffmpeg: "nothing: the file is its own muxer's of that rate",
     mpg123: "nothing: the Xing frame is no audio to it",
@@ -124,7 +129,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "whether the encoder's rate varied",
-    by: &["Options::with_vbr"],
+    by: &["Options::with_vbr()"],
     file: "the Xing frame signed `Xing`, not `Info`",
     ffmpeg: "the bit rate by the counts",
     mpg123: "a variable bit rate (`mpg123_info2`)",
@@ -135,7 +140,7 @@ const LEDGER: [Row; 34] = [
   // The ID3v2 tag.
   Row {
     value: "the tag's version",
-    by: &["Id3v2::with_version"],
+    by: &["Id3v2::with_version(version)"],
     file: "its byte, and each frame's size and encoding by it",
     ffmpeg: "nothing of it: the same text of either",
     mpg123: "nothing of it: the same text of either",
@@ -145,7 +150,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "unsynchronisation",
-    by: &["Id3v2::with_unsynchronisation"],
+    by: &["Id3v2::with_unsynchronisation(on)"],
     file: "a zero after each `FF` that needs one, and its flags",
     ffmpeg: "the same text, of version 2.4",
     mpg123: "the same text, of version 2.4",
@@ -158,7 +163,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the padding",
-    by: &["Id3v2::with_padding"],
+    by: &["Id3v2::with_padding(padding)"],
     file: "as many zeros after the last frame",
     ffmpeg: "nothing: skipped",
     mpg123: "nothing: skipped",
@@ -168,7 +173,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the text frames",
-    by: &["Id3v2::with_text"],
+    by: &["Id3v2::with_text(text)"],
     file: "each, in the order given",
     ffmpeg: "an entry of the metadata each",
     mpg123: "a text each, or an extra",
@@ -178,7 +183,11 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a text frame's identifier",
-    by: &["FrameId::new", "TextFrame::new"],
+    by: &[
+      "FrameId::new(id)",
+      "TextFrame::new(id)",
+      "TextFrame::list(id)",
+    ],
     file: "its four bytes",
     ffmpeg: "the key: its name for that frame, or the identifier",
     mpg123: "the identifier",
@@ -191,7 +200,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a text frame's text",
-    by: &["TextFrame::new", "TextFrame::user"],
+    by: &["TextFrame::new(text)", "TextFrame::user(text)"],
     file: "its characters, in the version's encoding",
     ffmpeg: "the value, in UTF-8",
     mpg123: "the text, in UTF-8",
@@ -210,7 +219,10 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a `TXXX`'s description",
-    by: &["TextFrame::user", "TextFrame::user_list"],
+    by: &[
+      "TextFrame::user(description)",
+      "TextFrame::user_list(description)",
+    ],
     file: "its characters, before the text",
     ffmpeg: "the key",
     mpg123: "the extra's description",
@@ -228,7 +240,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a list of values",
-    by: &["TextFrame::list", "TextFrame::user_list"],
+    by: &["TextFrame::list(values)", "TextFrame::user_list(values)"],
     file: "each, parted by zeros, in version 2.4",
     ffmpeg: "the first value",
     mpg123: "each, parted by zeros",
@@ -244,7 +256,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the pictures",
-    by: &["Id3v2::with_pictures"],
+    by: &["Id3v2::with_pictures(pictures)"],
     file: "an `APIC` frame each",
     ffmpeg: "a stream each",
     mpg123: "a picture each",
@@ -257,7 +269,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a picture's bytes, and the MIME type by them",
-    by: &["Picture::new"],
+    by: &["Picture::new(data)"],
     file: "the bytes, and the MIME type of their signature",
     ffmpeg: "the packet, and the codec",
     mpg123: "the data, and the MIME type",
@@ -267,7 +279,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "what a picture shows",
-    by: &["Picture::with_kind"],
+    by: &["Picture::with_kind(kind)"],
     file: "its byte",
     ffmpeg: "the picture's `comment`: the format's name of it",
     mpg123: "its byte",
@@ -280,7 +292,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a picture's description",
-    by: &["Picture::with_description"],
+    by: &["Picture::with_description(description)"],
     file: "its characters, in the version's encoding",
     ffmpeg: "the picture's `title`; none of an empty one",
     mpg123: "the description",
@@ -299,7 +311,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the chapters",
-    by: &["Id3v2::with_chapters"],
+    by: &["Id3v2::with_chapters(chapters)"],
     file: "a `CHAP` frame each, and the `CTOC` that lists them",
     ffmpeg: "a chapter each",
     mpg123: "nothing",
@@ -309,7 +321,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a chapter's times",
-    by: &["Chapter::new"],
+    by: &["Chapter::new(start_ms)", "Chapter::new(end_ms)"],
     file: "two counts of milliseconds",
     ffmpeg: "the same two, in a time base of 1/1000",
     mpg123: "nothing: the row above",
@@ -319,7 +331,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a chapter's text frames",
-    by: &["Chapter::new"],
+    by: &["Chapter::new(text)"],
     file: "each, within the `CHAP` frame",
     ffmpeg: "an entry of the chapter's metadata each",
     mpg123: "nothing: the row above",
@@ -335,10 +347,10 @@ const LEDGER: [Row; 34] = [
   Row {
     value: "the ID3v1 title, artist, album and comment",
     by: &[
-      "Id3v1::with_title",
-      "Id3v1::with_artist",
-      "Id3v1::with_album",
-      "Id3v1::with_comment",
+      "Id3v1::with_title(title)",
+      "Id3v1::with_artist(artist)",
+      "Id3v1::with_album(album)",
+      "Id3v1::with_comment(comment)",
     ],
     file: "thirty bytes of ISO-8859-1 each; the comment 28 beside a track",
     ffmpeg: "the field's bytes to its first zero",
@@ -353,7 +365,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the ID3v1 year",
-    by: &["Id3v1::with_year"],
+    by: &["Id3v1::with_year(year)"],
     file: "four bytes of ISO-8859-1",
     ffmpeg: "`date`",
     mpg123: "the field's bytes",
@@ -367,7 +379,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the ID3v1 track and genre",
-    by: &["Id3v1::with_track", "Id3v1::with_genre"],
+    by: &["Id3v1::with_track(track)", "Id3v1::with_genre(genre)"],
     file: "a byte each",
     ffmpeg: "`track`, the number; `genre`, the list's name",
     mpg123: "the comment's last byte; the genre's byte",
@@ -379,10 +391,12 @@ const LEDGER: [Row; 34] = [
   Row {
     value: "the encoder's delay and padding",
     by: &[
-      "Gapless::new",
-      "Gapless::from_skip_samples",
-      "Writer::set_gapless",
-      "SinkWriter::set_gapless",
+      "Gapless::new(delay)",
+      "Gapless::new(padding)",
+      "Gapless::from_skip_samples(skip)",
+      "Gapless::from_skip_samples(discard)",
+      "Writer::set_gapless(gapless)",
+      "SinkWriter::set_gapless(gapless)",
     ],
     file: "twelve bits each",
     ffmpeg: "the samples it skips and discards",
@@ -403,12 +417,12 @@ const LEDGER: [Row; 34] = [
   Row {
     value: "the track's and the album's gain",
     by: &[
-      "Gain::from_tenths",
-      "Gain::from_microbels",
-      "ReplayGain::with_track",
-      "ReplayGain::with_album",
-      "Writer::set_replay_gain",
-      "SinkWriter::set_replay_gain",
+      "Gain::from_tenths(tenths)",
+      "Gain::from_microbels(microbels)",
+      "ReplayGain::with_track(gain)",
+      "ReplayGain::with_album(gain)",
+      "Writer::set_replay_gain(replay_gain)",
+      "SinkWriter::set_replay_gain(replay_gain)",
     ],
     file: "tenths of a decibel, nine bits and a sign",
     ffmpeg: "`AVReplayGain`'s gains",
@@ -427,7 +441,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "who set a gain",
-    by: &["Gain::with_originator"],
+    by: &["Gain::with_originator(originator)"],
     file: "three bits",
     ffmpeg: "nothing",
     mpg123: "nothing; whether it applies the gain, and by how much",
@@ -440,7 +454,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the peak",
-    by: &["ReplayGain::with_peak"],
+    by: &["ReplayGain::with_peak(peak)"],
     file: "32 bits, in 2⁻²³ of full scale",
     ffmpeg: "`AVReplayGain`'s peaks, in its 10⁻⁵ of full scale",
     mpg123: "nothing",
@@ -451,7 +465,7 @@ const LEDGER: [Row; 34] = [
   // The frames.
   Row {
     value: "a frame's header",
-    by: &["Writer::frame", "SinkWriter::write_frame"],
+    by: &["Writer::frame(frame)", "SinkWriter::write_frame(frame)"],
     file: "as given",
     ffmpeg: "the packet's first bytes",
     mpg123: "the frame it decodes",
@@ -474,7 +488,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "a frame's bytes",
-    by: &["Writer::frame", "SinkWriter::write_frame"],
+    by: &["Writer::frame(frame)", "SinkWriter::write_frame(frame)"],
     file: "as given",
     ffmpeg: "the packet",
     mpg123: "the samples it decodes",
@@ -493,7 +507,7 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "how many frames",
-    by: &["Writer::frame", "SinkWriter::write_frame"],
+    by: &["Writer::frame(frame)", "SinkWriter::write_frame(frame)"],
     file: "the Xing frame's count of frames and of bytes",
     ffmpeg: "the packets, and the duration",
     mpg123: "the samples, and the length",
@@ -508,7 +522,7 @@ const LEDGER: [Row; 34] = [
   // The end.
   Row {
     value: "the stream's end",
-    by: &["Writer::finish", "SinkWriter::finish"],
+    by: &["Writer::finish()", "SinkWriter::finish()"],
     file: "the ID3v1 tag, and the Xing frame filled in",
     ffmpeg: "the duration, the table's seeks and the trim",
     mpg123: "the length, the seeks and the trim",
@@ -525,7 +539,10 @@ const LEDGER: [Row; 34] = [
   },
   Row {
     value: "the sink",
-    by: &["SinkWriter::open", "SinkWriter::open_unseekable"],
+    by: &[
+      "SinkWriter::open(sink)",
+      "SinkWriter::open_unseekable(sink)",
+    ],
     file: "the stream, from where the sink stands",
     ffmpeg: "the stream, where the sink keeps the contract of `open`",
     mpg123: "the stream, where the sink keeps the contract of `open`",
@@ -544,24 +561,31 @@ const LEDGER: [Row; 34] = [
   },
 ];
 
-/// The public functions that take an argument and no value of a stream,
+/// The parameters of the public functions that take no value of a stream,
 /// and why.
-const ASIDE: [(&str, &str); 6] = [
-  ("crc16", "a checksum, of bytes a caller has"),
-  ("bytewise", "the benchmark's baseline of it"),
+const ASIDE: [(&str, &str); 10] = [
+  ("crc16(crc)", "a checksum, of bytes a caller has"),
+  ("crc16(bytes)", "a checksum, of bytes a caller has"),
+  ("bytewise(crc)", "the benchmark's baseline of it"),
+  ("bytewise(bytes)", "the benchmark's baseline of it"),
   (
-    "FrameHeader::parse",
+    "FrameHeader::parse(bytes)",
     "reads a header; the frame is the value",
   ),
   (
-    "FrameHeader::from_bits",
+    "FrameHeader::from_bits(bits)",
     "reads a header; the frame is the value",
   ),
   (
-    "PictureType::from_byte",
+    "PictureType::from_byte(byte)",
     "reads a kind; `Picture::with_kind` takes it",
   ),
-  ("Writer::open", "takes the options, each a row"),
+  ("Writer::open(options)", "takes the options, each a row"),
+  ("SinkWriter::open(options)", "takes the options, each a row"),
+  (
+    "SinkWriter::open_unseekable(options)",
+    "takes the options, each a row",
+  ),
 ];
 
 /// The crate's modules that hold its public functions and names.
@@ -588,9 +612,11 @@ const LAWS: [&str; 8] = [
   include_str!("writer.rs"),
 ];
 
-/// The public functions of `source`, outside its tests, that take a value:
-/// an argument besides `self`, or — a builder's — `self` alone by value,
-/// answering `Self`; each behind its type's name where it is a method.
+/// The parameters of the public functions of `source`, outside its tests,
+/// that take a value: every argument besides `self`, by its name behind the
+/// function's; and the function alone, of none, where its call is the value
+/// — a builder's of `self` by value, answering `Self`, and `finish`. Each
+/// behind its type's name where it is a method.
 fn takers(source: &str) -> Vec<String> {
   let source = source
     .split_once("\nmod tests {")
@@ -629,15 +655,25 @@ fn takers(source: &str) -> Vec<String> {
       .map(str::trim)
       .filter(|argument| !argument.is_empty())
       .collect();
-    let receiver = |argument: &&str| argument.ends_with("self");
-    let takes = arguments.iter().any(|argument| !receiver(argument));
+    let function = match method {
+      true => format!("{of}::{name}"),
+      false => name.clone(),
+    };
     let builds =
       matches!(arguments[..], ["self" | "mut self"]) && after.trim_start().starts_with("-> Self");
-    if takes || builds || name == "finish" {
-      found.push(match method {
-        true => format!("{of}::{name}"),
-        false => name,
-      });
+    if builds || name == "finish" {
+      found.push(format!("{function}()"));
+    }
+    for argument in arguments {
+      if argument.ends_with("self") {
+        continue;
+      }
+      // Its name, before its type. A type's own comma would part it.
+      let (parameter, _) = argument
+        .split_once(':')
+        .unwrap_or_else(|| panic!("{function}: no parameter in {argument:?}"));
+      let parameter = parameter.trim().trim_start_matches("mut ");
+      found.push(format!("{function}({parameter})"));
     }
   }
   found
@@ -696,14 +732,47 @@ fn text_of<'s>(sources: &[&'s str], law: &str) -> &'s str {
   text
 }
 
-/// **L1 — the ledger is whole: every public function that takes a value
-/// of a stream is in a row, every refusal, report line, and stage of a
-/// fault is some row's verdict, and every law cited is one that runs, and
-/// holds the name it is cited for.** Read from the crate's source, so a
-/// value, a refusal or a line added without its row fails here, as does a
-/// row whose law is gone, or no longer speaks of what it is cited for.
-/// Every row cites a law for what is handed back, and for each name one of
-/// its own.
+/// What `rows` leave out of the crate's `takers` and `names`, or hold that
+/// is neither: the parameters no row takes, the refusals, lines and stages
+/// no row answers, and those gone from the source.
+fn holes(rows: &[&Row], takers: &BTreeSet<String>, names: &BTreeSet<String>) -> Vec<String> {
+  let listed: BTreeSet<String> = rows
+    .iter()
+    .flat_map(|row| row.by)
+    .chain(ASIDE.iter().map(|(name, _)| name))
+    .map(|name| name.to_string())
+    .collect();
+  let verdicts: BTreeSet<String> = rows
+    .iter()
+    .flat_map(|row| row.refused.iter().chain(row.reported))
+    .map(|(name, _)| name.to_string())
+    .collect();
+  let mut holes = Vec::new();
+  for (what, name) in [
+    ("no row takes", takers.difference(&listed)),
+    ("no such parameter:", listed.difference(takers)),
+    ("no row's verdict:", names.difference(&verdicts)),
+    ("no such name:", verdicts.difference(names)),
+  ]
+  .into_iter()
+  .flat_map(|(what, names)| names.map(move |name| (what, name)))
+  {
+    holes.push(format!("{what} {name}"));
+  }
+  holes
+}
+
+/// **L1 — the ledger is whole: every parameter of every public function
+/// that takes a value of a stream is in a row, every refusal, report line,
+/// and stage of a fault is some row's verdict, and every law cited is one
+/// that runs, and holds the name it is cited for; and no row can be left
+/// out.** Read from the crate's source, so a value, a refusal or a line
+/// added without its row fails here, as does a row whose law is gone, or no
+/// longer speaks of what it is cited for. A value is a parameter, not a
+/// function: `TextFrame::user` takes two, a description and a text, and a
+/// row each. The table less any one of its rows has a hole, which is said
+/// of every row. Every row cites a law for what is handed back, and for
+/// each name one of its own.
 #[test]
 fn l1_the_ledger_is_whole() {
   // A checkout may end its lines with a carriage return, as Windows' do.
@@ -715,22 +784,6 @@ fn l1_the_ledger_is_whole() {
   let laws = [code, laws].concat();
 
   let takers: BTreeSet<String> = code.iter().flat_map(|source| takers(source)).collect();
-  let listed: BTreeSet<String> = LEDGER
-    .iter()
-    .flat_map(|row| row.by)
-    .chain(ASIDE.iter().map(|(name, _)| name))
-    .map(|name| name.to_string())
-    .collect();
-  let missing: Vec<&String> = takers.difference(&listed).collect();
-  assert!(missing.is_empty(), "no row: {missing:?}");
-  let gone: Vec<&String> = listed.difference(&takers).collect();
-  assert!(gone.is_empty(), "no such function: {gone:?}");
-
-  let verdicts: BTreeSet<String> = LEDGER
-    .iter()
-    .flat_map(|row| row.refused.iter().chain(row.reported))
-    .map(|(name, _)| name.to_string())
-    .collect();
   let names: BTreeSet<String> = [
     "HeaderRefusal",
     "FrameRefusal",
@@ -745,10 +798,23 @@ fn l1_the_ledger_is_whole() {
   .iter()
   .flat_map(|name| variants(&code, name))
   .collect();
-  let missing: Vec<&String> = names.difference(&verdicts).collect();
-  assert!(missing.is_empty(), "no row's verdict: {missing:?}");
-  let gone: Vec<&String> = verdicts.difference(&names).collect();
-  assert!(gone.is_empty(), "no such name: {gone:?}");
+  let rows: Vec<&Row> = LEDGER.iter().collect();
+  let found = holes(&rows, &takers, &names);
+  assert!(found.is_empty(), "{found:#?}");
+  // No row is there for nothing: without it, the table has a hole.
+  for left_out in &rows {
+    let others: Vec<&Row> = rows
+      .iter()
+      .copied()
+      .filter(|row| row.value != left_out.value)
+      .collect();
+    assert_eq!(others.len() + 1, rows.len(), "two rows: {}", left_out.value);
+    assert!(
+      !holes(&others, &takers, &names).is_empty(),
+      "left out, and not missed: {}",
+      left_out.value
+    );
+  }
 
   let mut unnamed = Vec::new();
   for row in &LEDGER {
