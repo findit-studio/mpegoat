@@ -132,7 +132,7 @@ const LEDGER: [Row; 34] = [
     ffmpeg: "nothing: the file is its own muxer's of that rate",
     mpg123: "beside an average kind and an encoder string, the average the \
              encoder was set to (`abr_rate`)",
-    same: &["F2", "X1", "B26"],
+    same: &["F2", "X1", "B26", "P1"],
     refused: &[],
     reported: &[],
   },
@@ -145,7 +145,7 @@ const LEDGER: [Row; 34] = [
     mpg123: "the kind (`mpg123_info2`'s `vbr`): the method's beside an \
              encoder string, zero a variable one; by the letters beside \
              none; a constant one of no Xing frame",
-    same: &["E1", "E5", "B26"],
+    same: &["E1", "E5", "B26", "P1"],
     refused: &[],
     reported: &[("Uncarried::BitRateKind", "B26")],
   },
@@ -620,12 +620,13 @@ const SOURCES: [&str; 8] = [
 ];
 
 /// Where its laws are.
-const LAWS: [&str; 8] = [
+const LAWS: [&str; 9] = [
   include_str!("alloc.rs"),
   include_str!("ffmpeg.rs"),
   include_str!("io.rs"),
   include_str!("lame.rs"),
   include_str!("ledger.rs"),
+  include_str!("pairs.rs"),
   include_str!("readback.rs"),
   include_str!("readers.rs"),
   include_str!("writer.rs"),
@@ -795,12 +796,13 @@ fn holes(rows: &[&Row], takers: &BTreeSet<String>, names: &BTreeSet<String>) -> 
 #[test]
 fn l1_the_ledger_is_whole() {
   // A checkout may end its lines with a carriage return, as Windows' do.
-  let [code, laws] = [SOURCES, LAWS].map(|files| files.map(|file| file.replace("\r\n", "\n")));
+  let plain = |file: &str| file.replace("\r\n", "\n");
+  let (code, laws) = (SOURCES.map(plain), LAWS.map(plain));
   let (code, laws) = (
     code.each_ref().map(String::as_str),
     laws.each_ref().map(String::as_str),
   );
-  let laws = [code, laws].concat();
+  let laws = [&code[..], &laws].concat();
 
   let takers: BTreeSet<String> = code.iter().flat_map(|source| takers(source)).collect();
   let names: BTreeSet<String> = [
