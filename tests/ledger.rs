@@ -115,7 +115,10 @@ const LEDGER: [Row; 34] = [
       ("LameRefusal::EncoderLen", "X4"),
       ("LameRefusal::EncoderNul", "B16"),
     ],
-    reported: &[("Uncarried::Encoder", "W5")],
+    reported: &[
+      ("Uncarried::Encoder", "W5"),
+      ("Uncarried::DecoderDelayTrimmed", "W7"),
+    ],
   },
   Row {
     value: "the encoder's bit rate",
@@ -402,7 +405,7 @@ const LEDGER: [Row; 34] = [
     file: "twelve bits each",
     ffmpeg: "the samples it skips and discards",
     mpg123: "the samples it leaves out",
-    same: &["B2", "B3", "F9"],
+    same: &["B2", "B3", "F9", "B25"],
     refused: &[
       ("LameRefusal::Delay", "X4"),
       ("LameRefusal::Padding", "X4"),
@@ -413,6 +416,7 @@ const LEDGER: [Row; 34] = [
       ("Uncarried::GaplessUnheeded", "F9"),
       ("Uncarried::GaplessPastStream", "B2"),
       ("Uncarried::PaddingBelowDecoderDelay", "B2"),
+      ("Uncarried::DecoderDelayTrimmed", "B25"),
     ],
   },
   Row {
@@ -515,6 +519,7 @@ const LEDGER: [Row; 34] = [
     same: &["F1", "W3", "B20"],
     refused: &[("FrameRefusal::StreamTooLong", "V1")],
     reported: &[
+      ("Uncarried::DecoderDelayTrimmed", "B25"),
       ("Uncarried::ShortStream", "B5"),
       ("Uncarried::LowProbeScore", "B22"),
       ("Uncarried::Unsynced", "E6"),
@@ -1122,8 +1127,8 @@ fn as_given(tag: &Id3v2<'_>, v1: Option<V1<'_>>, read: &Read) -> (bool, bool) {
   (ffmpeg, mpg123)
 }
 
-/// Whether `line` names a value FFmpeg hands over otherwise, and
-/// libmpg123.
+/// Whether `line` names a value of a tag FFmpeg hands over otherwise, and
+/// libmpg123; of the audio, neither.
 fn named(line: &Uncarried) -> (bool, bool) {
   match line {
     Uncarried::Id3v2Unsynchronised
@@ -1142,7 +1147,7 @@ fn named(line: &Uncarried) -> (bool, bool) {
     | Uncarried::Id3v2EmptyValuesDropped { .. }
     | Uncarried::Id3v2ChaptersUnread => (false, true),
     Uncarried::Id3v1Cut { .. } | Uncarried::Id3v1Respelled { .. } => (true, true),
-    Uncarried::FrameCountUnheeded { .. } => (false, false),
+    Uncarried::FrameCountUnheeded { .. } | Uncarried::DecoderDelayTrimmed { .. } => (false, false),
     other => panic!("a line of no tag: {other:?}"),
   }
 }
@@ -1538,8 +1543,9 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
       .all(|&count| count > 50)
   );
   assert!(places > 300, "{places}");
-  // Every line a tag can have, but the count's.
-  assert_eq!(lines.len(), 1 + 17, "{lines:?}");
+  // Every line a tag can have, beside the count's and the decoder's
+  // delay's.
+  assert_eq!(lines.len(), 2 + 17, "{lines:?}");
 }
 
 /// **L3 — as many pictures as FFmpeg opens a file of are read back, and
@@ -1920,7 +1926,7 @@ fn l7_a_line_names_what_ffmpeg_handed_back_changed() {
     let (read, lines) = read(&corpus, Some(tag), None).expect("a tag");
     let lines: Vec<Uncarried> = lines
       .into_iter()
-      .filter(|line| !matches!(line, Uncarried::FrameCountUnheeded { .. }))
+      .filter(|line| named(line) != (false, false))
       .collect();
     assert_eq!(read.ffmpeg.chapters.len(), handed, "{what}: {read:?}");
     assert_eq!(lines, report, "{what}");

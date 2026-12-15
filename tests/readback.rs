@@ -28,7 +28,7 @@ use mpegoat::{
 use serde_json::Value;
 use support::{
   ChapterSizes, Corpus, Mpg123Length, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES, TaggedEnd,
-  beside_count, header, probe_report, silent, write,
+  beside_delay, header, probe_report, silent, write,
 };
 
 /// The samples of each channel FFmpeg decodes `file` to.
@@ -114,7 +114,7 @@ fn b1_layer_two_frames_the_standard_forbids_are_refused() {
     if allowed {
       assert!(stream == made, "the frames as FFmpeg wrote them");
       assert!(
-        beside_count(&finished).is_empty(),
+        beside_delay(&finished).is_empty(),
         "{:?}",
         finished.report()
       );
@@ -178,7 +178,7 @@ fn b2_the_trim_readers_make_is_the_one_stated_or_reported() {
     };
     // Two frames and the Xing frame are too few for FFmpeg's probe to be
     // sure of (B22), which reads them by the name.
-    let lines = beside_count(&finished);
+    let lines = beside_delay(&finished);
     let (report, unsure) = match lines.split_last() {
       Some((Uncarried::LowProbeScore { chained: 3 }, rest)) => (rest, true),
       _ => (&lines[..], false),
@@ -289,7 +289,7 @@ fn b3_the_last_packets_discard_is_the_trim_readers_make() {
   writer.set_gapless(Gapless::from_skip_samples(skip, discard).unwrap());
   let finished = writer.finish();
   assert!(
-    beside_count(&finished).is_empty(),
+    beside_delay(&finished).is_empty(),
     "{:?}",
     finished.report()
   );
@@ -316,7 +316,7 @@ fn gained(
   let (stream, finished) = write(options, frames[..40].iter().map(Vec::as_slice), |writer| {
     writer.set_replay_gain(stated)
   });
-  (corpus.put(name, &stream), beside_count(&finished))
+  (corpus.put(name, &stream), beside_delay(&finished))
 }
 
 /// The audio FFmpeg decodes `file` to with the track's replay gain
@@ -1181,7 +1181,7 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
   let tagged = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
   let (stream, finished) = write(&tagged, [], |_| {});
   assert_eq!(
-    beside_count(&finished),
+    beside_delay(&finished),
     [
       Uncarried::LowProbeScore { chained: 0 },
       Uncarried::ShortStream { frames: 0 }
@@ -1189,7 +1189,7 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
   );
   assert!(corpus.opens(&corpus.put("tag.mp3", &stream)).is_err());
   let (stream, finished) = write(&Options::new(Layer::III), [], |_| {});
-  assert!(stream.is_empty() && beside_count(&finished).is_empty());
+  assert!(stream.is_empty() && beside_delay(&finished).is_empty());
 
   // A first frame unlike the second in a bit FFmpeg compares.
   let hears = |frames: &[Vec<u8>], name: &str| {
@@ -1202,7 +1202,7 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
     (
       ffmpeg_hears(&corpus, &file, 2),
       mpg123_hears(&corpus, &file, 2),
-      beside_count(&finished),
+      beside_delay(&finished),
     )
   };
   let (ffmpeg, mpg123, report) = hears(&frames[..20], "twenty.mp3");
@@ -1221,10 +1221,7 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
       let file = corpus.put("unlike.mp3", &stream);
       assert!(corpus.opens(&file).is_err(), "{bit}, {sink:?}");
       assert!(
-        finished
-          .report()
-          .uncarried()
-          .ends_with(&[Uncarried::ShortStream { frames: 2 }]),
+        beside_delay(&finished).ends_with(&[Uncarried::ShortStream { frames: 2 }]),
         "{bit}, {sink:?}: {:?}",
         finished.report()
       );
@@ -1262,7 +1259,7 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
       .is_err()
   );
   assert_eq!(
-    beside_count(&finished),
+    beside_delay(&finished),
     [Uncarried::ShortStream { frames: 40 }]
   );
   assert!(doubled.iter().map(Vec::len).sum::<usize>() > 65_539);
@@ -1302,7 +1299,7 @@ fn b5_a_file_ffmpeg_will_not_open_is_reported() {
     assert_eq!(corpus.opens(&file).is_ok(), opens, "{padded}");
     let short = [Uncarried::ShortStream { frames: 157 }];
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       &short[..usize::from(!opens)],
       "{padded}"
     );
@@ -1426,7 +1423,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   assert_eq!(read["album"], "Laws");
   assert_eq!(read["mood"], "");
   assert_eq!(
-    beside_count(&finished),
+    beside_delay(&finished),
     [
       Uncarried::Id3v2EmptyText { at: Place::Text(0) },
       Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
@@ -1456,7 +1453,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     let read = tags(&corpus, &corpus.put("genre.mp3", &stream));
     assert_eq!(read["genre"], as_read, "{genre}");
-    assert_eq!(beside_count(&finished), report, "{genre}");
+    assert_eq!(beside_delay(&finished), report, "{genre}");
   }
 
   // ID3v1 alone: each field read as given, or named.
@@ -1489,8 +1486,8 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       );
     }
   };
-  misread(&read, &beside_count(&finished));
-  assert_eq!(beside_count(&finished).len(), 4);
+  misread(&read, &beside_delay(&finished));
+  assert_eq!(beside_delay(&finished).len(), 4);
 
   // Beside an ID3v2 tag of text, FFmpeg reads no ID3v1 field: the tag
   // named whole, and no field of it.
@@ -1502,7 +1499,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let read = tags(&corpus, &corpus.put("both.mp3", &stream));
   assert_eq!(read["title"], "B6");
   assert_eq!(read["artist"], Value::Null);
-  assert_eq!(beside_count(&finished), [Uncarried::Id3v1Unread]);
+  assert_eq!(beside_delay(&finished), [Uncarried::Id3v1Unread]);
 
   // Beside an ID3v2 tag that gives FFmpeg no text, it reads the ID3v1
   // tag: each field named as when alone.
@@ -1513,7 +1510,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
   let read = tags(&corpus, &corpus.put("dropped.mp3", &stream));
   assert_eq!(read["comment"], "two words");
-  let report = beside_count(&finished);
+  let report = beside_delay(&finished);
   assert_eq!(report[0], Uncarried::Id3v2EmptyText { at: Place::Text(0) });
   misread(&read, &report[1..]);
   assert_eq!(report.len(), 5);
@@ -1529,7 +1526,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   assert_eq!(read["comment"], "two words");
   let probed = corpus.probe(&["-show_chapters"], &file);
   assert_eq!(probed["chapters"][0]["tags"]["title"], "Overture");
-  let report = beside_count(&finished);
+  let report = beside_delay(&finished);
   assert_eq!(report[0], Uncarried::Id3v2EmptyText { at: Place::Text(0) });
   // libmpg123 hands over no chapter.
   assert_eq!(report[1], Uncarried::Id3v2ChaptersUnread);
@@ -1557,7 +1554,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       .then_some(Uncarried::Id3v1Misread {
         field: Id3v1Field::Genre,
       });
-    assert_eq!(beside_count(&finished), named.as_slice(), "{genre}");
+    assert_eq!(beside_delay(&finished), named.as_slice(), "{genre}");
   }
 
   // Pairs alone, of which FFmpeg reads the first value: named.
@@ -1567,7 +1564,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   let read = tags(&corpus, &corpus.put("pairs.mp3", &stream));
   assert_eq!(read["TMCL"], "piano");
   assert_eq!(
-    beside_count(&finished),
+    beside_delay(&finished),
     [Uncarried::Id3v2ValuesUnread { at: Place::Text(0) }]
   );
 
@@ -1748,7 +1745,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
         at: Place::Text(text.len() - 1),
       });
     let expected: Vec<Uncarried> = named.into_iter().chain(renamed).collect();
-    assert_eq!(beside_count(&finished), expected, "{what}");
+    assert_eq!(beside_delay(&finished), expected, "{what}");
   }
   // In a chapter, as in the tag, but for version 2.2's names — and of
   // one key, the last value kept.
@@ -1791,7 +1788,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       .into_iter()
       .chain([Uncarried::Id3v2ChaptersUnread])
       .collect();
-    assert_eq!(beside_count(&finished), expected, "{text:?}");
+    assert_eq!(beside_delay(&finished), expected, "{text:?}");
   }
 
   // A chapter of no title FFmpeg titles with its element identifier,
@@ -1829,7 +1826,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     assert_eq!(titles[0], Some("one"), "{what}");
     assert_eq!(titles[1] == Some("ch1"), untitled, "{what}: {titles:?}");
     let named = untitled.then_some(Uncarried::Id3v2ChapterUntitled { chapter: 1 });
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(
       report
         .iter()
@@ -1893,7 +1890,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       .collect();
     assert_eq!(read, expected, "{what}");
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       [Uncarried::Id3v2Unsynchronised, Uncarried::Id3v2Skipped],
       "{what}"
     );
@@ -1946,7 +1943,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
         .into_iter()
         .chain([Uncarried::Id3v2ChaptersUnread])
         .collect();
-      assert_eq!(beside_count(&finished), expected, "{what}");
+      assert_eq!(beside_delay(&finished), expected, "{what}");
     }
   }
 
@@ -1974,7 +1971,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     let options = Options::new(Layer::III).with_id3v2(tag).with_id3v1(marked);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     let read = tags(&corpus, &corpus.put("misread-v1.mp3", &stream));
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(read["comment"] == "v1", !gives, "{tag:?}: {read}");
     assert_eq!(report[0], Uncarried::Id3v2Unsynchronised, "{tag:?}");
     let named = report.contains(&Uncarried::Id3v1Misread {
@@ -2038,7 +2035,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       assert_eq!(read["title"], title, "{what}: {read}");
     }
     assert_eq!(read["comment"] == "v1", !gives, "{what}: {read}");
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(report[0], Uncarried::Id3v2Unsynchronised, "{what}");
     let named = report.contains(&Uncarried::Id3v1Misread {
       field: Id3v1Field::Title,
@@ -2063,7 +2060,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       .v2
       .and_then(|v2| v2.fields[0].clone());
     assert_eq!(held.as_deref(), (!on).then_some(&b"B6 skipped"[..]), "{on}");
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(report.contains(&Uncarried::Id3v2Skipped), on, "{report:?}");
   }
 }
@@ -2190,7 +2187,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
       );
     }
     // Nothing named but what FFmpeg reads otherwise, and the tag skipped.
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(report.contains(&Uncarried::Id3v2Skipped), skips, "{what}");
     assert!(
       report.iter().all(|line| matches!(
@@ -2237,7 +2234,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
       Some(_) => Some(Uncarried::Id3v1Unread),
     };
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       named.as_slice(),
       "{genre} {beside:?}"
     );
@@ -2288,7 +2285,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
       "{what}"
     );
     // Read otherwise where the list opens with empty values: named.
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(
       report.contains(&Uncarried::Id3v2EmptyText { at: Place::Text(0) }),
       given.len() < values.len(),
@@ -2319,7 +2316,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
         "{what}"
       );
     }
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     assert_eq!(
       report.contains(&Uncarried::Id3v2Skipped),
       skips,
@@ -2377,7 +2374,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
       .collect();
     assert_eq!(extra, [(&b"Stimmung"[..], title.as_bytes())], "{title}");
     // A list FFmpeg reads the first value of: named, to FFmpeg alone.
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     let unread = Uncarried::Id3v2ValuesUnread { at: Place::Text(1) };
     assert_eq!(
       report,
@@ -2489,7 +2486,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
           "{what}"
         );
       }
-      let report = beside_count(&finished);
+      let report = beside_delay(&finished);
       assert_eq!(
         report,
         differs
@@ -2557,7 +2554,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
           )
         };
         assert_eq!(held, filed, "{what}, TXXX");
-        assert_eq!(beside_count(&finished), report.as_slice(), "{what}, TXXX");
+        assert_eq!(beside_delay(&finished), report.as_slice(), "{what}, TXXX");
 
         let tag = Id3v2::new()
           .with_version(version)
@@ -2595,7 +2592,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
         };
         assert_eq!(held, filed, "{what}, pictures");
         assert_eq!(
-          beside_count(&finished),
+          beside_delay(&finished),
           report.as_slice(),
           "{what}, pictures"
         );
@@ -2616,7 +2613,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
   );
   let read = corpus.mpg123_tags(&corpus.put("b9-mark-skipped.mp3", &stream));
   assert!(none(&read), "{read:?}");
-  let report = beside_count(&finished);
+  let report = beside_delay(&finished);
   assert!(report.contains(&Uncarried::Id3v2Skipped), "{report:?}");
   assert!(
     !report
@@ -2732,7 +2729,7 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
       .with_pictures(pictures);
     let options = Options::new(Layer::III).with_id3v2(tag).with_id3v1(marked);
     let (stream, finished) = write(&options, frames[..4].iter().map(Vec::as_slice), |_| {});
-    let report = beside_count(&finished);
+    let report = beside_delay(&finished);
     if report.first() != Some(&Uncarried::Id3v2Unsynchronised) {
       continue;
     }
@@ -2793,7 +2790,7 @@ fn b7_every_picture_the_format_allows_reads_back() {
   let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
   assert!(
-    beside_count(&finished).is_empty(),
+    beside_delay(&finished).is_empty(),
     "{:?}",
     finished.report()
   );
@@ -2963,7 +2960,7 @@ fn b10_each_picture_type_is_the_formats_byte_to_both_readers() {
     let options = Options::new(Layer::III).with_id3v2(tag);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     assert!(
-      beside_count(&finished).is_empty(),
+      beside_delay(&finished).is_empty(),
       "{version:?}: {:?}",
       finished.report()
     );
@@ -3098,7 +3095,7 @@ fn b11_a_picture_is_typed_by_its_bytes_and_titled_or_reported() {
         |_| {},
       );
       let named = trimmed.then_some(Uncarried::Id3v2DescriptionTrimmed { picture: 0 });
-      assert_eq!(beside_count(&finished), named.as_slice(), "{what}");
+      assert_eq!(beside_delay(&finished), named.as_slice(), "{what}");
       let file = corpus.put("b11.mp3", &stream);
       let read = corpus.avformat_tags(&file);
       let held: Vec<_> = read.pictures().collect();
@@ -3169,7 +3166,7 @@ fn b11_a_picture_is_typed_by_its_bytes_and_titled_or_reported() {
   let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
   assert!(
-    beside_count(&finished).is_empty(),
+    beside_delay(&finished).is_empty(),
     "{:?}",
     finished.report()
   );
@@ -3272,7 +3269,7 @@ fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
   let alone = Options::new(Layer::III).with_id3v1(v1);
   let (stream, finished) = write(&alone, frames.iter().map(Vec::as_slice), |_| {});
   assert!(
-    beside_count(&finished).is_empty(),
+    beside_delay(&finished).is_empty(),
     "{:?}",
     finished.report()
   );
@@ -3281,7 +3278,7 @@ fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
 
   let both = alone.with_id3v2(v2);
   let (stream, finished) = write(&both, frames.iter().map(Vec::as_slice), |_| {});
-  assert_eq!(beside_count(&finished), [Uncarried::Id3v1Unread]);
+  assert_eq!(beside_delay(&finished), [Uncarried::Id3v1Unread]);
   let file = corpus.put("both.mp3", &stream);
   let read = corpus.avformat_tags(&file);
   assert_eq!(read.get("artist"), Some(&b"Artist"[..]));
@@ -3295,7 +3292,7 @@ fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
     let options = Options::new(Layer::III).with_id3v2(v2).with_id3v1(v1);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       &[Uncarried::Id3v1Unread][..usize::from(named)],
       "{v1:?}"
     );
@@ -3318,7 +3315,7 @@ fn b13_an_id3v1_tag_ffmpeg_reads_none_of_is_reported() {
       .with_id3v1(v1);
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       &[Uncarried::Id3v1Unread][..usize::from(named)],
       "{what}"
     );
@@ -3384,7 +3381,7 @@ fn b14_a_list_libmpg123_drops_the_empty_first_value_of_is_reported() {
         }
         expected.push(Uncarried::Id3v2EmptyValuesDropped { at });
       }
-      assert_eq!(beside_count(&finished), expected, "{what}, {user}");
+      assert_eq!(beside_delay(&finished), expected, "{what}, {user}");
       let file = corpus.put("b14.mp3", &stream);
       let read = corpus.mpg123_tags(&file);
       let v2 = read.v2.as_ref().expect("the tag");
@@ -3423,7 +3420,7 @@ fn b14_a_list_libmpg123_drops_the_empty_first_value_of_is_reported() {
       let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
       let lost = dropped && value.is_empty();
       assert_eq!(
-        beside_count(&finished),
+        beside_delay(&finished),
         &[Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(1) }][..usize::from(lost)],
         "{what}"
       );
@@ -3464,7 +3461,7 @@ fn b15_chapters_libmpg123_hands_over_none_of_are_reported() {
   let chapters = [Chapter::new(0, 500, &title)];
   let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_chapters(&chapters));
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-  assert_eq!(beside_count(&finished), [Uncarried::Id3v2ChaptersUnread]);
+  assert_eq!(beside_delay(&finished), [Uncarried::Id3v2ChaptersUnread]);
   let file = corpus.put("chapter.mp3", &stream);
   let read = corpus.avformat_tags(&file);
   assert_eq!(read.chapters.len(), 1);
@@ -3485,7 +3482,7 @@ fn b15_chapters_libmpg123_hands_over_none_of_are_reported() {
   let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&title));
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
   assert!(
-    beside_count(&finished).is_empty(),
+    beside_delay(&finished).is_empty(),
     "{:?}",
     finished.report()
   );
@@ -3535,7 +3532,7 @@ fn b16_the_encoder_gain_and_peak_ffmpeg_reads_are_given_or_reported() {
     });
     let read = corpus.avformat_tags(&corpus.put("b16.mp3", &stream));
     let audio = read.streams[0].clone();
-    (audio, beside_count(&finished))
+    (audio, beside_delay(&finished))
   };
   let (audio, _) = side_data(Encoder::new(b"LAME\0\0").unwrap(), None);
   assert_eq!(audio.get("encoder"), Some(&b"LAME"[..]));
@@ -3673,7 +3670,7 @@ fn b18_ancillary_bytes_that_read_vbri_are_audio() {
       (read.end, read.pcm),
       (support::MPG123_DONE, 20 * 1152 * 2 * 2)
     );
-    decoded.push((pcm, beside_count(&finished)));
+    decoded.push((pcm, beside_delay(&finished)));
   }
   assert!(decoded[0] == decoded[1], "the two read alike");
 
@@ -3768,7 +3765,7 @@ fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
       let samples = support::mpg123_audio(&corpus.mpg123_frames(&file));
       let reference = heard.get_or_insert_with(|| samples.clone());
       assert_eq!(
-        beside_count(&finished).contains(&Uncarried::Unsynced),
+        beside_delay(&finished).contains(&Uncarried::Unsynced),
         *unsynced,
         "{what}: {:?}",
         finished.report()
@@ -3881,7 +3878,7 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
       }
     });
     assert!(stream.ends_with(&frames.concat()), "{name}");
-    assert_eq!(beside_count(&finished), *reported, "{name}");
+    assert_eq!(beside_delay(&finished), *reported, "{name}");
     let file = corpus.put("b20.mp2", &stream);
     let decoded = corpus.mpg123_decoded(&file);
     let channels = if frames[0][3] >> 6 == 3 { 1 } else { 2 };
@@ -4891,4 +4888,123 @@ fn b24_a_longer_sink_is_the_callers_to_cut() {
   file.set_len(finished.len()).expect("cut");
   assert!(std::fs::read(&path).expect("read") == expected);
   assert_eq!(read(&path), (8, 8));
+}
+
+/// **B25 — where a reader drops the decoder's own delay of a stream that
+/// gives it none, the report names the reader, and nowhere else.** LAME's
+/// 32 frames of 1152 samples, silence of 576 a frame, one frame, and
+/// LAME's behind a frame FFmpeg skips; beside no encoder string, one of no
+/// encoder FFmpeg knows, and `LAME4.0`; with no delay and padding stated,
+/// with zeros stated, and with 576 and 1105, more than the one frame
+/// holds; with a Xing frame and with none. Opened by the file's path, each
+/// reader decodes the frames' samples, less those it was given to trim —
+/// of the encoder's delay and the decoder's 529, and of the padding past
+/// them — and where the report names it
+/// ([`Uncarried::DecoderDelayTrimmed`]), less 529. Of a free format
+/// stream, which FFmpeg decodes none of, mpg123 alone is named and judged.
+#[test]
+#[ignore = "requires avformat-tags, mpg123-tags and the ffmpeg CLI"]
+fn b25_the_decoders_delay_a_reader_drops_unasked_is_reported() {
+  const DELAY: u64 = Gapless::DECODER_DELAY as u64;
+  let corpus = Corpus::new();
+  let lame = lame_frames(&corpus);
+  let first = FrameHeader::parse(*lame[0].first_chunk().unwrap()).unwrap();
+  assert_eq!(first.samples(), 1152);
+  let lame: Vec<Vec<u8>> = lame.into_iter().cycle().take(32).collect();
+  // Marked copyright, which FFmpeg holds two frames to.
+  let unlike = FrameHeader::from_bits(first.bits() ^ 0x08).unwrap();
+  let half = silent(header(
+    Version::Mpeg2,
+    Layer::III,
+    4,
+    0,
+    false,
+    ChannelMode::Mono,
+  ));
+  let mut free = vec![0u8; 417];
+  free[..4].copy_from_slice(&[0xFF, 0xFB, 0x00, 0x00]);
+  let skipped = [vec![silent(unlike)], lame.clone()].concat();
+  // Each stream's frames, and the samples FFmpeg skips with a frame:
+  // none where it decodes no stream.
+  let streams = [
+    ("LAME", lame.clone(), Some(0)),
+    ("MPEG-2", vec![half; 32], Some(0)),
+    ("one frame", lame[..1].to_vec(), None),
+    ("a frame skipped", skipped, Some(1152)),
+    ("free format", vec![free; 32], None),
+  ];
+  let stated = |delay, padding| Some(Gapless::new(delay, padding).unwrap());
+  let (mut named_ffmpeg, mut named_mpg123) = (0, 0);
+  for (name, frames, junk) in &streams {
+    let first = FrameHeader::parse(*frames[0].first_chunk().unwrap()).unwrap();
+    let channels = match first.channel_mode() {
+      ChannelMode::Mono => 1,
+      _ => 2,
+    };
+    let coded = frames.len() as u64 * first.samples() as u64;
+    for (encoder, known) in [(&b""[..], false), (b"mpegoat", false), (b"LAME4.0", true)] {
+      for gapless in [None, stated(0, 0), stated(576, 1105)] {
+        for sink in [Sink::Seekable, Sink::Unseekable] {
+          let options = Options::new(Layer::III)
+            .with_sink(sink)
+            .with_encoder(Encoder::new(encoder).unwrap());
+          let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |writer| {
+            if let Some(gapless) = gapless {
+              writer.set_gapless(gapless);
+            }
+          });
+          let encoder = encoder.escape_ascii();
+          let what = format!("{name}, {encoder}, {gapless:?}, {sink:?}");
+          assert_eq!(finished.samples(), coded, "{what}");
+          let report = finished.report().uncarried();
+          let named = |reader| report.contains(&Uncarried::DecoderDelayTrimmed { reader });
+          // What each reader is given to trim.
+          let given = gapless
+            .filter(|gapless| gapless.delay() as u64 + gapless.padding() as u64 <= coded)
+            .filter(|_| matches!(sink, Sink::Seekable));
+          let trimmed = |taken: bool, reader| match given.filter(|_| taken) {
+            Some(gapless) => {
+              assert!(!named(reader), "{what}: {report:?}");
+              let end = (gapless.padding() as u64).saturating_sub(DELAY);
+              gapless.delay() as u64 + DELAY + end
+            }
+            None if named(reader) => DELAY,
+            None => 0,
+          };
+          let file = corpus.put("b25.mp3", &stream);
+
+          let read = corpus.mpg123_decoded(&file);
+          let frame_alone = frames.len() == 1 && matches!(sink, Sink::Unseekable);
+          let expected = match frame_alone {
+            // Which libmpg123 finds no frame after (`Uncarried::Unsynced`).
+            true => 0,
+            false => coded - trimmed(!options.encoder().is_none(), Reader::Mpg123),
+          };
+          assert_eq!(read.pcm as u64 / (2 * channels), expected, "{what}: mpg123");
+          named_mpg123 += u32::from(named(Reader::Mpg123));
+
+          let Some(junk) = junk else {
+            assert!(!named(Reader::Ffmpeg), "{what}: {report:?}");
+            continue;
+          };
+          let read = corpus
+            .avformat_read(std::slice::from_ref(&file), false)
+            .remove(0);
+          let mut left = trimmed(known, Reader::Ffmpeg) + junk;
+          // It cuts the end at the sample the count puts it at, which the
+          // frames after one skipped do not reach
+          // (`Uncarried::FramesSkipped`).
+          if let Some(gapless) = given.filter(|_| known && *junk > 0) {
+            left -= (gapless.padding() as u64).saturating_sub(DELAY);
+          }
+          assert_eq!(read.samples(), coded - left, "{what}: FFmpeg");
+          named_ffmpeg += u32::from(named(Reader::Ffmpeg));
+        }
+      }
+    }
+  }
+  // Codex's stream: 36,864 samples, of which FFmpeg hands over all or
+  // 36,335, and mpg123 36,335.
+  assert!(named_ffmpeg > 0 && named_mpg123 > named_ffmpeg);
+  eprintln!("B25: FFmpeg named {named_ffmpeg} times, mpg123 {named_mpg123}");
 }

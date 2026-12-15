@@ -26,6 +26,7 @@
 //! | [`Uncarried::Gapless`], [`Uncarried::ReplayGain`] | at `finish` | stated, and no Xing frame to hold it: a sink that cannot seek, a layer I or II stream, or a stream of no frame |
 //! | [`Uncarried::GaplessUnheeded`] | at `finish` | stated, and written into a Xing frame whose encoder string FFmpeg and symphonia do not take it under ([`Encoder::is_heeded`](crate::Encoder::is_heeded)) — the options' default, which names none |
 //! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a Xing frame filled in, which FFmpeg over a pipe takes for a concatenated file's, as it does by the file's path of a stream of fewer than 1984 bytes before an ID3v1 tag |
+//! | [`Uncarried::DecoderDelayTrimmed`] | at `finish` | a Xing frame that gives the reader no delay and padding — none stated, or none it takes beside the encoder named — of which mpg123 drops the decoder's 529 samples all the same, and FFmpeg beside an encoder string it knows |
 //! | [`Uncarried::GaplessPastStream`] | at `finish` | a delay and padding together past the samples the frames decode to |
 //! | [`Uncarried::PaddingBelowDecoderDelay`] | at `finish` | a padding below the 529 samples a layer III decoder holds back, which no reader trims to |
 //! | [`Uncarried::ReplayGainUnheeded`] | at `finish` | a gain written where mpg123 does not apply it: beside no encoder string, or of no originator |
@@ -140,7 +141,8 @@ pub enum Uncarried {
   /// ([`Encoder::is_heeded`](crate::Encoder::is_heeded)), and read such a
   /// file with nothing trimmed; so playback is not gapless there. Beside
   /// no string at all — the options' default — mpg123 and LAME's decoder
-  /// do not take them either. Name the encoder
+  /// do not take them either, and mpg123 drops the decoder's own delay in
+  /// their place ([`Self::DecoderDelayTrimmed`]). Name the encoder
   /// ([`Options::with_encoder`](crate::Options::with_encoder)) and they
   /// are taken.
   GaplessUnheeded {
@@ -185,6 +187,34 @@ pub enum Uncarried {
     /// stream of fewer than 1984 bytes before an ID3v1 tag — and not
     /// only over a pipe.
     by_path: bool,
+  },
+  /// The stream's first 529 samples, to the reader named: the decoder's
+  /// own delay ([`Gapless::DECODER_DELAY`](crate::Gapless::DECODER_DELAY)),
+  /// which it drops of a stream whose Xing frame gives it no delay and
+  /// padding to trim by, and so hands over 529 samples fewer than the
+  /// frames code ([`Finished::samples`](crate::Finished::samples)), and
+  /// cuts nothing off the end.
+  ///
+  /// - mpg123 drops them wherever it reads a Xing frame's count of frames,
+  ///   which every one the writer fills in holds (`check_lame_tag`,
+  ///   `src/libmpg123/parse.c` 212, and `INT123_frame_gapless_init`,
+  ///   `frame.c` 840–855, in mpg123 1.34.1), and of no Xing frame drops
+  ///   nothing. It is named where no delay and padding were stated
+  ///   ([`Writer::set_gapless`](crate::Writer::set_gapless)), where those
+  ///   stated were written as none ([`Self::GaplessPastStream`]), and
+  ///   where the options name no encoder, beside which it takes none.
+  /// - FFmpeg drops them only beside an encoder string it knows
+  ///   ([`Encoder::is_heeded`](crate::Encoder::is_heeded);
+  ///   `mp3_parse_info_tag`, `libavformat/mp3dec.c` 255–262 in FFmpeg
+  ///   9.0.1). It is named beside one where none were stated, or were
+  ///   written as none — but not of a stream it decodes nothing of
+  ///   ([`Self::ShortStream`], [`Self::FreeFormat`]).
+  ///
+  /// Where the reader takes the delay and padding stated, the 529 samples
+  /// are part of what they state, and nothing is reported.
+  DecoderDelayTrimmed {
+    /// The reader.
+    reader: Reader,
   },
   /// The encoder delay and padding the caller stated, past the stream:
   /// more samples together than its frames decode to, which no reader
@@ -822,6 +852,11 @@ impl fmt::Display for Uncarried {
          path: written, and dropped, as the ID3v1 tag after a stream of {bytes} bytes makes the \
          file a concatenated one to FFmpeg"
       ),
+      Self::DecoderDelayTrimmed { reader } => write!(
+        f,
+        "the first 529 samples, to {reader}: it drops them as the decoder's own delay, as the \
+         Xing frame gives it no delay and padding to trim by"
+      ),
       Self::GaplessPastStream {
         delay,
         padding,
@@ -983,11 +1018,12 @@ impl Report {
   /// The most lines a report holds, which is every line there is, each
   /// once: the Xing frame's three, the encoder; the gapless fields not
   /// carried, not heeded and past the stream, the padding below the
-  /// decoder's delay, the count not heeded, the replay gain not carried,
-  /// not heeded and raised, overridden and its peak unread to each of the
-  /// two readers, and cut; the probe's low score, the short stream, the
+  /// decoder's delay, the decoder's delay dropped by each of the two
+  /// readers, the count not heeded, the replay gain not carried, not
+  /// heeded and raised, overridden and its peak unread to each of the two
+  /// readers, and cut; the probe's low score, the short stream, the
   /// frames skipped, free format, unsynced, and the audio's end read as an
-  /// ID3v1 tag — twenty-three; the ID3v2 tag not carried, misread,
+  /// ID3v1 tag — twenty-five; the ID3v2 tag not carried, misread,
   /// skipped, its empty text, its list, its genre, its shared key, its
   /// misread chapter, its untitled one, its string opening with a byte
   /// order mark's character, its list's empty values dropped, its
@@ -997,7 +1033,7 @@ impl Report {
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 55;
+  const LINES: usize = 57;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

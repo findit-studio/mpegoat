@@ -289,7 +289,8 @@ impl<'a> Options<'a> {
   /// And beside a string it knows FFmpeg trims whether or not a delay
   /// was stated: of a stream that states none it drops the decoder's own
   /// 529 samples from the start, which it leaves in beside no string (see
-  /// [`Encoder`]).
+  /// [`Encoder`]); mpg123 drops them beside either. `finish` reports the
+  /// reader that does ([`Uncarried::DecoderDelayTrimmed`]).
   #[must_use]
   pub const fn with_encoder(mut self, encoder: Encoder) -> Self {
     self.encoder = encoder;
@@ -1290,6 +1291,8 @@ impl Writer {
       Some(frame) if free => frame.len() as u64,
       _ => 0,
     };
+    // The delay and padding the Xing frame states.
+    let mut written = None;
     let patch = match xing {
       Some(mut frame) => {
         // Within 32 bits, both: `frame` refused the frame that would have
@@ -1297,14 +1300,14 @@ impl Writer {
         let bytes = frame.len() as u64 + audio_len;
         // A delay and padding past the stream are written as none, and
         // named; a padding no decoder can realise is written, and named.
-        let written = match gapless {
+        written = match gapless {
           Some(gapless) if gapless.delay() as u64 + gapless.padding() as u64 > samples => {
             report.push(Uncarried::GaplessPastStream {
               delay: gapless.delay(),
               padding: gapless.padding(),
               samples,
             });
-            Gapless::NONE
+            None
           }
           Some(gapless) => {
             if (1..Gapless::DECODER_DELAY).contains(&(gapless.padding() as u32)) {
@@ -1312,9 +1315,9 @@ impl Writer {
                 padding: gapless.padding(),
               });
             }
-            gapless
+            Some(gapless)
           }
-          None => Gapless::NONE,
+          None => None,
         };
         frame.fill(&Fields {
           vbr,
@@ -1323,7 +1326,7 @@ impl Writer {
           toc: bag.toc(bytes),
           encoder,
           replay_gain,
-          gapless: written,
+          gapless: written.unwrap_or(Gapless::NONE),
           audio_crc,
         });
         len = len.saturating_add(frame.len() as u64);
@@ -1471,11 +1474,32 @@ impl Writer {
     let searched = xing_len
       .saturating_add(audio_len)
       .saturating_add(if id3v1.is_some() { ID3V1_LEN as u64 } else { 0 });
-    match opening.pair {
-      Some(0) if !free => {}
-      Some(skipped) if !free => report.push(Uncarried::FramesSkipped { frames: skipped }),
-      _ if len > 0 && searched < SEARCHED + 3 => report.push(Uncarried::ShortStream { frames }),
-      _ => {}
+    let decodes = match opening.pair {
+      Some(0) if !free => true,
+      Some(skipped) if !free => {
+        report.push(Uncarried::FramesSkipped { frames: skipped });
+        true
+      }
+      _ if len > 0 && searched < SEARCHED + 3 => {
+        report.push(Uncarried::ShortStream { frames });
+        false
+      }
+      _ => !free,
+    };
+    // Given no delay to drop, each reader of a Xing frame still drops the
+    // decoder's own: FFmpeg beside an encoder it knows, mpg123 beside any
+    // or none. Named.
+    if patch.is_some() {
+      if decodes && encoder.is_heeded() && written.is_none() {
+        report.push(Uncarried::DecoderDelayTrimmed {
+          reader: Reader::Ffmpeg,
+        });
+      }
+      if encoder.is_none() || written.is_none() {
+        report.push(Uncarried::DecoderDelayTrimmed {
+          reader: Reader::Mpg123,
+        });
+      }
     }
     Finished {
       tail: id3v1,

@@ -12,7 +12,7 @@ use std::{
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, Finished, FrameHeader, FrameId, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, Sink, TextFrame, Uncarried, Version, Writer,
+  Options, Picture, PictureType, Reader, Sink, TextFrame, Uncarried, Version, Writer,
 };
 
 /// The header of a frame of `version` and `layer`, at the bit rate and
@@ -94,26 +94,61 @@ pub fn filled(header: FrameHeader, seed: u64) -> Vec<u8> {
 
 /// The lines of `finished`'s report but the count of frames FFmpeg drops
 /// over a pipe, which the report names of every stream it filled a Xing
-/// frame in (W9, B22): held here to that — one line, of the bytes from
-/// the Xing frame to the tail, not dropped by the file's path — and set
-/// aside.
-pub fn beside_count(finished: &Finished) -> Vec<Uncarried> {
+/// frame in (W9, B22), and the decoder's delay a reader drops unasked,
+/// which it names of every such stream that gives the reader no delay and
+/// padding (W7, B25): each held here to what the patch's bytes say, and
+/// set aside.
+pub fn beside_delay(finished: &Finished) -> Vec<Uncarried> {
   let lines = finished.report().uncarried();
-  let is_count = |line: &&Uncarried| matches!(line, Uncarried::FrameCountUnheeded { .. });
-  let count = finished.patch().map(|patch| Uncarried::FrameCountUnheeded {
-    bytes: (finished.len() - patch.offset() - finished.tail().len() as u64) as u32,
-    by_path: false,
-  });
+  let aside = |line: &&Uncarried| {
+    matches!(
+      line,
+      Uncarried::FrameCountUnheeded { .. } | Uncarried::DecoderDelayTrimmed { .. }
+    )
+  };
+  let mut expected = Vec::new();
+  if let Some(patch) = finished.patch() {
+    expected.push(Uncarried::FrameCountUnheeded {
+      bytes: (finished.len() - patch.offset() - finished.tail().len() as u64) as u32,
+      by_path: false,
+    });
+    expected.extend(dropped_delay(patch.bytes(), lines));
+  }
   assert_eq!(
-    lines.iter().filter(is_count).copied().collect::<Vec<_>>(),
-    Vec::from_iter(count),
+    lines.iter().filter(aside).copied().collect::<Vec<_>>(),
+    expected,
     "{lines:?}"
   );
-  lines
+  lines.iter().filter(|line| !aside(line)).copied().collect()
+}
+
+/// The lines of the decoder's delay a reader drops unasked of a stream
+/// whose Xing frame, finished, is `xing`, written out here of its bytes:
+/// FFmpeg beside one of the three strings it knows, of no delay and
+/// padding, of a stream it decodes by the rest of the report, `lines`;
+/// mpg123 of none, or beside no string. A delay and padding of zero stated
+/// on purpose are the same bytes, and no case for this.
+pub fn dropped_delay(xing: &[u8], lines: &[Uncarried]) -> Vec<Uncarried> {
+  let xing = Xing::read(xing).expect("a Xing frame");
+  let none = (xing.delay, xing.padding) == (0, 0);
+  let known = [&b"LAME"[..], b"Lavf", b"Lavc"]
     .iter()
-    .filter(|line| !is_count(line))
-    .copied()
-    .collect()
+    .any(|name| xing.encoder.starts_with(name));
+  let undecoded = lines
+    .iter()
+    .any(|line| matches!(line, Uncarried::ShortStream { .. } | Uncarried::FreeFormat));
+  let mut dropped = Vec::new();
+  if none && known && !undecoded {
+    dropped.push(Uncarried::DecoderDelayTrimmed {
+      reader: Reader::Ffmpeg,
+    });
+  }
+  if none || xing.encoder[0] == 0 {
+    dropped.push(Uncarried::DecoderDelayTrimmed {
+      reader: Reader::Mpg123,
+    });
+  }
+  dropped
 }
 
 /// The stream a writer makes of `frames`, as a file would hold it: the

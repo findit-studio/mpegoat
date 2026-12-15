@@ -199,7 +199,9 @@ pub enum LameRefusal {
 /// own 529 samples from the start of the audio, as it does for every
 /// file its own muxer writes. Beside any other string, and beside none,
 /// it drops nothing. mpg123 and LAME's decoder drop those 529 samples of
-/// any stream with a Xing frame, whatever the frame names.
+/// any stream with a Xing frame, whatever the frame names. A finished
+/// stream's report names FFmpeg and mpg123 where they do so unasked
+/// ([`Uncarried::DecoderDelayTrimmed`](crate::Uncarried::DecoderDelayTrimmed)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Encoder([u8; 9]);
 

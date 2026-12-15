@@ -18,11 +18,12 @@ use std::num::NonZeroU8;
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Refusal,
-  Id3v2Version, Layer, Options, Picture, PictureType, Place, Sink, TextFrame, Uncarried, Version,
+  Id3v2Version, Layer, Options, Picture, PictureType, Place, Reader, Sink, TextFrame, Uncarried,
+  Version,
 };
 use serde_json::Value;
 use support::{
-  ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, SOURCES, Source, Xing, beside_count, crc16,
+  ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, SOURCES, Source, Xing, beside_delay, crc16,
   header, silent, write,
 };
 
@@ -68,7 +69,7 @@ fn rewrite_reported(reference: &Parsed<'_>, options: &Options<'_>) -> (Vec<u8>, 
   let (stream, finished) = write(options, reference.audio().iter().copied(), |writer| {
     writer.set_gapless(gapless)
   });
-  (stream, beside_count(&finished))
+  (stream, beside_delay(&finished))
 }
 
 /// **F1 — FFmpeg's demuxer reads back the frames, the duration and the
@@ -785,7 +786,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       // Named by the writer, and misread by FFmpeg — and skipped by
       // mpg123 (B6).
       assert_eq!(
-        beside_count(&finished),
+        beside_delay(&finished),
         [Uncarried::Id3v2Unsynchronised, Uncarried::Id3v2Skipped],
         "{what}"
       );
@@ -798,7 +799,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     }
     // libmpg123 hands over no chapter.
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       [Uncarried::Id3v2ChaptersUnread],
       "{what}"
     );
@@ -889,7 +890,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
       writer.set_gapless(gapless)
     });
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       [Uncarried::Id3v2Skipped],
       "padding {padding}"
     );
@@ -1080,7 +1081,7 @@ fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
     });
     assert!(finished.patch().is_none());
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       [
         Uncarried::Id3v1Unread,
         Uncarried::FrameCount,
@@ -1144,7 +1145,7 @@ fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
     let (ours, finished) = write(&options, reference.frames.iter().copied(), |_| {});
     assert!(ours == theirs, "{rate} Hz: not FFmpeg's stream");
     assert_eq!(
-      beside_count(&finished),
+      beside_delay(&finished),
       [Uncarried::Id3v2, Uncarried::Id3v1]
     );
     assert_eq!(finished.frames(), reference.frames.len() as u64);
@@ -1189,7 +1190,7 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
     |_| {},
   );
   assert!(ours == frames.concat());
-  assert!(beside_count(&finished).is_empty());
+  assert!(beside_delay(&finished).is_empty());
   assert_eq!(finished.samples(), 200 * 384);
   let path = corpus.put("ours.mp1", &ours);
   let probed = corpus.probe(&["-count_packets", "-show_streams"], &path);
@@ -1213,11 +1214,12 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
 /// and padding as not heeded ([`Uncarried::GaplessUnheeded`]).
 ///
 /// And a string it knows is acted on alone: beside one, with no delay
-/// stated, FFmpeg drops the decoder's own 529 samples from the start;
-/// beside none it drops nothing. A delay and padding of zero stated on
-/// purpose is the same file as none stated, and FFmpeg decodes it the
-/// same; beside a string FFmpeg does not heed, the report names it, as
-/// it names any delay stated there.
+/// stated, FFmpeg drops the decoder's own 529 samples from the start, and
+/// the report names it ([`Uncarried::DecoderDelayTrimmed`]); beside none
+/// it drops nothing. A delay and padding of zero stated on purpose is the
+/// same file as none stated, and FFmpeg decodes it the same, as stated;
+/// beside a string FFmpeg does not heed, the report names it, as it names
+/// any delay stated there.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
@@ -1232,7 +1234,7 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
     let coded = reference.audio().len() as u64 * header.samples() as u64;
     // The samples FFmpeg decodes of the frames under `encoder` and
     // `gapless` — stated, or not — per channel, and what the writer
-    // reported.
+    // reported of FFmpeg, but the count it drops over a pipe.
     let heard = |encoder: Encoder, gapless: Option<Gapless>| {
       let options = like(source, &xing).with_encoder(encoder);
       let (stream, finished) = write(&options, reference.audio().iter().copied(), |writer| {
@@ -1242,10 +1244,17 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
       });
       let ours = corpus.put("ours.mp3", &stream);
       let decoded = corpus.decode(&ours).len() as u64;
-      (
-        decoded / (source.channels as u64 * 2),
-        beside_count(&finished),
-      )
+      let mut report = finished.report().uncarried().to_vec();
+      report.retain(|line| {
+        !matches!(
+          line,
+          Uncarried::FrameCountUnheeded { .. }
+            | Uncarried::DecoderDelayTrimmed {
+              reader: Reader::Mpg123
+            }
+        )
+      });
+      (decoded / (source.channels as u64 * 2), report)
     };
 
     for name in [&b"LAME3.100"[..], b"Lavf", b"Lavf lame", b"Lavc62.11"] {
@@ -1254,12 +1263,15 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
       let (samples, report) = heard(encoder, Some(stated));
       assert_eq!(samples, source.samples, "{what}");
       assert!(report.is_empty(), "{what}: {report:?}");
-      // Nothing stated, or zeros, and trimmed by the decoder's delay all
-      // the same.
-      for gapless in [None, Some(Gapless::NONE)] {
+      // Zeros stated, or nothing, and trimmed by the decoder's delay all
+      // the same: named of nothing stated.
+      let dropped = Uncarried::DecoderDelayTrimmed {
+        reader: Reader::Ffmpeg,
+      };
+      for (gapless, named) in [(Some(Gapless::NONE), vec![]), (None, vec![dropped])] {
         let (samples, report) = heard(encoder, gapless);
         assert_eq!(samples, coded - Gapless::DECODER_DELAY as u64, "{what}");
-        assert!(report.is_empty(), "{what}, {gapless:?}: {report:?}");
+        assert_eq!(report, named, "{what}, {gapless:?}");
       }
     }
     for name in [&b""[..], b"mpegoat", b"lame3.100", b"Lav"] {

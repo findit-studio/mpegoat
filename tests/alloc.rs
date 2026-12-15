@@ -313,8 +313,9 @@ fn m1_the_writer_allocates_nothing() {
           // Nothing to report but a sink that cannot seek, the version
           // 2.3 tag that unsynchronisation changed, and what a reader is
           // known to drop of every such stream: the chapters, to mpg123,
-          // the ID3v1 tag beside ID3v2 text, to FFmpeg, and the count of
-          // frames, to FFmpeg over a pipe.
+          // the ID3v1 tag beside ID3v2 text, to FFmpeg, the count of
+          // frames, to FFmpeg over a pipe, and the decoder's delay, which
+          // mpg123 drops of a stream that states none.
           let misread = matches!(version, Id3v2Version::V3) && unsynchronisation;
           let dropped = |line: &Uncarried| {
             matches!(
@@ -322,6 +323,7 @@ fn m1_the_writer_allocates_nothing() {
               Uncarried::Id3v2ChaptersUnread
                 | Uncarried::Id3v1Unread
                 | Uncarried::FrameCountUnheeded { by_path: false, .. }
+                | Uncarried::DecoderDelayTrimmed { .. }
             )
           };
           let report = finished.report().uncarried();

@@ -6,10 +6,13 @@ mod support;
 
 use mpegoat::{
   ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head, HeaderRefusal,
-  Id3v1, Id3v2, Layer, Options, Picture, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
+  Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Sink, TextFrame, Uncarried, Version,
+  Writer,
 };
 use proptest::prelude::*;
-use support::{Parsed, TaggedEnd, crc16, filled, header, probe_report, silent, write};
+use support::{
+  Parsed, TaggedEnd, beside_delay, crc16, filled, header, probe_report, silent, write,
+};
 
 /// **W1 — a stream is the head, the reserved frame, the frames and the
 /// tail, in that order; and the patch is the reserved frame's bytes, at
@@ -83,7 +86,8 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
   let finished = writer.finish();
   // All carried, but the ID3v1 title, which FFmpeg reads none of beside
   // the ID3v2 one, and the count of frames, which FFmpeg drops over a
-  // pipe: the Xing frame's 417 bytes and 25 frames' more.
+  // pipe: the Xing frame's 417 bytes and 25 frames' more; and, no delay
+  // stated, the decoder's, which mpg123 drops.
   assert_eq!(
     finished.report().uncarried(),
     [
@@ -91,6 +95,9 @@ fn w1_a_stream_is_the_head_the_frames_and_the_tail() {
       Uncarried::FrameCountUnheeded {
         bytes: 26 * 417,
         by_path: false
+      },
+      Uncarried::DecoderDelayTrimmed {
+        reader: Reader::Mpg123
       }
     ]
   );
@@ -340,8 +347,10 @@ fn ffmpeg_toc(xing_len: usize, frames: &[Vec<u8>]) -> [u8; 100] {
 /// a Xing frame, written as the file `stream`: past the stream, or of a
 /// padding below the decoder's delay; the count, which FFmpeg drops over
 /// a pipe; how FFmpeg's probe takes the file
-/// ([`probe_report`]); and where FFmpeg opens the stream ([`opening`]);
-/// and the delay and padding the Xing frame holds.
+/// ([`probe_report`]); where FFmpeg opens the stream ([`opening`]); and,
+/// of a delay and padding written as none beside a string every reader
+/// knows, the decoder's own that each reader of the stream drops; and the
+/// delay and padding the Xing frame holds.
 fn finish_report(
   gapless: Gapless,
   frames: &[Vec<u8>],
@@ -349,7 +358,8 @@ fn finish_report(
   stream: &[u8],
 ) -> (Vec<Uncarried>, Gapless) {
   let (delay, padding) = (gapless.delay(), gapless.padding());
-  let (mut report, written) = if delay as u64 + padding as u64 > samples {
+  let past = delay as u64 + padding as u64 > samples;
+  let (mut report, written) = if past {
     let past = Uncarried::GaplessPastStream {
       delay,
       padding,
@@ -371,7 +381,18 @@ fn finish_report(
     by_path: false,
   });
   report.extend(probe_report(stream));
-  report.extend(opening(frames));
+  let opening = opening(frames);
+  report.extend(opening);
+  if past {
+    if !matches!(opening, Some(Uncarried::ShortStream { .. })) {
+      report.push(Uncarried::DecoderDelayTrimmed {
+        reader: Reader::Ffmpeg,
+      });
+    }
+    report.push(Uncarried::DecoderDelayTrimmed {
+      reader: Reader::Mpg123,
+    });
+  }
   (report, written)
 }
 
@@ -776,7 +797,13 @@ fn w6_a_refused_first_frame_opens_nothing() {
 /// Stated beside any other string — or beside none, which is the
 /// options' default — they are in the file all the same, and `finish`
 /// says those readers will not heed them; stated beside one of the
-/// three, or not stated, there is nothing to say.
+/// three, there is nothing to say.
+///
+/// And where the Xing frame gives a reader no delay and padding, it names
+/// each reader that drops the decoder's own 529 samples all the same (B25
+/// holds both to it): none stated, FFmpeg beside one of the three strings,
+/// and mpg123 beside any or none; stated beside no string, mpg123, which
+/// takes them beside any other. With no Xing frame, neither.
 ///
 /// Whatever is stated is reported as stated: a padding with no delay,
 /// as `from_skip_samples` makes of a first packet that skips no more
@@ -829,10 +856,16 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
     );
     report[1..].to_vec()
   };
+  let dropped = |reader| Uncarried::DecoderDelayTrimmed { reader };
 
   // The default: no encoder named.
   let report = finish(&Options::new(Layer::III), Some(gapless));
-  assert_eq!(report, [unheeded]);
+  assert_eq!(report, [unheeded, dropped(Reader::Mpg123)]);
+  assert_eq!(
+    dropped(Reader::Mpg123).to_string(),
+    "the first 529 samples, to mpg123: it drops them as the decoder's own delay, as the Xing \
+     frame gives it no delay and padding to trim by"
+  );
   assert_eq!(
     unheeded.to_string(),
     "the encoder delay of 576 samples and padding of 1000, to FFmpeg and symphonia: written, \
@@ -871,18 +904,19 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
       if heeded {
         assert!(report.is_empty(), "{what}: {report:?}");
       } else {
-        assert_eq!(
-          report,
-          [Uncarried::GaplessUnheeded {
-            delay: gapless.delay(),
-            padding: gapless.padding()
-          }],
-          "{what}"
-        );
+        let mut named = vec![Uncarried::GaplessUnheeded {
+          delay: gapless.delay(),
+          padding: gapless.padding(),
+        }];
+        named.extend(name.is_empty().then_some(dropped(Reader::Mpg123)));
+        assert_eq!(report, named, "{what}");
       }
     }
-    // Nothing stated: nothing a reader could fail to heed.
-    assert!(finish(&options, None).is_empty(), "{name:?}");
+    // Nothing stated: nothing a reader could fail to heed, and the
+    // decoder's own delay dropped.
+    let mut named = Vec::from_iter(heeded.then_some(dropped(Reader::Ffmpeg)));
+    named.push(dropped(Reader::Mpg123));
+    assert_eq!(finish(&options, None), named, "{name:?}");
   }
   assert!(Encoder::LAVF.is_heeded() && Encoder::LAVF_LAME.is_heeded());
   assert!(!Encoder::NONE.is_heeded());
@@ -1390,6 +1424,15 @@ fn w12_a_free_format_stream_is_taken_whole() {
     bytes: stream.len() as u32,
     by_path: false,
   };
+  // No delay stated, and mpg123 drops the decoder's; FFmpeg decodes none
+  // of the stream, whoever is named.
+  let delayed = Uncarried::DecoderDelayTrimmed {
+    reader: Reader::Mpg123,
+  };
+  let named = Options::new(Layer::III).with_encoder(Encoder::LAVF);
+  let (_, finished) = write(&named, frames.iter().map(Vec::as_slice), |_| {});
+  assert_eq!(finished.report().uncarried().last(), Some(&delayed));
+  assert_eq!(finished.report().uncarried().len(), 5);
   for frames in [&frames, &padded_first] {
     let (stream, finished) = write(
       &Options::new(Layer::III),
@@ -1402,7 +1445,8 @@ fn w12_a_free_format_stream_is_taken_whole() {
         Uncarried::FreeFormat,
         count(&stream),
         Uncarried::LowProbeScore { chained: 0 },
-        Uncarried::ShortStream { frames: 12 }
+        Uncarried::ShortStream { frames: 12 },
+        delayed
       ]
     );
     let parsed = Parsed::read(&stream);
@@ -1526,7 +1570,13 @@ fn w12_a_free_format_stream_is_taken_whole() {
     );
     assert_eq!(
       finished.report().uncarried(),
-      [Uncarried::FreeFormat, count(&stream), unprobed, short(4)]
+      [
+        Uncarried::FreeFormat,
+        count(&stream),
+        unprobed,
+        short(4),
+        delayed
+      ]
     );
     assert_eq!(Parsed::read(&stream).frames[0].len(), unpadded);
   }
@@ -1757,28 +1807,9 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
   let plain = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
   let flipped =
     |header: FrameHeader, bits: u32| FrameHeader::from_bits(header.bits() ^ bits).unwrap();
-  // The report, but for the count, which FFmpeg drops over a pipe, of
-  // every stream with a Xing frame: held to that here, and set aside.
   let report = |options: &Options<'_>, frames: &[Vec<u8>]| {
     let (_, finished) = write(options, frames.iter().map(Vec::as_slice), |_| {});
-    let lines = finished.report().uncarried();
-    let is_count = |line: &&Uncarried| matches!(line, Uncarried::FrameCountUnheeded { .. });
-    let count = finished.patch().map(|patch| {
-      let audio: usize = frames.iter().map(Vec::len).sum();
-      Uncarried::FrameCountUnheeded {
-        bytes: (patch.bytes().len() + audio) as u32,
-        by_path: false,
-      }
-    });
-    assert_eq!(
-      lines.iter().filter(is_count).copied().collect::<Vec<_>>(),
-      Vec::from_iter(count)
-    );
-    lines
-      .iter()
-      .filter(|line| !is_count(line))
-      .copied()
-      .collect::<Vec<_>>()
+    beside_delay(&finished)
   };
   let seekable = Options::new(Layer::III);
 
