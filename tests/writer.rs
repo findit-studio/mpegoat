@@ -1842,13 +1842,16 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
 /// where its probe chains seven frames from where the audio starts, the
 /// Xing frame among them: each at the last's length on, the seventh's
 /// header within the 1 MiB the probe reads (`mp3_read_probe`, B22 holds
-/// FFmpeg to it). Of every version and layer, one to ten frames, into a sink that seeks and one that does not, with and without
-/// either tag, the report names the frames chained where they are fewer
-/// than seven, and nothing of seven or more — as a model written out here
-/// of the file's bytes, by FFmpeg's own frame lengths, says
-/// ([`probe_report`]). A tag that puts the seventh frame's header past the probe's 1 MiB is reported, a byte
-/// shorter not; a tag within 16 bytes of 1 MiB, which the probe does not
-/// skip, chains none; a tag of 1 MiB, which it scores 48 by, is not.
+/// FFmpeg to it). Of every version and layer, one to ten frames, into a
+/// sink that seeks and one that does not, with and without either tag, the
+/// report names the frames chained where they are fewer than seven, and
+/// nothing of seven or more — as a model written out here of the file's
+/// bytes, by FFmpeg's own frame lengths, says ([`probe_report`]). A tag
+/// that puts the seventh frame's header past the probe's 1 MiB is
+/// reported, a byte shorter not — of frames of the Xing frame's length, and
+/// of shorter ones, which it is longer than; a tag within 16 bytes of
+/// 1 MiB, which the probe does not skip, chains none; a tag of 1 MiB, which
+/// it scores 48 by, is not.
 #[test]
 fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
   let unsure = |finished: &mpegoat::Finished| {
@@ -1917,52 +1920,58 @@ fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
     }
   }
 
-  // The 1 MiB the probe reads, of ten frames of 417 bytes: the seventh's
-  // header starts 2502 bytes after the tag, and is read where its four
-  // bytes end within the 1 MiB.
+  // The 1 MiB the probe reads, of ten frames: the seventh's header is read
+  // where its four bytes end within the 1 MiB. It starts six frames after
+  // the tag, the Xing frame among them: of 417 bytes each, and of 104
+  // behind a Xing frame of more.
   if cfg!(miri) {
     return;
   }
-  let frames = vec![
-    silent(header(
-      Version::Mpeg1,
-      Layer::III,
-      9,
-      0,
-      false,
-      ChannelMode::Stereo
-    ));
-    10
-  ];
   const MIB: u64 = 1 << 20;
-  for sink in [Sink::Seekable, Sink::Unseekable] {
-    let sized = |len: u64| {
+  for (bit_rate, mode, long) in [
+    (9, ChannelMode::Stereo, false),
+    (1, ChannelMode::Mono, true),
+  ] {
+    let frame = silent(header(Version::Mpeg1, Layer::III, bit_rate, 0, false, mode));
+    let frames = vec![frame; 10];
+    for sink in [Sink::Seekable, Sink::Unseekable] {
       let options = Options::new(Layer::III).with_sink(sink);
-      let base = Writer::open(&options.with_id3v2(Id3v2::new().with_text(&text).with_padding(0)))
-        .unwrap()
-        .1
-        .len();
-      let padding = u32::try_from(len - base).unwrap();
-      let tag = Id3v2::new().with_text(&text).with_padding(padding);
-      let (_, head) = Writer::open(&options.with_id3v2(tag)).unwrap();
-      assert_eq!(head.len(), len);
-      options.with_id3v2(tag)
-    };
-    let seventh = 6 * 417;
-    for (len, chained) in [
-      (MIB - 4 - seventh - 1, None),
-      (MIB - 4 - seventh, Some(6)),
-      (MIB - 17, Some(1)),
-      (MIB - 16, Some(0)),
-      (MIB - 1, Some(0)),
-      (MIB, None),
-    ] {
-      check(
-        &sized(len),
-        &frames,
-        chained,
-        &format!("a tag of {len} bytes, {sink:?}"),
+      let sized = |len: u64| {
+        let base = Writer::open(&options.with_id3v2(Id3v2::new().with_text(&text).with_padding(0)))
+          .unwrap()
+          .1
+          .len();
+        let padding = u32::try_from(len - base).unwrap();
+        let tag = Id3v2::new().with_text(&text).with_padding(padding);
+        let (_, head) = Writer::open(&options.with_id3v2(tag)).unwrap();
+        assert_eq!(head.len(), len);
+        options.with_id3v2(tag)
+      };
+      let (_, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      let first = finished
+        .patch()
+        .map_or(frames[0].len(), |patch| patch.bytes().len());
+      assert_eq!(
+        first > frames[0].len(),
+        long && sink == Sink::Seekable,
+        "{first}"
       );
+      let seventh = (first + 5 * frames[0].len()) as u64;
+      for (len, chained) in [
+        (MIB - 4 - seventh - 1, None),
+        (MIB - 4 - seventh, Some(6)),
+        (MIB - 17, Some(1)),
+        (MIB - 16, Some(0)),
+        (MIB - 1, Some(0)),
+        (MIB, None),
+      ] {
+        check(
+          &sized(len),
+          &frames,
+          chained,
+          &format!("a tag of {len} bytes, {bit_rate}, {sink:?}"),
+        );
+      }
     }
   }
 }
