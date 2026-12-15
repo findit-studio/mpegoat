@@ -893,3 +893,86 @@ fn a7_a_stream_past_four_gibibytes_is_patched_where_it_lies() {
     assert!(low.iter().all(|&byte| byte == 0), "a file: its first bytes");
   }
 }
+
+/// **A8 — the stream is the [`Finished::len`] bytes from where the sink
+/// stood at open, and the sink is handed back standing at its end; what the
+/// sink held past it stays.** A sink that held two older recordings is
+/// written a shorter stream, from its start and from its middle: what lay
+/// before the stream and what lay past its end are as they were, and cut
+/// where the stream ends the sink holds the stream and nothing after it,
+/// byte for byte as over an empty one. So with an ID3v1 tag at the end and
+/// without, with a Xing frame and over a sink only written to; for a sink in
+/// memory, and for a file opened to be updated, which a caller cuts
+/// (`File::set_len`) at that end.
+#[test]
+fn a8_a_stream_ends_where_the_account_says_and_the_caller_cuts_there() {
+  let text = [TextFrame::new(FrameId::TIT2, "A8")];
+  let plain = Options::new(Layer::III);
+  let tagged = plain
+    .with_id3v2(Id3v2::new().with_text(&text))
+    .with_id3v1(Id3v1::new().with_title("A8"));
+  let frames = frames(Layer::III, 8);
+  // Two recordings of 21 frames, one after the other.
+  let older = [
+    self::frames(Layer::III, 21).concat(),
+    self::frames(Layer::III, 21).concat(),
+  ]
+  .concat();
+
+  for (what, options) in [("plain", plain), ("tagged", tagged)] {
+    for from in [0, 1000] {
+      for seeks in [true, false] {
+        let what = format!("{what}, from {from}, seeks {seeks}");
+        let made = match seeks {
+          true => options,
+          false => options.with_sink(Sink::Unseekable),
+        };
+        let (stream, _) = write(&made, frames.iter().map(Vec::as_slice), |_| {});
+        assert!(from + stream.len() < older.len(), "{what}: a longer sink");
+
+        let mut sink = Cursor::new(older.clone());
+        sink.seek(SeekFrom::Start(from as u64)).unwrap();
+        let mut writer = match seeks {
+          true => SinkWriter::open(sink, &options),
+          false => SinkWriter::open_unseekable(sink, &options),
+        }
+        .expect("opened");
+        for frame in &frames {
+          writer.write_frame(frame).expect("a frame");
+        }
+        let (sink, finished) = writer.finish().expect("finished");
+        assert_eq!(finished.len(), stream.len() as u64, "{what}");
+        let end = from + stream.len();
+        assert_eq!(sink.position(), end as u64, "{what}: where it stands");
+        let mut held = sink.into_inner();
+        assert_eq!(held.len(), older.len(), "{what}: nothing is cut");
+        assert!(held[..from] == older[..from], "{what}: what lay before");
+        assert!(held[from..end] == stream[..], "{what}: the stream");
+        assert!(held[end..] == older[end..], "{what}: what lay past it");
+        held.truncate(from + finished.len() as usize);
+        assert!(held[from..] == stream[..], "{what}: cut");
+      }
+    }
+  }
+
+  // A file opened to be updated, and cut where it stands.
+  #[cfg(not(miri))]
+  {
+    let (stream, _) = write(&tagged, frames.iter().map(Vec::as_slice), |_| {});
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
+    let path = dir.path().join("updated.mp3");
+    std::fs::write(&path, &older).expect("the older recordings");
+    let file = std::fs::OpenOptions::new()
+      .write(true)
+      .open(&path)
+      .expect("a file opened to be updated");
+    let mut writer = SinkWriter::open(file, &tagged).expect("opened");
+    for frame in &frames {
+      writer.write_frame(frame).expect("a frame");
+    }
+    let (file, finished) = writer.finish().expect("finished");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), older.len() as u64);
+    file.set_len(finished.len()).expect("cut");
+    assert!(std::fs::read(&path).expect("read") == stream, "a file, cut");
+  }
+}

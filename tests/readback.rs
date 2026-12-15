@@ -4838,3 +4838,55 @@ fn b23_an_end_read_as_an_id3v1_tag_is_reported() {
     });
   }
 }
+
+/// **B24 — of a sink that held something longer, readers read on past the
+/// stream; cut where the account says the stream ends, they read the stream
+/// alone.** A file holds a recording of 42 frames and is opened to be
+/// updated, not emptied; eight frames are written over its start. `finish`
+/// delivers the stream, its account is the one of an empty file's, and
+/// [`Finished::len`](mpegoat::Finished::len) is where the file handed back
+/// stands. Left as it is, FFmpeg and libmpg123 decode the eight frames and
+/// what of the older recording lies whole past them; cut there
+/// (`File::set_len`), both decode what they do of the stream written to an
+/// empty file.
+#[cfg(feature = "std")]
+#[test]
+#[ignore = "requires avformat-tags, mpg123-tags and the ffmpeg CLI"]
+fn b24_a_longer_sink_is_the_callers_to_cut() {
+  use mpegoat::io::SinkWriter;
+  use std::io::Seek;
+
+  let corpus = Corpus::new();
+  let frames = lame_frames(&corpus);
+  let options = Options::new(Layer::III);
+  let take = |count: usize| frames.iter().cycle().take(count).map(Vec::as_slice);
+  let (older, _) = write(&options, take(42), |_| {});
+  let (expected, model) = write(&options, take(8), |_| {});
+  let empty = corpus.put("empty.mp3", &expected);
+
+  let path = corpus.put("updated.mp3", &older);
+  let file = std::fs::OpenOptions::new()
+    .write(true)
+    .open(&path)
+    .expect("a file opened to be updated");
+  let mut writer = SinkWriter::open(file, &options).expect("opened");
+  for frame in take(8) {
+    writer.write_frame(frame).expect("a frame");
+  }
+  let (mut file, finished) = writer.finish().expect("finished");
+  assert_eq!(finished.len(), expected.len() as u64);
+  assert_eq!(finished.report(), model.report());
+  assert_eq!(file.stream_position().expect("a place"), finished.len());
+
+  let read = |path: &Path| {
+    let decoded = corpus.mpg123_frames(path);
+    let read = corpus.avformat_read(&[path.to_path_buf()], false).remove(0);
+    (read.frames.len(), decoded.len())
+  };
+  assert_eq!(read(&empty), (8, 8));
+  let (ffmpeg, mpg123) = read(&path);
+  assert!(ffmpeg > 30 && mpg123 > 30, "{ffmpeg} and {mpg123} frames");
+  file.set_len(finished.len()).expect("cut");
+  assert!(std::fs::read(&path).expect("read") == expected);
+  assert_eq!(read(&path), (8, 8));
+}

@@ -13,8 +13,15 @@
 //!
 //! # The end of a stream
 //!
-//! A stream is written from wherever the sink stands at open. Over a sink
-//! that seeks, a stream of a Xing frame reserved ends so:
+//! A stream is written from wherever the sink stands at open, and is the
+//! [`Finished::len`] bytes from there: `finish` hands the sink back
+//! standing at its end. **What a sink held past that end stays there**, and
+//! a file of it is the stream and an older recording's audio, which readers
+//! read on into. Nothing here cuts a sink: the caller opens an empty one
+//! (`File::create`), cuts it there (`File::set_len`), or hands on that many
+//! bytes of it.
+//!
+//! Over a sink that seeks, a stream of a Xing frame reserved ends so:
 //!
 //! 1. `finish` asks where the sink stands: where the frames end, or it
 //!    writes nothing ([`SinkFault::is_moved`]);
@@ -27,11 +34,11 @@
 //! Of a stream that owes no patch, it writes the tail where the sink stands
 //! and flushes.
 //!
-//! **A file opened to append is an error.** It seeks wherever it is sent and
-//! writes at its end, so the patch lands after the frames, the second
-//! question finds it there, and the stream is not delivered. Open such a
-//! sink with [`SinkWriter::open_unseekable`]: it is written to, and never
-//! back.
+//! **A file opened to append is an error where a patch is owed.** It seeks
+//! wherever it is sent and writes at its end, so the patch lands after the
+//! frames, the second question finds it there, and the stream is not
+//! delivered. Open such a sink with [`SinkWriter::open_unseekable`]: it is
+//! written to, and never back.
 //!
 //! # A fault
 //!
@@ -270,11 +277,19 @@ impl<W: Write + Seek> SinkWriter<W> {
   /// stream's bytes then land where it sent them.
   ///
   /// The sink must write where it was sent. A file opened to append
-  /// (`OpenOptions::append`) does not, and cannot be finished: open it with
+  /// (`OpenOptions::append`) does not, and a stream that owes a patch
+  /// cannot be finished over it: open it with
   /// [`open_unseekable`](Self::open_unseekable).
   ///
   /// The options are judged whole first, and a refusal writes nothing
   /// ([`SinkOpenError::Refused`]). `sink` is dropped with a refusal or a
+  /// **The stream is the [`Finished::len`] bytes from here, and what the
+  /// sink held past them stays.** A sink that held something longer — a
+  /// file opened to be updated, not emptied — is the caller's to cut where
+  /// the stream ends (`File::set_len`), which is where
+  /// [`finish`](Self::finish) leaves it standing, or to hand on no further
+  /// than that: a reader of the whole reads on into what is left.
+  ///
   /// fault.
   pub fn open(mut sink: W, options: &Options<'_>) -> Result<Self, SinkOpenError> {
     // Judged before the sink is so much as asked where it stands.
@@ -374,7 +389,8 @@ impl<W: Write> SinkWriter<W> {
 
   /// Ends the stream: patches the Xing frame where there is one, writes
   /// the tail, flushes, and hands the sink back with the account of the
-  /// stream ([`self`](crate::io#the-end-of-a-stream)).
+  /// stream ([`self`](crate::io#the-end-of-a-stream)): standing at the
+  /// stream's end, [`Finished::len`] bytes on from where it stood at open.
   ///
   /// Any error means the stream is not delivered ([`FinishError`]).
   // The error is as large as what `Ok` hands back, and for the same
