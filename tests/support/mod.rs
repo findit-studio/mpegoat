@@ -193,8 +193,10 @@ impl TaggedEnd {
   /// The streams the laws W16 and B23 are held of: `TAG` in the last
   /// frame at the 128 bytes' first, a byte before and after it, in an
   /// earlier frame, in an earlier frame the 128 bytes open in; beside
-  /// either tag; of layers I and II; into a sink that cannot seek; and in
-  /// the Xing frame, as the encoder string, before 79 bytes of frames.
+  /// either tag; of layers I and II; into a sink that cannot seek; in the
+  /// Xing frame, as the encoder string, before 79 bytes of frames; and in
+  /// none of two and of five frames of 24 bytes after an ID3v2 tag, which
+  /// the 128 bytes open before and in.
   /// Seven long frames each, which FFmpeg is sure of; two under Miri,
   /// where no reader is run and every byte of them is slow.
   pub fn all() -> Vec<Self> {
@@ -258,6 +260,15 @@ impl TaggedEnd {
       frames[LONG - 1] = write(frame, at);
       frames
     };
+    let after_tag = |name, count| {
+      let mut frame = vec![0u8; 24];
+      frame[..4].copy_from_slice(&[0xFF, 0xF3, 0x14, 0xC0]);
+      Self {
+        id3v2: true,
+        sink: Sink::Unseekable,
+        ..of(name, vec![frame; count])
+      }
+    };
     // The last two of 27 bytes, so the 128 open four bytes into the
     // fifth, after its header.
     let mut padded = nine(4, 4);
@@ -302,6 +313,8 @@ impl TaggedEnd {
         encoder: b"TAG enc",
         ..of("TAG in the Xing frame, not there", vec![small(false); 3])
       },
+      after_tag("no TAG, two short frames after an ID3v2 tag", 2),
+      after_tag("no TAG, five short frames after an ID3v2 tag", 5),
     ]
   }
 

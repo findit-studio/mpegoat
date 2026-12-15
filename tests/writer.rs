@@ -1961,9 +1961,9 @@ fn w15_a_file_ffmpegs_probe_is_unsure_of_is_reported() {
 /// and into a sink that cannot seek; not a byte off, nor a letter, not in
 /// an earlier frame, and not before a tag the options state. Held against
 /// the stream's own bytes, of streams of one to twelve small frames, `TAG`
-/// at each place of the last 200 bytes a frame holds it. And a stream of
-/// fewer than 128 bytes of frames after an ID3v2 tag, with no Xing frame,
-/// is named whatever its bytes are: they open in the tag.
+/// at each place of the last 200 bytes a frame holds it; and of one to
+/// five of 24 bytes after an ID3v2 tag, with no Xing frame, where the 128
+/// open in the tag or the stream has fewer, which is not named.
 ///
 /// Under Miri, of one frame and five, `TAG` only where the 128 open — of
 /// the one, where its header ends — and a byte to either side.
@@ -2019,16 +2019,13 @@ fn w16_an_end_read_as_an_id3v1_tag_is_reported() {
   for &count in counts {
     let frames: Vec<Vec<u8>> = (0..count).map(|index| small(index + 4 >= count)).collect();
     let total: usize = frames.iter().map(Vec::len).sum();
-    for (options, after_tag) in [
-      (Options::new(Layer::III), false),
-      (Options::new(Layer::III).with_sink(Sink::Unseekable), false),
-      (Options::new(Layer::III).with_id3v2(tagged), false),
-      (
-        Options::new(Layer::III)
-          .with_sink(Sink::Unseekable)
-          .with_id3v2(tagged),
-        total < 128,
-      ),
+    for options in [
+      Options::new(Layer::III),
+      Options::new(Layer::III).with_sink(Sink::Unseekable),
+      Options::new(Layer::III).with_id3v2(tagged),
+      Options::new(Layer::III)
+        .with_sink(Sink::Unseekable)
+        .with_id3v2(tagged),
     ] {
       let mut start = 0;
       for (index, frame) in frames.iter().enumerate() {
@@ -2042,7 +2039,7 @@ fn w16_an_end_read_as_an_id3v1_tag_is_reported() {
           let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
           let what = format!("{count} frames, TAG {to_end} bytes to the end, {options:?}");
           assert_eq!(read(&stream), to_end == 128, "{what}");
-          assert_eq!(named(&finished), to_end == 128 || after_tag, "{what}");
+          assert_eq!(named(&finished), to_end == 128, "{what}");
           if to_end != 128 {
             continue;
           }
@@ -2060,6 +2057,20 @@ fn w16_an_end_read_as_an_id3v1_tag_is_reported() {
   }
   let long = counts.iter().filter(|&&count| count > 4).count();
   assert_eq!(ends, 4 * long, "past 128 bytes, once of each option");
+  // The review's: a title, and frames of 24 bytes into a sink that cannot
+  // seek. Of fewer than 128 bytes, and of 152, the last 128 from the tag.
+  let mut short = vec![0u8; 24];
+  short[..4].copy_from_slice(&[0xFF, 0xF3, 0x14, 0xC0]);
+  let title = [TextFrame::new(FrameId::TIT2, "x")];
+  let options = Options::new(Layer::III)
+    .with_sink(Sink::Unseekable)
+    .with_id3v2(Id3v2::new().with_text(&title));
+  for count in 1..=5 {
+    let frames = vec![short.clone(); count];
+    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+    assert_eq!(stream.len(), 32 + 24 * count);
+    assert!(!read(&stream) && !named(&finished), "{count} short frames");
+  }
   // Of an ID3v2 tag and no frame, nothing.
   let (_, finished) = write(&Options::new(Layer::III).with_id3v2(tagged), [], |_| {});
   assert!(!named(&finished));

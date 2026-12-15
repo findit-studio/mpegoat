@@ -496,9 +496,8 @@ pub enum Uncarried {
   /// last frames' bytes matter, and no frame is known for the last as it
   /// is taken, so none is refused for it; a stream that states an ID3v1
   /// tag of its own ([`Options::with_id3v1`](crate::Options::with_id3v1))
-  /// is not read so. Named too, whatever it ends in, is a stream of fewer
-  /// than 128 bytes of frames after an ID3v2 tag, with no Xing frame
-  /// between them: the 128 bytes open in the ID3v2 tag.
+  /// is not read so. The ID3v2 tag's bytes are not looked at: of fewer
+  /// than 128 bytes of frames and no Xing frame, nothing is named.
   AudioReadAsId3v1,
   /// The ID3v2 tag the options held: a layer I or II stream is frames
   /// alone.

@@ -1310,16 +1310,14 @@ impl Writer {
       // No ID3v1 tag, and the file's last 128 bytes one to readers where
       // they open with `TAG`: of the frames and, where those are fewer,
       // the end of the Xing frame, as it is filled. Where they are fewer
-      // and no Xing frame is before them, the end of an ID3v2 tag, which
-      // the writer does not hold: named whatever it is.
+      // and no Xing frame is before them, a stream of fewer bytes, or
+      // bytes of the ID3v2 tag: not judged.
       let xing = patch.as_ref().map_or(&[][..], |patch| patch.bytes());
       let held = audio_len.min(ID3V1_LEN as u64) as usize;
       let audio = &end[ID3V1_LEN - held..];
-      let read = match (xing.len() + held).checked_sub(ID3V1_LEN) {
-        Some(start) => xing.iter().skip(start).chain(audio).take(3).eq(b"TAG"),
-        None => frames > 0 && head_len > 0,
-      };
-      if read {
+      if let Some(start) = (xing.len() + held).checked_sub(ID3V1_LEN)
+        && xing.iter().skip(start).chain(audio).take(3).eq(b"TAG")
+      {
         report.push(Uncarried::AudioReadAsId3v1);
       }
     }
