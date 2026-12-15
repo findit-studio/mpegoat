@@ -134,8 +134,8 @@ impl std::io::Seek for Appending<'_> {
 }
 
 /// A sink over the caller's buffer that fails every write once it has
-/// been sent back: the patch's first byte, at its place. Its error is a
-/// kind alone, which asks for no memory.
+/// been sent back: the patch's. Its error is a kind alone, which asks for
+/// no memory.
 #[cfg(feature = "std")]
 #[derive(Debug)]
 struct FailsBack<'a> {
@@ -161,52 +161,6 @@ impl std::io::Write for FailsBack<'_> {
 impl std::io::Seek for FailsBack<'_> {
   fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
     self.sent_back |= matches!(to, std::io::SeekFrom::Start(_));
-    self.inner.seek(to)
-  }
-}
-
-/// A sink over the caller's buffer that, once sent back to the patch's
-/// place, takes its first byte and `keep` bytes more, seven a write, and
-/// then fails every write; or, of `keep` past the patch, takes it whole
-/// and fails the seek back. Its error is a kind alone.
-#[cfg(feature = "std")]
-#[derive(Debug)]
-struct Tears<'a> {
-  inner: std::io::Cursor<&'a mut [u8]>,
-  back: bool,
-  keep: usize,
-}
-
-#[cfg(feature = "std")]
-impl std::io::Write for Tears<'_> {
-  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-    if !self.back {
-      return self.inner.write(bytes);
-    }
-    if self.keep == 0 {
-      return Err(std::io::ErrorKind::Other.into());
-    }
-    let took = self
-      .inner
-      .write(&bytes[..bytes.len().min(7).min(self.keep)])?;
-    self.keep -= took;
-    Ok(took)
-  }
-
-  fn flush(&mut self) -> std::io::Result<()> {
-    Ok(())
-  }
-}
-
-#[cfg(feature = "std")]
-impl std::io::Seek for Tears<'_> {
-  fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-    if let std::io::SeekFrom::Start(_) = to {
-      if self.back {
-        return Err(std::io::ErrorKind::Other.into());
-      }
-      self.back = true;
-    }
     self.inner.seek(to)
   }
 }
@@ -261,12 +215,10 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 /// is no allocation to fail, on any path, and none that grows with the
 /// stream. The adapter over a sink (with `std`), writing the same stream
 /// into a buffer of the caller's, asks for none either — nor where
-/// `finish` fails: at the tail, of a sink a byte short; at the patch, of
-/// a sink another hand wrote a byte to before `finish`, of a sink that
-/// appends and of one whose write of the patch's first byte fails; each
-/// error handing back the sink and what the stream was — nor where a sink
-/// takes part of the patch and fails, or takes it whole and fails the
-/// seek back, whose errors hand back no account of the stream.
+/// `finish` fails: at the tail, of a sink a byte short; before the patch,
+/// of a sink another hand wrote a byte to before `finish`; at the patch, of
+/// one whose write of it fails; after it, of a sink that appends; each
+/// error handing back the sink and the account of the stream.
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
@@ -352,9 +304,10 @@ fn m1_the_writer_allocates_nothing() {
           );
           let finished = writer.finish();
           sum = fold(sum, finished.tail());
-          let patched = finished
-            .patch()
-            .map(|patch| (patch.offset(), fold(patch.offset(), patch.bytes())));
+          let patched = finished.patch().map(|patch| {
+            let bytes = patch.bytes();
+            (patch.offset(), bytes.len() as u64, fold(0, bytes))
+          });
           // Nothing to report but a sink that cannot seek, the version
           // 2.3 tag that unsynchronisation changed, and what a reader is
           // known to drop of every such stream: the chapters, to mpg123,
@@ -413,7 +366,7 @@ fn m1_the_writer_allocates_nothing() {
           assert_eq!(written, len, "{what}");
 
           // And a sink one byte short fails `finish` at the tail, and the
-          // error hands back the sink and what the stream was, by value.
+          // error hands back the sink and the account, by value.
           let (handed, asked, first) = watched(|| {
             let short = Cursor::new(&mut sink[..len as usize - 1]);
             let mut writer = match sink_kind {
@@ -428,36 +381,23 @@ fn m1_the_writer_allocates_nothing() {
             let error = writer.finish().expect_err("a byte short");
             let stage = error.fault().stage();
             let (_, cursor, finished) = error.into_parts();
-            (
-              stage,
-              cursor.position(),
-              finished.map(|finished| finished.len()),
-            )
+            (stage, cursor.position(), finished.len())
           });
           assert_eq!(
             asked, 0,
             "{what}: the adapter's fault asked for memory, first at\n{first}"
           );
-          assert_eq!(
-            handed,
-            (
-              mpegoat::io::Stage::Tail,
-              len - 1,
-              // After the patch, over a sink that seeks, the frame may be
-              // torn: no account of the stream.
-              (sink_kind == Sink::Unseekable).then_some(len)
-            ),
-            "{what}"
-          );
+          assert_eq!(handed, (mpegoat::io::Stage::Tail, len - 1, len), "{what}");
 
           // A stream that owes a patch, over a sink another hand wrote a
-          // byte to: told of before a byte more, where `finish` finds it
+          // byte to: told of before the patch, where `finish` finds it
           // standing past the frames' end. Over a sink that appends: told
-          // of at the patch's first byte, it takes the tail after the
-          // byte. And over one whose write of that byte fails.
+          // of after the patch, and written no tail. And over one whose
+          // write of the patch fails.
           if sink_kind == Sink::Seekable {
             // The frames end before the ID3v1 tag's 128 bytes.
             let end = len - 128;
+            let (at, owed, _) = patched.expect("a patch");
             let (handed, asked, first) = watched(|| {
               let meddled = Meddled {
                 inner: Cursor::new(&mut sink[..]),
@@ -471,12 +411,7 @@ fn m1_the_writer_allocates_nothing() {
               let error = writer.finish().expect_err("another hand wrote");
               let (stage, moved) = (error.fault().stage(), error.fault().is_moved());
               let (_, meddled, finished) = error.into_parts();
-              (
-                stage,
-                moved,
-                meddled.inner.position(),
-                finished.map(|finished| finished.len()),
-              )
+              (stage, moved, meddled.inner.position(), finished.len())
             });
             assert_eq!(
               asked, 0,
@@ -485,7 +420,7 @@ fn m1_the_writer_allocates_nothing() {
             );
             assert_eq!(
               handed,
-              (mpegoat::io::Stage::Patch, true, end + 1, Some(len)),
+              (mpegoat::io::Stage::BeforePatch, true, end + 1, len),
               "{what}"
             );
 
@@ -503,12 +438,7 @@ fn m1_the_writer_allocates_nothing() {
               let error = writer.finish().expect_err("the sink appends");
               let (stage, moved) = (error.fault().stage(), error.fault().is_moved());
               let (_, appending, finished) = error.into_parts();
-              (
-                stage,
-                moved,
-                appending.len as u64,
-                finished.map(|finished| finished.len()),
-              )
+              (stage, moved, appending.len as u64, finished.len())
             });
             assert_eq!(
               asked, 0,
@@ -516,7 +446,7 @@ fn m1_the_writer_allocates_nothing() {
             );
             assert_eq!(
               handed,
-              (mpegoat::io::Stage::Patch, true, len + 1, Some(len)),
+              (mpegoat::io::Stage::AfterPatch, true, end + owed, len),
               "{what}"
             );
 
@@ -534,56 +464,14 @@ fn m1_the_writer_allocates_nothing() {
               let fault = error.fault();
               let (stage, io) = (fault.stage(), fault.io_error().is_some());
               let (_, fails, finished) = error.into_parts();
-              (
-                stage,
-                io,
-                fails.inner.position(),
-                finished.map(|finished| finished.len()),
-              )
+              (stage, io, fails.inner.position(), finished.len())
             });
             assert_eq!(
               asked, 0,
               "{what}: the adapter's fault at the patch asked for memory, first at\n{first}"
             );
             // The sink stands at the patch's place, where its write failed.
-            let at = patched.map(|(at, _)| at).expect("a patch");
-            assert_eq!(
-              handed,
-              (mpegoat::io::Stage::Patch, true, at, Some(len)),
-              "{what}"
-            );
-
-            // A sink that takes part of the patch and fails — torn — and
-            // one that takes it whole and fails the seek back: neither hands
-            // back an account of the stream.
-            for (keep, torn) in [(1 + 20, true), (usize::MAX, false)] {
-              let (handed, asked, first) = watched(|| {
-                let tears = Tears {
-                  inner: Cursor::new(&mut sink[..]),
-                  back: false,
-                  keep,
-                };
-                let mut writer = SinkWriter::open(tears, &options).expect("opened");
-                for frame in &frames {
-                  writer.write_frame(frame).expect("a frame");
-                }
-                writer.set_gapless(Gapless::new(576, 1105).expect("in range"));
-                let error = writer.finish().expect_err("the sink fails");
-                let fault = error.fault();
-                let handed = (fault.stage(), fault.is_torn(), error.may_be_torn());
-                let (_, _, finished) = error.into_parts();
-                (handed, finished.is_none())
-              });
-              assert_eq!(
-                asked, 0,
-                "{what}: the adapter's torn patch asked for memory, first at\n{first}"
-              );
-              assert_eq!(
-                handed,
-                ((mpegoat::io::Stage::Patch, torn, true), true),
-                "{what}, {keep}"
-              );
-            }
+            assert_eq!(handed, (mpegoat::io::Stage::Patch, true, at, len), "{what}");
           }
         }
       }

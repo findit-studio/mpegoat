@@ -3942,13 +3942,13 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// version, one channel and two, a constant bit rate and a variable one,
 /// a CRC after each header or none, and free format in libmpg123.** Its
 /// Xing frame stays as reserved — an `Info` frame of no flag and no
-/// count, its original bit set against the first frame's — in three
-/// files: one opened to append, which takes the patch's first byte after
-/// the frames and the ID3v1 tag after it; one another handle wrote a byte
-/// to before `finish`, which writes nothing more; and one cut before
-/// `finish`, its sink taken back without it — each with an ID3v1 tag, and
-/// again behind an ID3v2 tag too, which moves the reserved frame and the
-/// frames after it by its length. Of every stream, the reserved header
+/// count, its original bit set against the first frame's — in two files:
+/// one another handle wrote a byte to before `finish`, which answers so and
+/// writes nothing more; and one cut before `finish`, its sink taken back
+/// without it — each of a stream that owes an ID3v1 tag, which neither
+/// gets, and again behind an ID3v2 tag too, which moves the reserved frame
+/// and the frames after it by its length. Of every stream, the reserved
+/// header
 /// differs from the first frame's in what FFmpeg compares (`MP3_MASK`),
 /// and the patch's is the reserved one but for the original bit: of the
 /// streams alike the Xing frame's header, the first frame's like in what
@@ -3962,14 +3962,13 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
 /// fed — stating, before it decodes, no length over a pipe, where it
 /// stands fed, and by its path a guess by the file's size (printed, not
 /// held), and the kind of bit rate it states of those frames
-/// (`mpg123_info2`'s `vbr`); and it warns of nothing it does not of the frames written
-/// whole, but of the stray byte before the ID3v1 tag. Over a pipe it
-/// fails on free format, as of the frames written whole. FFmpeg decodes
-/// the same samples as of those frames, of the file named with its
-/// extension and with none, and through its API over a pipe, sure of the
-/// format, frame by frame as of those frames by their path. Of the file
-/// that appends, both read the ID3v1 tag, and of every file behind an
-/// ID3v2 tag, its title. Seeking to about a quarter, a half and nine
+/// (`mpg123_info2`'s `vbr`); and it warns of nothing it does not of the
+/// frames written whole. Over a pipe it fails on free format, as of the
+/// frames written whole. FFmpeg decodes the same samples as of those
+/// frames, of the file named with its extension and with none, and through
+/// its API over a pipe, sure of the format, frame by frame as of those
+/// frames by their path. Of every file behind an ID3v2 tag, both read its
+/// title. Seeking to about a quarter, a half and nine
 /// tenths of the stream, by its default seek FFmpeg lands at the start of
 /// the frame the target falls in, and hands over that time exactly; by
 /// its fast one, it lands, and hands over a time, each within less than a
@@ -4132,16 +4131,9 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       })
       .collect();
 
-    // The three files the patch never reaches.
+    // The two files the patch never reaches.
     let path = |what: &str| corpus.path(&format!("{name}-{what}.mp3"));
-    let open = |what: &str, append: bool| {
-      std::fs::OpenOptions::new()
-        .write(true)
-        .append(append)
-        .create_new(true)
-        .open(path(what))
-        .expect("a file")
-    };
+    let open = |what: &str| std::fs::File::create_new(path(what)).expect("a file");
     let written = |file: std::fs::File| {
       let mut writer = SinkWriter::open(file, &options).expect("opened");
       for frame in frames {
@@ -4149,24 +4141,18 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       }
       writer
     };
-    let error = written(open("appends", true))
-      .finish()
-      .expect_err("the sink appends");
-    assert!(error.fault().is_moved(), "{name}: {error}");
-    let handed = error.finished().expect("handed back");
-    let patch = handed.patch().expect("a patch");
-    let head = patch.offset() as usize;
-    let patch = patch.bytes().to_vec();
-    let reserved = patch.len();
-    let tail = handed.tail().len();
-    let other = open("moved", false);
+    let other = open("moved");
     let mut another = other.try_clone().expect("a second handle");
     let writer = written(other);
     another.seek(SeekFrom::End(0)).unwrap();
     another.write_all(b"!").expect("one byte");
     let error = writer.finish().expect_err("the sink was written to");
     assert!(error.fault().is_moved(), "{name}: {error}");
-    drop(written(open("cut", false)));
+    let patch = error.finished().patch().expect("a patch");
+    let head = patch.offset() as usize;
+    let patch = patch.bytes().to_vec();
+    let reserved = patch.len();
+    drop(written(open("cut")));
 
     // FFmpeg takes a stream from the first two frames in a row whose
     // headers agree in all but the bit rate, the padding and the CRC's bit
@@ -4206,10 +4192,9 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         Some(start)
       })
       .collect();
-    for (what, len, tagged) in [
-      ("appends", head + reserved + audio + 1 + tail, true),
-      ("moved", head + reserved + audio + 1, false),
-      ("cut", head + reserved + audio, false),
+    for (what, len) in [
+      ("moved", head + reserved + audio + 1),
+      ("cut", head + reserved + audio),
     ] {
       let file = path(what);
       let what = format!("{name}, {what}");
@@ -4238,11 +4223,7 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
       assert_eq!(decoded.length.scanned, Some(samples), "{what}");
       assert_eq!(decoded.length.decoded, samples, "{what}");
       let tags = corpus.mpg123_tags(&file);
-      assert_eq!(
-        tags.v1.map(|tag| c_string(&tag.fields[0]).to_vec()),
-        tagged.then(|| b"B21".to_vec()),
-        "{what}"
-      );
+      assert!(tags.v1.is_none(), "{what}");
       assert_eq!(
         tags.v2.and_then(|tag| tag.fields[0].clone()),
         v2.then(|| b"B21 v2".to_vec()),
@@ -4306,32 +4287,20 @@ fn b21_a_stream_never_patched_reads_back_the_samples_written() {
         read.feed.length
       );
       // And says nothing of it it does not say of the frames written
-      // whole, but of the byte the probe left before the ID3v1 tag: of
-      // no Xing frame whose bytes are off the file's.
-      let stray = format!(
-        "Note: Illegal Audio-MPEG-Header 0xff544147 at offset {}.\n\
-         Note: Trying to resync...\n\
-         Note: Hit end of (available) data during resync.\n",
-        head + reserved + audio
-      );
-      let said = read.warnings.replace(&stray, "");
+      // whole: of no Xing frame whose bytes are off the file's.
+      let said = &read.warnings;
       assert!(!said.contains("Xing"), "{what}: {said}");
       if !free {
-        assert_eq!(said, streamed.warnings, "{what}");
+        assert_eq!(*said, streamed.warnings, "{what}");
       }
 
-      // FFmpeg: the same samples, and the tag — the ID3v2 tag's title
-      // where there is one, and the ID3v1 tag's where it is the only one.
+      // FFmpeg: the same samples, and the ID3v2 tag's title where there is
+      // one.
       let mut duration = String::from("none: free format");
       if let (Some(ffmpeg_pcm), Some(plain_read)) = (&ffmpeg_pcm, &plain_read) {
         assert!(corpus.decode(&file) == *ffmpeg_pcm, "{what}");
         let read = corpus.avformat_tags(&file);
-        let title = match (v2, tagged) {
-          (true, _) => Some(&b"B21 v2"[..]),
-          (false, true) => Some(&b"B21"[..]),
-          (false, false) => None,
-        };
-        assert_eq!(read.get("title"), title, "{what}");
+        assert_eq!(read.get("title"), v2.then_some(&b"B21 v2"[..]), "{what}");
         let probed = corpus.probe(&["-show_entries", "format=duration"], &file);
         duration = format!(
           "{} s",

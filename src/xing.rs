@@ -923,9 +923,9 @@ impl XingFrame {
   /// the side information among them; and its header's original bit set
   /// against `first`'s.
   ///
-  /// It is what a stream never patched holds — one finished over a sink
-  /// that appends or was moved, or cut before `finish` — and both readers
-  /// decode none of it, on every path they read a file by:
+  /// It is what a stream never patched holds — one cut before `finish`,
+  /// or whose sink was moved before it — and both readers decode none of
+  /// it, on every path they read a file by:
   ///
   /// - libmpg123 takes any `Info` frame of layer III for a tag frame
   ///   (`check_lame_tag`, `src/libmpg123/parse.c` 618 in mpg123 1.34.1),

@@ -40,8 +40,8 @@
 //! the bytes reserved, every one, the header among them. A stream of no
 //! frame reserves nothing, and is owed no patch.
 //!
-//! A stream the patch never reaches — finished over a sink that appends
-//! or was moved, or cut before `finish` — holds the frame as reserved.
+//! A stream the patch never reaches — cut before `finish`, or whose sink
+//! was moved before it — holds the frame as reserved.
 //! libmpg123 skips it as a tag frame, and FFmpeg as junk before the first
 //! two frames alike, which its original bit keeps it from being one of —
 //! the original and copyright bits being the only ones FFmpeg compares
