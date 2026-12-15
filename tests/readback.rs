@@ -4985,7 +4985,7 @@ fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
             for (how, read) in [("path", &read.path), ("feed", &read.feed)] {
               assert_eq!(read.frames.len(), frames.len(), "{what}, {how}");
               let (_, states) = KINDS[usize::try_from(read.vbr).expect("a kind")];
-              let expected = Some(states).filter(|_| kind != Some(states));
+              let expected = (kind != Some(states)).then_some(states);
               assert_eq!(lines, Vec::from_iter(expected), "{what}, {how}");
               named[read.vbr as usize] += u32::from(expected.is_some());
               silent[read.vbr as usize] += u32::from(expected.is_none());
