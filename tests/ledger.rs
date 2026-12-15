@@ -25,7 +25,9 @@ use mpegoat::{
   ChannelMode, Chapter, FrameId, Id3v1, Id3v2, Id3v2Refusal, Id3v2Version, Layer, OpenError,
   Options, Picture, PictureType, Place, TextFrame, Uncarried, Version, Writer,
 };
-use support::{AvTags, Corpus, Mpg123Tags, header, silent, write};
+use support::{
+  AvTags, ChapterSizes, Corpus, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, header, silent, write,
+};
 
 /// A row of the ledger.
 struct Row {
@@ -1195,7 +1197,13 @@ fn placed(report: &[Uncarried]) -> Placed {
 /// key; nor is a chapter it misread, of a version 2.4 text frame of 128
 /// bytes or more, or of a list before another frame. Every other chapter it
 /// must have handed back, and none of those as it was given.
-fn changed(tag: &Id3v2<'_>, read: &AvTags) -> Placed {
+///
+/// A chapter is the one of its place: the one FFmpeg hands back after the
+/// chapters before it, whatever its times, which are compared as the rest
+/// of it is. A chapter it misreads it may drop, which of two is no
+/// guess: `alone` asks it of the chapter in a tag of its own, as FFmpeg
+/// reads nothing past a chapter's own frame.
+fn changed(tag: &Id3v2<'_>, read: &AvTags, alone: impl Fn(&Chapter<'_>) -> bool) -> Placed {
   let name = |frame: &TextFrame<'_>| match frame.description() {
     Some(description) => description.to_owned(),
     None => String::from_utf8(frame.id().as_bytes().to_vec()).unwrap(),
@@ -1213,19 +1221,25 @@ fn changed(tag: &Id3v2<'_>, read: &AvTags) -> Placed {
       })
   };
   let mut lists = vec![(None, tag.text(), &read.metadata)];
-  let mut handed = read.chapters.iter().enumerate().peekable();
+  let mut handed = read.chapters.iter();
   let mut untitled = None;
   for (index, chapter) in tag.chapters().iter().enumerate() {
-    let times = (chapter.start_ms().into(), chapter.end_ms().into());
-    let back = handed.next_if(|(_, held)| (held.start, held.end) == times);
+    if is_astray(chapter) && !alone(chapter) {
+      continue;
+    }
+    let held = handed
+      .next()
+      .unwrap_or_else(|| panic!("chapter {index} is not handed back: {tag:?}\n{read:?}"));
+    assert_eq!(
+      (held.start, held.end),
+      (chapter.start_ms().into(), chapter.end_ms().into()),
+      "chapter {index}: {tag:?}\n{read:?}"
+    );
     if is_astray(chapter) {
-      let given = entries(chapter.text(), false);
-      let whole = back.is_some_and(|(_, held)| found(&held.metadata, &given));
+      let whole = found(&held.metadata, &entries(chapter.text(), false));
       assert!(!whole, "chapter {index} is read right: {tag:?}\n{read:?}");
       continue;
     }
-    let (_, held) =
-      back.unwrap_or_else(|| panic!("chapter {index} is not handed back: {tag:?}\n{read:?}"));
     if held.get("title") == Some(format!("ch{index}").as_bytes()) {
       untitled = untitled.or(Some(Uncarried::Id3v2ChapterUntitled { chapter: index }));
     }
@@ -1286,6 +1300,56 @@ fn changed(tag: &Id3v2<'_>, read: &AvTags) -> Placed {
   lines
 }
 
+/// Holds the chapters of `stream`'s tag, as its bytes hold them, to
+/// `tag`'s: at each place the one given there, its times and its text,
+/// under the element identifier of that place. Of a tag the parser takes:
+/// of no unsynchronisation and no list.
+fn holds_each_chapter(tag: &Id3v2<'_>, stream: &[u8]) {
+  let chapters = tag.chapters();
+  let mut texts = chapters.iter().flat_map(Chapter::text).chain(tag.text());
+  if tag.unsynchronisation() || texts.any(|frame| frame.values().len() > 1) {
+    return;
+  }
+  let written = OwnedTag::read(Parsed::read(stream).id3v2, ChapterSizes::Synchsafe);
+  let held: Vec<OwnedFrame> = written
+    .frames
+    .into_iter()
+    .filter(|frame| matches!(frame, OwnedFrame::Chapter { .. }))
+    .collect();
+  let given: Vec<OwnedFrame> = chapters
+    .iter()
+    .enumerate()
+    .map(|(index, chapter)| OwnedFrame::Chapter {
+      element: format!("ch{index}"),
+      start_ms: chapter.start_ms(),
+      end_ms: chapter.end_ms(),
+      text: chapter
+        .text()
+        .iter()
+        .map(|frame| OwnedFrame::Text {
+          id: *frame.id().as_bytes(),
+          description: frame.description().map(str::to_owned),
+          text: frame.values()[0].to_owned(),
+        })
+        .collect(),
+    })
+    .collect();
+  assert_eq!(held, given, "{tag:?}");
+}
+
+/// Whether FFmpeg hands back `chapter`, alone in a tag of the kind of
+/// `tag`.
+fn taken_alone(corpus: &Corpus, tag: &Id3v2<'_>, chapter: &Chapter<'_>) -> bool {
+  let alone = [*chapter];
+  let tag = tag.with_text(&[]).with_pictures(&[]).with_chapters(&alone);
+  let (read, _) = read(corpus, Some(tag), None).expect("a chapter of a tag taken");
+  match read.ffmpeg.chapters.len() {
+    0 => false,
+    1 => true,
+    more => panic!("{more} chapters of one: {tag:?}"),
+  }
+}
+
 /// Opens, writes and reads back a stream of `tag` and `v1`; `None` where
 /// the tag is refused.
 fn read(
@@ -1304,6 +1368,9 @@ fn read(
   Writer::open(&options).ok()?;
   let frames = frames();
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+  if let Some(tag) = tag.filter(|tag| !tag.chapters().is_empty()) {
+    holds_each_chapter(&tag, &stream);
+  }
   let file = corpus.put("ledger.mp3", &stream);
   let read = Read {
     ffmpeg: corpus.avformat_tags(&file),
@@ -1321,14 +1388,17 @@ fn read(
 /// numbers, genres of numbers, dates, the names of other frames and of
 /// FFmpeg's keys, a replay gain, white space at either end, control
 /// characters, byte order marks, text past ASCII and past U+FFFF, and
-/// text long enough for a version 2.4 size to read otherwise. Of each tag
+/// text long enough for a version 2.4 size to read otherwise; and two
+/// chapters of one span, told apart by their places and their titles. Of
+/// each tag
 /// libavformat's API hands back every entry, chapter and picture as given
 /// exactly where the report holds no line that names FFmpeg's reading, and
 /// libmpg123's exactly where it holds none that names its own. And a line
 /// names the place: of every kind that names a frame, a chapter or a
 /// picture to FFmpeg, the report holds the line of the first place the
 /// reader's own answer shows changed, and no line where it shows none
-/// ([`changed`]) — but of a version 2.3 tag with zeros in its frames, of
+/// ([`changed`]) — and the file holds each chapter at its own place, under
+/// that place's element identifier ([`holds_each_chapter`]) — but of a version 2.3 tag with zeros in its frames, of
 /// which FFmpeg hands back an unknown part (I23).
 #[test]
 #[ignore = "requires avformat-tags and mpg123-tags"]
@@ -1420,6 +1490,7 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
   ];
 
   let (mut read_whole, mut read_otherwise, mut refused, mut places) = ([0; 2], [0; 2], 0, 0);
+  let mut twins = [0; 2];
   let mut lines = BTreeSet::new();
   for _ in 0..600 {
     let version = [Id3v2Version::V3, Id3v2Version::V4][next(2)];
@@ -1456,20 +1527,22 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
       held
     };
     let own = text(&mut next, 4);
-    let mut inner: Vec<(u32, u32, Vec<_>)> = (0..next(5).saturating_sub(2))
-      .map(|_| {
-        let start = [0, 1, 1000, u32::MAX, next(1 << 30) as u32][next(5)];
-        let end = start.saturating_add([0, 1, 5000, u32::MAX][next(4)]);
-        let mut frames = text(&mut next, 2);
-        if next(4) != 0 && !frames.iter().any(|(_, id, _)| id == b"TIT2") {
-          frames.push((None, *b"TIT2", vec!["A title"]));
-        }
-        (start, end, frames)
-      })
-      .collect();
-    // Each chapter of times of its own, by which the law knows it.
-    let mut times = BTreeSet::new();
-    inner.retain(|(start, end, _)| times.insert((*start, *end)));
+    // Of a second chapter, half of the first's times: the two are told
+    // apart by their places alone, and by their titles.
+    let mut inner: Vec<(u32, u32, Vec<_>)> = Vec::new();
+    for place in 0..next(5).saturating_sub(2) {
+      let start = [0, 1, 1000, u32::MAX, next(1 << 30) as u32][next(5)];
+      let end = start.saturating_add([0, 1, 5000, u32::MAX][next(4)]);
+      let mut frames = text(&mut next, 2);
+      if next(4) != 0 && !frames.iter().any(|(_, id, _)| id == b"TIT2") {
+        frames.push((None, *b"TIT2", vec![["English", "Deutsch"][place]]));
+      }
+      let (start, end) = match inner.first() {
+        Some(&(start, end, _)) if next(2) == 0 => (start, end),
+        _ => (start, end),
+      };
+      inner.push((start, end, frames));
+    }
     fn made<'a>(held: &'a [(Option<&'a str>, [u8; 4], Vec<&'a str>)]) -> Vec<TextFrame<'a>> {
       held
         .iter()
@@ -1523,6 +1596,12 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
       "{tag:?}\n{v1:?}\n{report:?}\n{:?}\n{:?}",
       read.ffmpeg, read.mpg123
     );
+    if let [(start, end, one), (from, to, other)] = &inner[..]
+      && (start, end) == (from, to)
+      && one != other
+    {
+      twins[usize::from(read.ffmpeg.chapters.len() == 2)] += 1;
+    }
     let (ffmpeg, mpg123) = as_given(&tag, v1, &read);
     let of = report
       .iter()
@@ -1531,7 +1610,9 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
     assert_eq!(ffmpeg, !of.0, "FFmpeg: {what}");
     assert_eq!(mpg123, !of.1, "libmpg123: {what}");
     if !report.contains(&Uncarried::Id3v2Unsynchronised) {
-      assert_eq!(placed(&report), changed(&tag, &read.ffmpeg), "{what}");
+      let alone = |chapter: &Chapter<'_>| taken_alone(&corpus, &tag, chapter);
+      let changed = changed(&tag, &read.ffmpeg, alone);
+      assert_eq!(placed(&report), changed, "{what}");
       places += 1;
     }
     for (index, whole) in [ffmpeg, mpg123].into_iter().enumerate() {
@@ -1545,7 +1626,8 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
   }
   eprintln!(
     "L2: FFmpeg and libmpg123 read {read_whole:?} tags as given and {read_otherwise:?} otherwise, \
-     each named; {refused} refused; the places of {places} compared; the lines {lines:?}"
+     each named; {refused} refused; the places of {places} compared; two chapters of one \
+     span in {twins:?}, one dropped and both handed back; the lines {lines:?}"
   );
   assert!(
     read_whole
@@ -1554,6 +1636,7 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
       .all(|&count| count > 50)
   );
   assert!(places > 300, "{places}");
+  assert!(twins[0] > 0 && twins[1] > 30, "{twins:?}");
   // Every line a tag can have, beside the decoder's delay's.
   assert_eq!(lines.len(), 1 + 17, "{lines:?}");
 }
@@ -1940,7 +2023,9 @@ fn l7_a_line_names_what_ffmpeg_handed_back_changed() {
       .collect();
     assert_eq!(read.ffmpeg.chapters.len(), handed, "{what}: {read:?}");
     assert_eq!(lines, report, "{what}");
-    assert_eq!(placed(&lines), changed(&tag, &read.ffmpeg), "{what}");
+    let alone = |chapter: &Chapter<'_>| taken_alone(&corpus, &tag, chapter);
+    let changed = changed(&tag, &read.ffmpeg, alone);
+    assert_eq!(placed(&lines), changed, "{what}");
     if what == "a genre, a language and a picture" {
       assert_eq!(read.ffmpeg.get("genre"), Some(&b"Rock"[..]));
       assert_eq!(read.ffmpeg.get("language"), Some(&b"eng"[..]));
