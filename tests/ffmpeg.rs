@@ -1231,9 +1231,11 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
 /// stated, FFmpeg drops the decoder's own 529 samples from the start, and
 /// the report names it ([`Uncarried::DecoderDelayTrimmed`]); beside none
 /// it drops nothing. A delay and padding of zero stated on purpose is the
-/// same file as none stated, and FFmpeg decodes it the same, as stated;
-/// beside a string FFmpeg does not heed, the report names it, as it names
-/// any delay stated there.
+/// same file as none stated, and FFmpeg decodes it the same: it starts
+/// where that states, and ends 529 samples before, as of any padding below
+/// the decoder's delay, which the report names
+/// ([`Uncarried::PaddingBelowDecoderDelay`]); and beside a string FFmpeg
+/// does not heed, as it names any delay stated there.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
@@ -1277,11 +1279,13 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
       assert_eq!(samples, source.samples, "{what}");
       assert!(report.is_empty(), "{what}: {report:?}");
       // Zeros stated, or nothing, and trimmed by the decoder's delay all
-      // the same: named of nothing stated.
-      let dropped = Uncarried::DecoderDelayTrimmed {
+      // the same: named as the end zeros state, and as the start nothing
+      // stated.
+      let dropped = vec![Uncarried::DecoderDelayTrimmed {
         reader: Reader::Ffmpeg,
-      };
-      for (gapless, named) in [(Some(Gapless::NONE), vec![]), (None, vec![dropped])] {
+      }];
+      let below = vec![Uncarried::PaddingBelowDecoderDelay { padding: 0 }];
+      for (gapless, named) in [(Some(Gapless::NONE), below), (None, dropped)] {
         let (samples, report) = heard(encoder, gapless);
         assert_eq!(samples, coded - Gapless::DECODER_DELAY as u64, "{what}");
         assert_eq!(report, named, "{what}, {gapless:?}");
@@ -1304,7 +1308,9 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
           delay: gapless.delay(),
           padding: gapless.padding(),
         };
-        let expected: Vec<Uncarried> = kind.into_iter().chain([unheeded]).collect();
+        let below =
+          (gapless == Gapless::NONE).then_some(Uncarried::PaddingBelowDecoderDelay { padding: 0 });
+        let expected: Vec<Uncarried> = below.into_iter().chain(kind).chain([unheeded]).collect();
         assert_eq!(report, expected, "{what}");
       }
       // Nothing stated: nothing trimmed, and nothing to say of the trim.

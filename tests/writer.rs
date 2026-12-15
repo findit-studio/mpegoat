@@ -361,7 +361,7 @@ fn finish_report(
       samples,
     };
     (vec![past], Gapless::NONE)
-  } else if (1..529).contains(&padding) {
+  } else if padding < 529 {
     (
       vec![Uncarried::PaddingBelowDecoderDelay { padding }],
       gapless,
@@ -832,7 +832,9 @@ fn w6_a_refused_first_frame_opens_nothing() {
 /// Whatever is stated is reported as stated: a padding with no delay,
 /// as `from_skip_samples` makes of a first packet that skips no more
 /// than the decoder's own delay; and a delay and padding of zero, which
-/// the tag cannot tell from none stated, but the writer can.
+/// the tag cannot tell from none stated, but the writer can: a padding
+/// below the decoder's delay, as every other is
+/// ([`Uncarried::PaddingBelowDecoderDelay`]).
 ///
 /// Under Miri, of four strings — two taken, two not — and two figures,
 /// in streams of seven frames.
@@ -915,16 +917,18 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
     for &gapless in stated {
       let what = format!("{name:?}, {gapless:?}");
       let report = finish(&options, Some(gapless));
-      if heeded {
-        assert!(report.is_empty(), "{what}: {report:?}");
-      } else {
-        let mut named = vec![Uncarried::GaplessUnheeded {
+      let mut named = Vec::new();
+      if gapless == Gapless::NONE {
+        named.push(Uncarried::PaddingBelowDecoderDelay { padding: 0 });
+      }
+      if !heeded {
+        named.push(Uncarried::GaplessUnheeded {
           delay: gapless.delay(),
           padding: gapless.padding(),
-        }];
-        named.extend(name.is_empty().then_some(dropped(Reader::Mpg123)));
-        assert_eq!(report, named, "{what}");
+        });
       }
+      named.extend(name.is_empty().then_some(dropped(Reader::Mpg123)));
+      assert_eq!(report, named, "{what}");
     }
     // Nothing stated: nothing a reader could fail to heed, and the
     // decoder's own delay dropped.

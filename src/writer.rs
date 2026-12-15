@@ -140,9 +140,9 @@
 //! A delay and padding stated ([`Writer::set_gapless`]) are held to the
 //! stream at `finish`: more of them than its frames' samples are written
 //! as none and reported ([`Uncarried::GaplessPastStream`]); a padding
-//! below the decoder's own delay of 529 samples is written, and reported
-//! ([`Uncarried::PaddingBelowDecoderDelay`]), as its last samples stay in
-//! the decoder.
+//! below the decoder's own delay of 529 samples, zero among them, is
+//! written, and reported ([`Uncarried::PaddingBelowDecoderDelay`]), as its
+//! last samples stay in the decoder.
 //!
 //! # Memory
 //!
@@ -1237,7 +1237,7 @@ impl Writer {
             None
           }
           Some(gapless) => {
-            if (1..Gapless::DECODER_DELAY).contains(&(gapless.padding() as u32)) {
+            if (gapless.padding() as u32) < Gapless::DECODER_DELAY {
               report.push(Uncarried::PaddingBelowDecoderDelay {
                 padding: gapless.padding(),
               });

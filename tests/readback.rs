@@ -133,10 +133,11 @@ fn b1_layer_two_frames_the_standard_forbids_are_refused() {
 /// both readers decode are the frames' samples less the delay and the
 /// padding; but where `finish` reports the delay and padding as past the
 /// stream (written as zeros: the decoder's delay alone is trimmed), or a
-/// padding below the decoder's delay (the 529 − padding samples still in
-/// the decoder are not heard), and where the padding is zero, which
-/// states no end: the decoder's own 529 samples are then trimmed from the
-/// start, and nothing from the end.
+/// padding below the decoder's delay, zero among them (the 529 − padding
+/// samples still in the decoder are not heard). And the duration FFmpeg
+/// states of the file it opens is the samples it then decodes, but where
+/// the report names such a padding, or the decoder's delay dropped
+/// ([`Uncarried::DecoderDelayTrimmed`]): it counts them.
 #[test]
 #[ignore = "requires the ffmpeg, ffprobe and mpg123 CLIs"]
 fn b2_the_trim_readers_make_is_the_one_stated_or_reported() {
@@ -150,6 +151,8 @@ fn b2_the_trim_readers_make_is_the_one_stated_or_reported() {
     (20, 0, 528),
     (20, 0, 1),
     (20, 100, 0),
+    (20, 0, 0),
+    (12, 576, 0),
     (2, 1000, 1000),
     (2, 1152, 1152),
     (2, 1153, 1152),
@@ -174,21 +177,32 @@ fn b2_the_trim_readers_make_is_the_one_stated_or_reported() {
     };
     // Two frames and the Xing frame are too few for FFmpeg's probe to be
     // sure of (B22), which reads them by the name.
-    let lines = beside_delay(&finished);
+    // And the decoder's delay each drops is named of zeros nobody stated.
+    let dropped =
+      [Reader::Ffmpeg, Reader::Mpg123].map(|reader| Uncarried::DecoderDelayTrimmed { reader });
+    let (delayed, lines): (Vec<Uncarried>, Vec<Uncarried>) = finished
+      .report()
+      .uncarried()
+      .iter()
+      .partition(|line| dropped.contains(line));
+    assert_eq!(
+      delayed,
+      &dropped[..if stated < 0 { 2 } else { 0 }],
+      "{what}"
+    );
     let (report, unsure) = match lines.split_last() {
       Some((Uncarried::LowProbeScore { chained: 3 }, rest)) => (rest, true),
       _ => (&lines[..], false),
     };
     assert_eq!(unsure, count < 6, "{what}");
     let expected = match report {
-      [] if padding == 0 => total - delay as i64 - 529,
       [] => stated,
       [line] if *line == past => {
         assert!(stated < 0, "{what}");
         total - 529
       }
       [line] if *line == short => {
-        assert!((1..529).contains(&padding), "{what}");
+        assert!(padding < 529, "{what}");
         stated - (529 - padding as i64)
       }
       other => panic!("{what}: {other:?}"),
@@ -196,6 +210,18 @@ fn b2_the_trim_readers_make_is_the_one_stated_or_reported() {
     let file = corpus.put("trim.mp3", &stream);
     assert_eq!(ffmpeg_hears(&corpus, &file, 2), expected, "{what}: FFmpeg");
     assert_eq!(mpg123_hears(&corpus, &file, 2), expected, "{what}: mpg123");
+    let counted = match report {
+      [line] if *line == past => total,
+      _ => stated,
+    };
+    let duration = corpus.avformat_read(&[file])[0].duration;
+    assert_eq!(duration, counted, "{what}: the duration FFmpeg states");
+    let off = lines.contains(&short) || !delayed.is_empty();
+    assert_eq!(duration != expected, off, "{what}: {:?}", finished.report());
+    // As the docs quote it.
+    if (count, delay, padding) == (12, 576, 0) {
+      assert_eq!((duration, expected), (13_248, 12_719));
+    }
   }
 }
 

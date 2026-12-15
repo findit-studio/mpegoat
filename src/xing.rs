@@ -443,8 +443,11 @@ impl Gapless {
   /// the decoder's own 529 samples from the start, and nothing from the
   /// end. The writer knows which it was all the same: stated
   /// ([`Writer::set_gapless`](crate::Writer::set_gapless)), these zeros
-  /// are reported where readers will not take them, as any other delay
-  /// is ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)).
+  /// are reported as any other delay and padding are: where readers will
+  /// not take them
+  /// ([`Uncarried::GaplessUnheeded`](crate::Uncarried::GaplessUnheeded)),
+  /// and as a padding below the decoder's delay
+  /// ([`Uncarried::PaddingBelowDecoderDelay`](crate::Uncarried::PaddingBelowDecoderDelay)).
   pub const NONE: Self = Self {
     delay: 0,
     padding: 0,
@@ -476,11 +479,14 @@ impl Gapless {
   /// and makes a padding of 529. FFmpeg's muxer writes a padding of zero
   /// for a last packet that says nothing at all — no side data — which
   /// this function is not told of: a caller that follows FFmpeg to the
-  /// byte there states `Gapless::new(delay, 0)` instead. FFmpeg, mpg123
-  /// and LAME's decoder trim the same either way, `padding − 529` and
-  /// never below zero (`mp3dec.c` 264); Apple's decoder takes the padding
-  /// as it is written, and decodes 529 samples more of the file that
-  /// states zero.
+  /// byte there states `Gapless::new(delay, 0)` instead, of which FFmpeg
+  /// states a duration 529 samples longer than it decodes, and which is
+  /// reported
+  /// ([`Uncarried::PaddingBelowDecoderDelay`](crate::Uncarried::PaddingBelowDecoderDelay)).
+  /// FFmpeg, mpg123 and LAME's decoder trim the same either way,
+  /// `padding − 529` and never below zero (`mp3dec.c` 264); Apple's
+  /// decoder takes the padding as it is written, and decodes 529 samples
+  /// more of the file that states zero.
   ///
   /// The last packet's discard is known only at the last packet, after
   /// the first was written: the writer takes the last delay and padding

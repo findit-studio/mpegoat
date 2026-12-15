@@ -30,7 +30,7 @@
 //! | [`Uncarried::FrameCountUnheeded`] | at `finish` | a Xing frame filled in, of a stream of fewer than 1984 bytes before an ID3v1 tag, which FFmpeg takes for a concatenated file |
 //! | [`Uncarried::DecoderDelayTrimmed`] | at `finish` | a Xing frame that gives the reader no delay and padding — none stated, or none it takes beside the encoder named — of which mpg123 drops the decoder's 529 samples all the same, and FFmpeg beside an encoder string it knows |
 //! | [`Uncarried::GaplessPastStream`] | at `finish` | a delay and padding together past the samples the frames decode to |
-//! | [`Uncarried::PaddingBelowDecoderDelay`] | at `finish` | a padding below the 529 samples a layer III decoder holds back, which no reader trims to |
+//! | [`Uncarried::PaddingBelowDecoderDelay`] | at `finish` | a padding below the 529 samples a layer III decoder holds back, zero among them, which no reader trims to |
 //! | [`Uncarried::ReplayGainUnheeded`] | at `finish` | a gain written where mpg123 does not apply it: beside no encoder string, or of no originator |
 //! | [`Uncarried::ReplayGainRaised`] | at `finish` | an automatic gain beside a LAME before 3.95, which mpg123 applies 6 dB louder |
 //! | [`Uncarried::ReplayGainOverridden`] | at `finish` | a gain written beside an ID3v2 `TXXX` replay gain, which FFmpeg or mpg123 takes in its place |
@@ -261,7 +261,15 @@ pub enum Uncarried {
   /// written as stated, and the last `529 − padding` samples the delay
   /// and padding state as audio are still in the decoder when its frames
   /// run out: FFmpeg and mpg123 decode that many fewer, as no reader
-  /// trims a padding below zero (`mp3dec.c` 264 in FFmpeg 9.0.1).
+  /// trims a padding below zero (`mp3dec.c` 264 in FFmpeg 9.0.1). FFmpeg
+  /// counts them in the duration it states all the same: of 12 frames, a
+  /// delay of 576 and a padding of zero, it states 13,248 samples and
+  /// decodes 12,719. mpg123 states what it decodes.
+  ///
+  /// A padding of zero is what FFmpeg's muxer writes of a last packet that
+  /// says nothing of its end, and what the end of a cut has: the encoder's
+  /// padding was cut off with it. State the 529 samples that have no frame
+  /// to come out of as padding, and the time is what the readers decode.
   PaddingBelowDecoderDelay {
     /// The padding stated, in samples.
     padding: u16,
