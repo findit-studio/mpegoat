@@ -163,6 +163,8 @@ cargo test -- --include-ignored
 
 Asked for, a law whose tool does not run fails, and says which. The laws compare bytes with what the tools write, so the tools' versions are part of them: FFmpeg 9.0, LAME 4.0 and mpg123 1.34, which `ci/tools.sh` builds from the release tarballs, pinned by checksum — `mpg123-tags` and `avformat-tags` linked against those libraries — and which CI runs every law against.
 
+`tests/ledger.rs` is the table of every value a caller can hand the crate: what the file holds of it, what libavformat and libmpg123 hand back, and whether that is the value as given, a refusal by name, or a line of the report — each with the law that holds it to it. A value added to the public API with no row fails the table's own law.
+
 ## MSRV
 
 Rust 1.95.
