@@ -14,8 +14,8 @@ use std::{
 };
 
 use mpegoat::{
-  ChannelMode, Encoder, Finished, FrameId, FrameRefusal, Gapless, Id3v1, Id3v2, Id3v2Refusal,
-  Layer, OpenError, Options, Picture, Sink, TextFrame, Uncarried, Version,
+  BitRateKind, ChannelMode, Encoder, Finished, FrameId, FrameRefusal, Gapless, Id3v1, Id3v2,
+  Id3v2Refusal, Layer, OpenError, Options, Picture, Sink, TextFrame, Uncarried, Version,
   io::{SinkFault, SinkOpenError, SinkWriter, Stage, WriteError},
 };
 use support::{Parsed, filled, header, write};
@@ -290,6 +290,10 @@ fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
       Uncarried::SeekTable,
       Uncarried::AudioChecksum,
       Uncarried::Encoder,
+      // Of frames of more than one bit rate, whose kind nobody stated.
+      Uncarried::BitRateKind {
+        read: BitRateKind::Constant
+      },
       Uncarried::Gapless {
         delay: 576,
         padding: 900

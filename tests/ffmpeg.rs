@@ -17,9 +17,9 @@ mod support;
 use std::num::NonZeroU8;
 
 use mpegoat::{
-  ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2, Id3v2Refusal,
-  Id3v2Version, Layer, Options, Picture, PictureType, Place, Reader, Sink, TextFrame, Uncarried,
-  Version,
+  BitRateKind, ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v2,
+  Id3v2Refusal, Id3v2Version, Layer, Options, Picture, PictureType, Place, Reader, Sink, TextFrame,
+  Uncarried, Version,
 };
 use serde_json::Value;
 use support::{
@@ -52,6 +52,10 @@ fn like(source: &Source, xing: &Xing) -> Options<'static> {
   Options::new(Layer::III)
     .with_encoder(Encoder::new(&xing.encoder).expect("nine bytes"))
     .with_bit_rate(source.bit_rate)
+    .with_bit_rate_kind(match source.vbr {
+      true => BitRateKind::Variable,
+      false => BitRateKind::Constant,
+    })
 }
 
 /// The stream written from `reference`'s own audio frames, with its
@@ -299,29 +303,33 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// **F2 — the file is the file FFmpeg's muxer writes from the same frames
-/// and tags, but for three things, each named.** For each source and each
+/// and tags, but for five things, each named.** For each source and each
 /// ID3v2 version, FFmpeg's own MP3 — its ID3v2 tag of text frames, its
 /// Xing frame, libmp3lame's frames, its ID3v1 tag — is read apart, and
 /// written again by this crate from those frames, those tag frames, that
-/// encoder string, that bit rate and that delay and padding. Every field
-/// of the two Xing frames is the same but the two named below: the
+/// encoder string, that bit rate and its kind, and that delay and padding.
+/// Every field of the two Xing frames is the same but the three named below: the
 /// flags, the frame and byte counts, the hundred entries of the table of
 /// contents, the encoder, the delay and padding, the music length and
 /// the music CRC; so is the reserved frame's header; and from the Xing
 /// frame's first byte to the ID3v1 tag's last the two files are the same
-/// bytes, but for the three below; and the report names one line, the
+/// bytes, but for the five below; and the report names one line, the
 /// ID3v1 tag FFmpeg's demuxer reads none of beside the ID3v2 tag
 /// ([`Uncarried::Id3v1Unread`]) — of FFmpeg's own file as of this one:
 ///
-/// 0. **the `Info` of a constant bit rate stream whose frames are too
+/// 1. **the `Info` of a constant bit rate stream whose frames are too
 ///    short for the tag.** FFmpeg's Xing frame is then of a higher bit
 ///    rate than every audio frame, and FFmpeg signs it `Info`
 ///    (`mp3enc.c` 194–220, 400–404): a reader that takes an `Info`
 ///    stream's rate from its first frame takes the Xing frame's, and
 ///    states a duration as much too short. This crate signs `Info` only
 ///    where every frame, the Xing frame among them, is of one rate
-///    ([`Options::with_vbr`]), so its four letters are `Xing`;
-/// 1. **the Xing tag's own CRC.** FFmpeg takes it over the frame's first
+///    ([`Options::with_bit_rate_kind`]), so its four letters are `Xing`;
+/// 2. **the recording method of a constant bit rate stream.** FFmpeg
+///    writes zero, unknown, of every stream (`mp3enc.c` 262), which
+///    libmpg123 takes for a variable bit rate beside FFmpeg's encoder
+///    string; this crate writes 1, constant;
+/// 3. **the Xing tag's own CRC.** FFmpeg takes it over the frame's first
 ///    190 bytes (`mp3enc.c` 465), which end at the CRC only where the tag
 ///    lies 36 bytes in — MPEG-1 with two channels — and on every other
 ///    stream run on past the CRC's own place, and past the end of a frame
@@ -329,7 +337,7 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 ///    CRC, as LAME does and as FFmpeg's own reader checks it (`mp3dec.c`
 ///    289–296), so the two bytes are FFmpeg's for MPEG-1 with two
 ///    channels and differ for every other stream;
-/// 2. **a text frame's last terminator.** The ID3v2 tags hold the same
+/// 4. **a text frame's last terminator.** The ID3v2 tags hold the same
 ///    frames in the same order, with the same strings in the same
 ///    encodings and the same padding; FFmpeg's is longer by the
 ///    terminator it writes after each text frame's last string
@@ -337,7 +345,7 @@ fn differences(ours: &[u8], theirs: &[u8]) -> Vec<std::ops::Range<usize>> {
 ///    ([`mpegoat::id3v2`]). Every other byte of the two tags is the same —
 ///    the encoding bytes, the byte order marks, the flags — compared as
 ///    bytes, the terminators taken off FFmpeg's and nothing else;
-/// 3. **a character past U+FFFF in a version 2.3 tag.** FFmpeg writes it
+/// 5. **a character past U+FFFF in a version 2.3 tag.** FFmpeg writes it
 ///    as UTF-16's surrogate pair (`id3v2enc.c` 75–79), two code units a
 ///    reader of version 2.3's UCS-2 (ID3v2.3 §3.3) does not make it of;
 ///    this crate refuses the tag by name ([`Id3v2Refusal::Supplementary`]),
@@ -351,7 +359,7 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
       let mut more = METADATA.to_vec();
       more.extend_from_slice(&["-id3v2_version", version, "-write_id3v1", "1"]);
       if version == "3" {
-        // Difference 3: FFmpeg's surrogate pair, refused here by name.
+        // Difference 5: FFmpeg's surrogate pair, refused here by name.
         let theirs = corpus.reference(source, "reference.mp3", &more);
         let id3v2 = Parsed::read(&theirs).id3v2;
         assert!(
@@ -407,9 +415,9 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
       // The tags.
       same_tag(written.id3v2, reference.id3v2, &what);
       assert_eq!(written.id3v1, reference.id3v1, "{what}");
-      // The Xing frame, field by field: all but the tag's CRC, and the
-      // four letters where the Xing frame is of a higher rate than the
-      // frames of a constant bit rate.
+      // The Xing frame, field by field: all but the tag's CRC, the method
+      // of a constant bit rate, and the four letters where the Xing frame
+      // is of a higher rate than the frames of one.
       let mine = written.xing().expect("a Xing frame");
       let rate = |frame: &[u8]| frame[2] >> 4;
       let raised = !source.vbr
@@ -431,6 +439,7 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
         Xing {
           tag_crc: 0,
           id: xing.id,
+          revision: 0,
           ..mine.clone()
         },
         Xing {
@@ -445,6 +454,7 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
         "{what}: the frame's header"
       );
       assert_eq!(written.frames[0].len(), reference.frames[0].len(), "{what}");
+      assert_eq!(mine.revision, u8::from(!source.vbr), "{what}");
       // What the counts are of.
       assert_eq!(mine.frames as usize, reference.audio().len(), "{what}");
       let audio: usize = reference.audio().iter().map(|frame| frame.len()).sum();
@@ -459,6 +469,7 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
       // The tag's CRC: this crate's over all that lies before it, FFmpeg's
       // over 190 bytes wherever the tag lies.
       let before = mine.at + 154;
+      let method = mine.at + 129;
       assert_eq!(mine.tag_crc, crc16(&written.frames[0][..before]), "{what}");
       // FFmpeg's 190 bytes run past the field itself on every other
       // stream — it takes them while the field is still zero — and past
@@ -473,15 +484,13 @@ fn f2_the_file_is_the_one_ffmpegs_muxer_writes() {
 
       // And so the files, from the Xing frame's first byte on.
       let header = FrameHeader::parse(reference.frames[0][..4].try_into().unwrap()).unwrap();
-      let named = if header.version() == Version::Mpeg1 && header.channels() == 2 {
-        assert_eq!(before, 190);
-        None
-      } else {
-        assert!(before < 190);
-        Some(before..before + 2)
-      };
+      let whole = header.version() == Version::Mpeg1 && header.channels() == 2;
+      assert_eq!(whole, before == 190);
+      // The method is under the CRC, so the CRC differs with it there too.
+      let crc = (!whole || !source.vbr).then(|| before..before + 2);
       let signature = raised.then(|| mine.at..mine.at + 4);
-      let named: Vec<_> = signature.into_iter().chain(named).collect();
+      let method = (!source.vbr).then(|| method..method + 1);
+      let named: Vec<_> = [signature, method, crc].into_iter().flatten().collect();
       let found = differences(
         &ours[written.id3v2.len()..],
         &theirs[reference.id3v2.len()..],
@@ -649,14 +658,16 @@ fn f3_the_pictures_and_chapters_are_ffmpegs() {
       };
       assert_eq!(report, expected, "{what}");
       same_tag(written.id3v2, reference.id3v2, &what);
-      // MPEG-1 with two channels: after the tags, the same bytes.
+      // MPEG-1 with two channels: after the tags, the same bytes but the
+      // method, constant here, and the tag's CRC over it (F2).
       let found = differences(
         &ours[written.id3v2.len()..],
         &theirs[reference.id3v2.len()..],
       );
-      assert!(
-        found.is_empty(),
-        "{what}: the files differ at {found:?} after their tags"
+      assert_eq!(
+        found,
+        [36 + 129..36 + 130, 190..192],
+        "{what}: where the files differ after their tags"
       );
 
       // The first chapter's size, as each wrote it: 16 bytes of times,
@@ -1080,22 +1091,25 @@ fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
       })
     });
     assert!(finished.patch().is_none());
-    assert_eq!(
-      beside_delay(&finished),
-      [
-        Uncarried::Id3v1Unread,
-        Uncarried::FrameCount,
-        Uncarried::SeekTable,
-        Uncarried::AudioChecksum,
-        Uncarried::Encoder,
-        Uncarried::Gapless {
-          delay: 576,
-          padding: 1000
-        },
-      ],
-      "{}",
-      source.name
-    );
+    // Of the frames of more than one bit rate, nobody stated the kind.
+    let kind = source.vbr.then_some(Uncarried::BitRateKind {
+      read: BitRateKind::Constant,
+    });
+    let expected: Vec<Uncarried> = [
+      Uncarried::Id3v1Unread,
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::Encoder,
+    ]
+    .into_iter()
+    .chain(kind)
+    .chain([Uncarried::Gapless {
+      delay: 576,
+      padding: 1000,
+    }])
+    .collect();
+    assert_eq!(beside_delay(&finished), expected, "{}", source.name);
     let written = Parsed::read(&ours);
     assert!(written.xing().is_none());
     same_tag(written.id3v2, reference.id3v2, source.name);
@@ -1273,25 +1287,30 @@ fn f9_ffmpeg_takes_the_trim_beside_an_encoder_it_knows() {
         assert_eq!(report, named, "{what}, {gapless:?}");
       }
     }
+    // A Xing frame of a higher rate than its constant frames, signed
+    // `Xing`: of a variable one to libmpg123, beside no encoder string.
+    let rate = |frame: &[u8]| frame[2] >> 4;
+    let raised = !source.vbr && rate(reference.audio()[0]) != rate(reference.frames[0]);
     for name in [&b""[..], b"mpegoat", b"lame3.100", b"Lav"] {
       let what = format!("{} beside {:?}", source.name, String::from_utf8_lossy(name));
       let encoder = Encoder::new(name).unwrap();
+      let kind = (raised && name.is_empty()).then_some(Uncarried::BitRateKind {
+        read: BitRateKind::Variable,
+      });
       for gapless in [stated, Gapless::NONE] {
         let (samples, report) = heard(encoder, Some(gapless));
         assert_eq!(samples, coded, "{what}, {gapless:?}: nothing trimmed");
-        assert_eq!(
-          report,
-          [Uncarried::GaplessUnheeded {
-            delay: gapless.delay(),
-            padding: gapless.padding()
-          }],
-          "{what}"
-        );
+        let unheeded = Uncarried::GaplessUnheeded {
+          delay: gapless.delay(),
+          padding: gapless.padding(),
+        };
+        let expected: Vec<Uncarried> = kind.into_iter().chain([unheeded]).collect();
+        assert_eq!(report, expected, "{what}");
       }
-      // Nothing stated: nothing trimmed, and nothing to say.
+      // Nothing stated: nothing trimmed, and nothing to say of the trim.
       let (samples, report) = heard(encoder, None);
       assert_eq!(samples, coded, "{what}");
-      assert!(report.is_empty(), "{what}: {report:?}");
+      assert_eq!(report, Vec::from_iter(kind), "{what}");
     }
   }
 }

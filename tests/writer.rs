@@ -5,9 +5,9 @@
 mod support;
 
 use mpegoat::{
-  ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head, HeaderRefusal,
-  Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Sink, TextFrame, Uncarried, Version,
-  Writer,
+  BitRateKind, ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head,
+  HeaderRefusal, Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Sink, TextFrame,
+  Uncarried, Version, Writer,
 };
 use proptest::prelude::*;
 use support::{
@@ -340,8 +340,9 @@ fn ffmpeg_toc(xing_len: usize, frames: &[Vec<u8>]) -> [u8; 100] {
 /// What `finish` reports of a delay and padding stated beside an encoder
 /// readers heed, of a stream of `frames` frames and `samples` samples with
 /// a Xing frame, written as the file `stream`: past the stream, or of a
-/// padding below the decoder's delay; how FFmpeg's probe takes the file
-/// ([`probe_report`]); where FFmpeg opens the stream ([`opening`]); and,
+/// padding below the decoder's delay; the kind of its bit rate, stated by
+/// nobody, where the frames are of more than one; how FFmpeg's probe takes
+/// the file ([`probe_report`]); where FFmpeg opens the stream ([`opening`]); and,
 /// of a delay and padding written as none beside a string every reader
 /// knows, the decoder's own that each reader of the stream drops; and the
 /// delay and padding the Xing frame holds.
@@ -368,6 +369,16 @@ fn finish_report(
   } else {
     (vec![], gapless)
   };
+  // No kind of bit rate stated, of frames of more than one: libmpg123
+  // takes them for a variable one.
+  if frames
+    .iter()
+    .any(|frame| frame[2] >> 4 != frames[0][2] >> 4)
+  {
+    report.push(Uncarried::BitRateKind {
+      read: BitRateKind::Variable,
+    });
+  }
   report.extend(probe_report(stream));
   let opening = opening(frames);
   report.extend(opening);
@@ -424,6 +435,12 @@ fn check_xing(stream: &[u8], frames: &[Vec<u8>], gapless: Gapless) -> Result<(),
   // `Info` where every frame is of the Xing frame's own bit rate.
   let constant = frames.iter().all(|frame| frame[2] >> 4 == reserved[2] >> 4);
   prop_assert_eq!(&xing.id, if constant { b"Info" } else { b"Xing" });
+  // Constant, the method 1, where every frame is of one; unknown, 0, of
+  // any other, whose kind nobody stated.
+  let alike = frames
+    .iter()
+    .all(|frame| frame[2] >> 4 == frames[0][2] >> 4);
+  prop_assert_eq!(xing.revision, u8::from(alike));
   prop_assert_eq!(xing.flags, 0xF);
   prop_assert_eq!(xing.frames as usize, frames.len());
   let audio: usize = frames.iter().map(Vec::len).sum();
@@ -626,7 +643,7 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   // Everything has its place: nothing to report.
   let options = Options::new(Layer::III)
     .with_encoder(lame)
-    .with_vbr()
+    .with_bit_rate_kind(BitRateKind::Variable)
     .with_id3v2(tag);
   let (writer, _) = Writer::open(&options).unwrap();
   assert!(writer.report().is_empty());
@@ -648,7 +665,9 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     Uncarried::SeekTable,
     Uncarried::AudioChecksum,
     Uncarried::Encoder,
-    Uncarried::VariableBitRate,
+    Uncarried::BitRateKind {
+      read: BitRateKind::Constant,
+    },
   ];
   assert_eq!(writer.report().uncarried(), at_open);
   let (stream, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), settle);
@@ -673,7 +692,9 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     [
       Uncarried::Id3v1Unread,
       Uncarried::Encoder,
-      Uncarried::VariableBitRate,
+      Uncarried::BitRateKind {
+        read: BitRateKind::Constant,
+      },
       lost,
       Uncarried::ReplayGain,
       Uncarried::LowProbeScore { chained: 0 },
@@ -691,7 +712,7 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   for layer in [Layer::I, Layer::II] {
     let options = Options::new(layer)
       .with_encoder(lame)
-      .with_vbr()
+      .with_bit_rate_kind(BitRateKind::Variable)
       .with_id3v2(tag)
       .with_id3v1(Id3v1::new().with_title("W5"));
     let (writer, mut head) = Writer::open(&options).unwrap();
@@ -700,7 +721,9 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
       Uncarried::Id3v2,
       Uncarried::Id3v1,
       Uncarried::Encoder,
-      Uncarried::VariableBitRate,
+      Uncarried::BitRateKind {
+        read: BitRateKind::Constant,
+      },
     ];
     assert_eq!(writer.report().uncarried(), at_open);
     let first = header(Version::Mpeg1, layer, 9, 0, false, ChannelMode::Stereo);
@@ -1049,7 +1072,9 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
   let long: Vec<Vec<u8>> = (0..10).map(|index| at(9, false, index)).collect();
   let gapless = Gapless::new(576, 1000).unwrap();
   let lame = Encoder::new(b"LAME3.100").unwrap();
-  let options = Options::new(Layer::III).with_encoder(lame);
+  let options = Options::new(Layer::III)
+    .with_encoder(lame)
+    .with_bit_rate_kind(BitRateKind::Variable);
   let tagged = options.with_id3v1(Id3v1::new().with_title("W9"));
   for (frames, bytes, named) in [
     (&short[..], 1983, true),
@@ -1091,6 +1116,9 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
       Uncarried::SeekTable,
       Uncarried::AudioChecksum,
       Uncarried::Encoder,
+      Uncarried::BitRateKind {
+        read: BitRateKind::Constant
+      },
       Uncarried::LowProbeScore { chained: 3 },
     ]
   );
@@ -1156,7 +1184,7 @@ fn w10_the_fullest_report_holds_every_line() {
   let options = Options::new(Layer::III)
     .with_sink(Sink::Unseekable)
     .with_encoder(Encoder::new(b"LAME3.100").unwrap())
-    .with_vbr()
+    .with_bit_rate_kind(BitRateKind::Variable)
     .with_id3v2(
       Id3v2::new()
         .with_version(Id3v2Version::V4)
@@ -1218,7 +1246,9 @@ fn w10_the_fullest_report_holds_every_line() {
     Uncarried::SeekTable,
     Uncarried::AudioChecksum,
     Uncarried::Encoder,
-    Uncarried::VariableBitRate,
+    Uncarried::BitRateKind {
+      read: BitRateKind::Constant,
+    },
     Uncarried::FreeFormat,
     Uncarried::Gapless {
       delay: 576,
@@ -1683,7 +1713,7 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
     let (_, finished) = write(options, frames.iter().map(Vec::as_slice), |_| {});
     beside_delay(&finished)
   };
-  let seekable = Options::new(Layer::III);
+  let seekable = Options::new(Layer::III).with_bit_rate_kind(BitRateKind::Variable);
 
   // Bit by bit.
   for (bit, first, compared) in [
@@ -1759,10 +1789,10 @@ fn w14_where_ffmpeg_opens_the_stream_is_reported() {
       .collect()
   };
   let bytes = |frames: &[Vec<u8>]| frames.iter().map(Vec::len).sum::<usize>();
-  let id3v1 = Options::new(Layer::III).with_id3v1(Id3v1::new().with_title("W14"));
+  let id3v1 = seekable.with_id3v1(Id3v1::new().with_title("W14"));
   // The ID3v2 tag FFmpeg reads before its search, which counts none of it.
   let title = [TextFrame::new(FrameId::TIT2, "W14")];
-  let id3v2 = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&title));
+  let id3v2 = seekable.with_id3v2(Id3v2::new().with_text(&title));
   for (options, faster, padded, tagged) in [
     (&seekable, 0, 69, 0),
     (&seekable, 0, 70, 0),

@@ -158,7 +158,7 @@ use crate::{
   id3v1::{ID3V1_LEN, Id3v1},
   id3v2::{Head, Id3v2, Id3v2Refusal, TagGain},
   report::{Reader, Report, Uncarried},
-  xing::{Bag, Encoder, Fields, Gain, Gapless, ReplayGain, XingFrame},
+  xing::{Bag, BitRateKind, Encoder, Fields, Gain, Gapless, ReplayGain, XingFrame},
 };
 
 /// Whether the bytes a stream is written to can be written again.
@@ -182,7 +182,7 @@ pub struct Options<'a> {
   id3v1: Option<Id3v1<'a>>,
   encoder: Encoder,
   bit_rate: Option<u32>,
-  vbr: bool,
+  bit_rate_kind: Option<BitRateKind>,
 }
 
 impl<'a> Options<'a> {
@@ -196,7 +196,7 @@ impl<'a> Options<'a> {
       id3v1: None,
       encoder: Encoder::NONE,
       bit_rate: None,
-      vbr: false,
+      bit_rate_kind: None,
     }
   }
 
@@ -230,9 +230,9 @@ impl<'a> Options<'a> {
     self.bit_rate
   }
 
-  /// Whether the encoder states it coded at a variable bit rate.
-  pub const fn vbr(&self) -> bool {
-    self.vbr
+  /// The kind of bit rate the encoder states it coded at.
+  pub const fn bit_rate_kind(&self) -> Option<BitRateKind> {
+    self.bit_rate_kind
   }
 
   /// Sets whether the sink can seek back (consuming builder).
@@ -288,47 +288,69 @@ impl<'a> Options<'a> {
   }
 
   /// States the bit rate the encoder was set to, in bits a second
-  /// (consuming builder). It has one use: the reserved Xing frame is of
-  /// the bit rate nearest it — raised until the frame holds the tag — as
-  /// FFmpeg's muxer picks it by the codec parameters' bit rate, which is
-  /// zero for libmp3lame's variable bit rate (`mp3enc.c` 194–220). Not
-  /// stated, the frame is of the first audio frame's own bit rate, which
-  /// is the same choice for a constant bit rate stream.
+  /// (consuming builder). The reserved Xing frame is of the bit rate
+  /// nearest it — raised until the frame holds the tag — as FFmpeg's muxer
+  /// picks it by the codec parameters' bit rate, which is zero for
+  /// libmp3lame's variable bit rate (`mp3enc.c` 194–220). Not stated, the
+  /// frame is of the first audio frame's own bit rate, which is the same
+  /// choice for a constant bit rate stream.
+  ///
+  /// Beside [`BitRateKind::Average`] it is the average the encoder was set
+  /// to as well, and written as LAME writes it, in kbit/s and at most 255:
+  /// libmpg123 hands it over (`mpg123_info2`'s `abr_rate`), and zero where
+  /// none was stated.
   #[must_use]
   pub const fn with_bit_rate(mut self, bit_rate: u32) -> Self {
     self.bit_rate = Some(bit_rate);
     self
   }
 
-  /// States that the encoder coded at a variable bit rate (consuming
-  /// builder): the Xing frame is signed `Xing`, as LAME signs a stream it
-  /// coded so, however its frames' rates fall.
+  /// States the kind of bit rate the encoder coded at (consuming builder),
+  /// which the Xing frame holds: LAME's recording method, and the four
+  /// letters the frame is signed with.
   ///
-  /// Not stated, the frame is signed by the frames: `Info` — a constant
-  /// bit rate — where every frame, the Xing frame among them, is of one
-  /// bit rate, and `Xing` where any differs. So a variable bit rate
-  /// encoder's stream that came out of one rate — LAME's `-V 2` of
-  /// silence, all of 32 kbit/s, whose tag frame is of 128 — is signed
-  /// `Xing` by the Xing frame's rate, as LAME signs it; and one whose
-  /// frames are all of the Xing frame's own rate is signed `Info`, where
-  /// LAME signs it `Xing`. Readers that take a constant bit rate
-  /// stream's duration from its first frame's rate are right of the
-  /// second either way, as every frame is of that rate. FFmpeg states
-  /// the bit rate of a `Xing` stream by its counts and of an `Info` one
-  /// by its frames, and seeks an `Info` stream by its bytes where it is
-  /// not told to use the table (`libavformat/mp3dec.c` 364, 570–600 in
-  /// FFmpeg 9.0.1): for frames of one rate, the same rate and place.
-  /// libmpg123 states the kind of bit rate (`mpg123_info2`'s `vbr`): of
-  /// `Xing` a variable one, and of `Info` a constant one beside no encoder
-  /// named, but a variable one beside any, as it takes the LAME
-  /// extension's method of zero, unknown, for one (`src/libmpg123/parse.c`
-  /// 323–331 in mpg123 1.34.1).
+  /// libmpg123 hands the kind over (`mpg123_info2`'s `vbr`), by the method
+  /// beside an encoder string, and by the letters beside none
+  /// (`check_lame_tag`, `src/libmpg123/parse.c` 182, 276, 316–331 in
+  /// mpg123 1.34.1). FFmpeg hands no kind over: it states the bit rate of a `Xing`
+  /// stream by its counts and of an `Info` one by its frames, and seeks an
+  /// `Info` stream by its bytes where it is not told to use the table
+  /// (`libavformat/mp3dec.c` 364, 570–600 in FFmpeg 9.0.1).
   ///
-  /// A stream with no Xing frame has no place for it, and the report names
-  /// it ([`Uncarried::VariableBitRate`]).
+  /// | stated | the frames' headers | the method | the letters |
+  /// |---|---|---|---|
+  /// | [`Constant`](BitRateKind::Constant), or nothing | one bit rate, every one | 1: constant | `Info`; `Xing` where the Xing frame is of another rate |
+  /// | [`Constant`](BitRateKind::Constant), or nothing | more than one | 0: unknown | `Xing` |
+  /// | [`Average`](BitRateKind::Average) | any | 2: average | `Xing` |
+  /// | [`Variable`](BitRateKind::Variable) | any | 0: unknown | `Xing` |
+  ///
+  /// - **Nothing stated, of frames of one rate, is constant**: a fact of
+  ///   the stream. An encoder's variable bit rate stream that came out of
+  ///   one rate — LAME's `-V 2` of silence — is written so too, unless its
+  ///   kind is stated.
+  /// - **Nothing stated, of frames of more than one, is unknown.** The
+  ///   frames do not say whether their encoder held an average or varied
+  ///   freely, or whether they are two constant streams joined. libmpg123
+  ///   takes the method of zero for a variable one, and `finish` reports
+  ///   it ([`Uncarried::BitRateKind`]). A constant kind stated of such
+  ///   frames they refute: it is written as none stated, and reported so.
+  /// - **A variable kind is the method of zero, with `Xing`**: the numbers
+  ///   the format has for one each name an algorithm of LAME's (3 to 6),
+  ///   and the kind names none. libmpg123 takes it for a variable bit rate
+  ///   all the same.
+  /// - **The letters keep to the frames**: `Info` states that the first
+  ///   frame's bit rate is every frame's, which a Xing frame raised to a
+  ///   higher rate to hold the tag is not. Beside no encoder string
+  ///   libmpg123 has the letters alone: it reads an average kind, and a
+  ///   constant one behind such a frame, as variable, and `finish` reports
+  ///   it.
+  ///
+  /// A stream with no Xing frame has no place for the kind, and libmpg123
+  /// states a constant one of it; of any other the report names it
+  /// ([`Uncarried::BitRateKind`]).
   #[must_use]
-  pub const fn with_vbr(mut self) -> Self {
-    self.vbr = true;
+  pub const fn with_bit_rate_kind(mut self, kind: BitRateKind) -> Self {
+    self.bit_rate_kind = Some(kind);
     self
   }
 }
@@ -747,6 +769,8 @@ pub struct Writer {
   encoder: Encoder,
   /// The bit rate the options state, which picks the Xing frame's.
   bit_rate: Option<u32>,
+  /// The kind of bit rate the options state.
+  bit_rate_kind: Option<BitRateKind>,
   /// The head's bytes: where the Xing frame lies.
   head_len: u64,
   id3v1: Option<[u8; ID3V1_LEN]>,
@@ -768,10 +792,8 @@ pub struct Writer {
   /// no Xing frame comes before it: libmpg123 searches from its header
   /// into the next frame's ([`Uncarried::Unsynced`]).
   free_tail: [u8; 3],
-  /// Whether the Xing frame is signed `Xing`: the options state a
-  /// variable bit rate, or a frame differed in bit rate from the Xing
-  /// frame.
-  vbr: bool,
+  /// Whether a frame was of another bit rate than the first.
+  varied: bool,
   /// The frames' last 128 bytes, or all of them, at the end of the array:
   /// readers take the file's last 128 for an ID3v1 tag where they open
   /// with `TAG` ([`Uncarried::AudioReadAsId3v1`]).
@@ -856,14 +878,18 @@ impl Writer {
     if !reserves && !options.encoder.is_none() {
       report.push(Uncarried::Encoder);
     }
-    if !reserves && options.vbr {
-      report.push(Uncarried::VariableBitRate);
+    // With no Xing frame, libmpg123 states a constant kind.
+    if !reserves && let Some(BitRateKind::Average | BitRateKind::Variable) = options.bit_rate_kind {
+      report.push(Uncarried::BitRateKind {
+        read: BitRateKind::Constant,
+      });
     }
     let writer = Self {
       layer: options.layer,
       reserves,
       encoder: options.encoder,
       bit_rate: options.bit_rate,
+      bit_rate_kind: options.bit_rate_kind,
       head_len: head.len(),
       id3v1,
       report,
@@ -884,7 +910,7 @@ impl Writer {
       },
       free_len: 0,
       free_tail: [0; 3],
-      vbr: options.vbr,
+      varied: false,
       end: [0; ID3V1_LEN],
       audio_crc: 0,
       gapless: None,
@@ -1111,10 +1137,9 @@ impl Writer {
         self.report.push(Uncarried::Unsynced);
       }
     }
-    self.vbr |= self
-      .xing
-      .as_ref()
-      .is_some_and(|xing| xing.header().bit_rate_index() != header.bit_rate_index());
+    self.varied |= self
+      .first
+      .is_some_and(|first| first.bit_rate_index() != header.bit_rate_index());
     // The first two frames alike to FFmpeg, where it searches for them.
     let masked = header.bits() & MP3_MASK;
     let opening = &mut self.opening;
@@ -1149,6 +1174,8 @@ impl Writer {
     let Self {
       reserves,
       encoder,
+      bit_rate,
+      bit_rate_kind,
       head_len,
       id3v1,
       mut report,
@@ -1160,7 +1187,7 @@ impl Writer {
       samples,
       opening,
       probe,
-      vbr,
+      varied,
       end,
       audio_crc,
       gapless,
@@ -1204,8 +1231,34 @@ impl Writer {
           }
           None => None,
         };
+        // The kind: as stated, or a constant one of frames of one rate. Of
+        // more than one they do not say it, and refute a constant one.
+        let kind = match bit_rate_kind {
+          None if !varied => Some(BitRateKind::Constant),
+          Some(BitRateKind::Constant) if varied => None,
+          stated => stated,
+        };
+        // `Info` states that the Xing frame's bit rate is every frame's.
+        let alike = first
+          .is_some_and(|first| first.bit_rate_index() == frame.header().bit_rate_index())
+          && !varied;
+        let signed_xing = !alike || kind != Some(BitRateKind::Constant);
+        // libmpg123 reads the method beside an encoder string, and the
+        // letters beside none. Named where it reads another kind.
+        let read = match kind {
+          Some(BitRateKind::Average) if !encoder.is_none() => BitRateKind::Average,
+          Some(BitRateKind::Constant) if !encoder.is_none() || !signed_xing => {
+            BitRateKind::Constant
+          }
+          _ => BitRateKind::Variable,
+        };
+        if kind != Some(read) {
+          report.push(Uncarried::BitRateKind { read });
+        }
         frame.fill(&Fields {
-          vbr,
+          xing: signed_xing,
+          kind,
+          average: bit_rate.filter(|_| matches!(kind, Some(BitRateKind::Average))),
           frames: frames as u32,
           bytes: bytes as u32,
           toc: bag.toc(bytes),
@@ -1297,8 +1350,15 @@ impl Writer {
         if reserves && !encoder.is_none() {
           report.push(Uncarried::Encoder);
         }
-        if reserves && vbr {
-          report.push(Uncarried::VariableBitRate);
+        if varied
+          || matches!(
+            bit_rate_kind,
+            Some(BitRateKind::Average | BitRateKind::Variable)
+          )
+        {
+          report.push(Uncarried::BitRateKind {
+            read: BitRateKind::Constant,
+          });
         }
         if let Some(gapless) = gapless {
           report.push(Uncarried::Gapless {

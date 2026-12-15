@@ -15,119 +15,17 @@ mod support;
 
 use std::{
   num::NonZeroU8,
-  path::PathBuf,
   process::{Command, Stdio},
 };
 
 use mpegoat::{
-  Encoder, FrameHeader, FrameRefusal, Gain, Gapless, Id3v1, Id3v2Version, Layer, Options,
-  ReplayGain, Sink, Uncarried, Writer,
+  BitRateKind, Encoder, FrameHeader, FrameRefusal, Gain, Gapless, Id3v1, Id3v2Version, Layer,
+  Options, ReplayGain, Sink, Uncarried, Writer,
 };
-use support::{ChapterSizes, Corpus, OwnedFrame, OwnedTag, Parsed, beside_delay, crc16, write};
-
-/// The `lame` CLI, and a directory for what it makes.
-struct Lame {
-  dir: tempfile::TempDir,
-}
-
-impl Lame {
-  /// The CLI.
-  ///
-  /// # Panics
-  ///
-  /// Where it is not installed: a law that asks for it never passes
-  /// without running.
-  fn new() -> Self {
-    let runs = Command::new("lame")
-      .arg("--version")
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null())
-      .status()
-      .is_ok_and(|status| status.success());
-    assert!(runs, "this law requires the lame CLI, and it does not run");
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
-    Self { dir }
-  }
-
-  /// Writes `bytes` as the file `name`, and answers its path.
-  fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
-    let path = self.dir.path().join(name);
-    std::fs::write(&path, bytes).expect("written");
-    path
-  }
-
-  /// The MP3 file LAME makes of `wave` under `args`.
-  fn encode(&self, name: &str, wave: &[u8], args: &[&str]) -> Vec<u8> {
-    let source = self.put(&format!("{name}.wav"), wave);
-    let made = self.dir.path().join(format!("{name}.mp3"));
-    let output = Command::new("lame")
-      .arg("--quiet")
-      .args(args)
-      .arg(&source)
-      .arg(&made)
-      .stdin(Stdio::null())
-      .output()
-      .expect("lame runs");
-    assert!(
-      output.status.success(),
-      "lame {args:?} failed: {}",
-      String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::read(made).expect("LAME's file")
-  }
-}
-
-/// A WAV file of `seconds` of 16-bit digital silence.
-fn silence(sample_rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
-  let mut wave = wave(sample_rate, channels, seconds);
-  wave[44..].fill(0);
-  wave
-}
-
-/// A WAV file of `seconds` of 16-bit sound: a sweep that is loud and
-/// quiet by turns, and noise in bursts — so that a variable bit rate
-/// varies.
-fn wave(sample_rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
-  let frames = sample_rate * seconds;
-  let data_len = frames * channels as u32 * 2;
-  let mut wave = Vec::with_capacity(44 + data_len as usize);
-  wave.extend_from_slice(b"RIFF");
-  wave.extend_from_slice(&(36 + data_len).to_le_bytes());
-  wave.extend_from_slice(b"WAVEfmt ");
-  wave.extend_from_slice(&16u32.to_le_bytes());
-  wave.extend_from_slice(&1u16.to_le_bytes());
-  wave.extend_from_slice(&channels.to_le_bytes());
-  wave.extend_from_slice(&sample_rate.to_le_bytes());
-  wave.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
-  wave.extend_from_slice(&(channels * 2).to_le_bytes());
-  wave.extend_from_slice(&16u16.to_le_bytes());
-  wave.extend_from_slice(b"data");
-  wave.extend_from_slice(&data_len.to_le_bytes());
-
-  let mut state = 0x9E37_79B9_7F4A_7C15u64;
-  for n in 0..frames {
-    let t = n as f64 / sample_rate as f64;
-    let turn = core::f64::consts::TAU * t;
-    let sweep = (turn * (200.0 + 90.0 * t)).sin();
-    let level = 0.1 + 0.4 * (0.5 + 0.5 * (turn * 0.7).sin());
-    state ^= state << 13;
-    state ^= state >> 7;
-    state ^= state << 17;
-    let noise = (state >> 40) as f64 / (1u64 << 23) as f64 - 1.0;
-    let burst = if ((t * 2.0) as u64).is_multiple_of(3) {
-      0.25
-    } else {
-      0.0
-    };
-    for channel in 0..channels {
-      let side = if channel == 0 { 1.0 } else { 0.6 };
-      let sample = (level * sweep * side + burst * noise).clamp(-1.0, 1.0);
-      wave.extend_from_slice(&((sample * 32767.0) as i16).to_le_bytes());
-    }
-  }
-  wave
-}
+use support::{
+  ChapterSizes, Corpus, Lame, OwnedFrame, OwnedTag, Parsed, beside_delay, crc16, silence, wave,
+  write,
+};
 
 /// One of LAME's codings of the signal.
 struct Coding {
@@ -135,8 +33,9 @@ struct Coding {
   sample_rate: u32,
   channels: u16,
   args: &'static [&'static str],
-  /// Whether LAME calls it a variable bit rate: `Xing`, not `Info`.
-  vbr: bool,
+  /// The kind of bit rate LAME codes it at: `Info` of a constant one, and
+  /// `Xing` of the others.
+  kind: BitRateKind,
 }
 
 /// Every place a Xing tag lies at — MPEG-1, MPEG-2 and MPEG-2.5, stereo
@@ -147,56 +46,56 @@ const CODINGS: &[Coding] = &[
     sample_rate: 44_100,
     channels: 2,
     args: &["-b", "128", "--resample", "44.1"],
-    vbr: false,
+    kind: BitRateKind::Constant,
   },
   Coding {
     name: "mpeg1-stereo-vbr",
     sample_rate: 44_100,
     channels: 2,
     args: &["-V", "4", "--resample", "44.1"],
-    vbr: true,
+    kind: BitRateKind::Variable,
   },
   Coding {
     name: "mpeg1-mono-vbr",
     sample_rate: 48_000,
     channels: 1,
     args: &["-V", "6", "--resample", "48"],
-    vbr: true,
+    kind: BitRateKind::Variable,
   },
   Coding {
     name: "mpeg1-stereo-abr",
     sample_rate: 32_000,
     channels: 2,
     args: &["--abr", "112", "--resample", "32"],
-    vbr: true,
+    kind: BitRateKind::Average,
   },
   Coding {
     name: "mpeg2-stereo-cbr",
     sample_rate: 22_050,
     channels: 2,
     args: &["-b", "64", "--resample", "22.05"],
-    vbr: false,
+    kind: BitRateKind::Constant,
   },
   Coding {
     name: "mpeg2-mono-vbr",
     sample_rate: 24_000,
     channels: 1,
     args: &["-V", "7", "--resample", "24"],
-    vbr: true,
+    kind: BitRateKind::Variable,
   },
   Coding {
     name: "mpeg25-mono-cbr",
     sample_rate: 8_000,
     channels: 1,
     args: &["-b", "24", "--resample", "8"],
-    vbr: false,
+    kind: BitRateKind::Constant,
   },
   Coding {
     name: "mpeg25-stereo-vbr",
     sample_rate: 11_025,
     channels: 2,
     args: &["-V", "8", "--resample", "11.025"],
-    vbr: true,
+    kind: BitRateKind::Variable,
   },
 ];
 
@@ -204,7 +103,7 @@ const CODINGS: &[Coding] = &[
 /// LAME's frames, field by field.** For each coding, LAME's file is taken
 /// apart and its audio frames handed to the writer, told what LAME's tag
 /// tells: the encoder's string, its delay and padding, its peak and gain,
-/// and the tag frame's bit rate.
+/// the tag frame's bit rate, and the kind of bit rate LAME coded at.
 ///
 /// First, LAME's own file keeps every rule this crate writes by: its
 /// frame count leaves the tag frame out and its byte count and music
@@ -214,9 +113,10 @@ const CODINGS: &[Coding] = &[
 ///
 /// Then the two frames agree in: the tag's place and identifier (`Info`
 /// at a constant bit rate, `Xing` otherwise), the flags, the frames, the
-/// bytes, the encoder, the peak, the gain with its originator, the delay
-/// and the padding, the music length and the music CRC; and every byte
-/// after the tag frame is the same.
+/// bytes, the encoder, the recording method of a constant and of an
+/// average bit rate, the peak, the gain with its originator, the delay and
+/// the padding, the music length and the music CRC; and every byte after
+/// the tag frame is the same.
 ///
 /// And they differ in what is named here, and nothing else:
 ///
@@ -226,7 +126,8 @@ const CODINGS: &[Coding] = &[
 /// | the frame's bit rate | its own: 128, 64 or 32 kbit/s by version at a variable rate | the caller's ([`Options::with_bit_rate`]) — LAME's here |
 /// | the table of contents | from sums of bit rates, the tag frame left out, the first entry zero | from byte counts, the tag frame taken in |
 /// | the quality | its `-V` and `-q` | zero |
-/// | the revision and method, the lowpass, the encoding flags, the bit rate byte, the misc byte, the preset | the encoder's own settings | zero: a muxer does not know them |
+/// | the method of a variable bit rate | 3 to 6, its algorithm's number | zero: the kind names no algorithm |
+/// | the lowpass, the encoding flags, the bit rate byte, the misc byte, the preset | the encoder's own settings | zero: a muxer does not know them; the bit rate byte of an average kind is the tag frame's rate here, the only one LAME's file tells (law B26 states the average) |
 /// | the tag CRC | — | differs with the bytes it covers; the rule is the same |
 /// | a stream whose frames are too short for the tag | no tag frame | a frame of the next bit rate that holds it, signed `Xing` |
 #[test]
@@ -262,7 +163,11 @@ fn e1_lames_own_xing_frame_field_by_field() {
     // LAME's own file, by the rules this crate writes by.
     assert_eq!(
       &tag.id,
-      if coding.vbr { b"Xing" } else { b"Info" },
+      if coding.kind == BitRateKind::Constant {
+        b"Info"
+      } else {
+        b"Xing"
+      },
       "{what}"
     );
     assert_eq!(tag.flags, 0x0F, "{what}");
@@ -298,7 +203,8 @@ fn e1_lames_own_xing_frame_field_by_field() {
     let tag_header = FrameHeader::parse(*tag_frame.first_chunk().unwrap()).unwrap();
     let options = Options::new(Layer::III)
       .with_encoder(Encoder::new(&tag.encoder).unwrap())
-      .with_bit_rate(tag_header.bit_rate().unwrap());
+      .with_bit_rate(tag_header.bit_rate().unwrap())
+      .with_bit_rate_kind(coding.kind);
     let size = (tag.track_gain & 0x1FF) as i32;
     let gain = Gain::from_tenths(if tag.track_gain & 0x200 != 0 {
       -size
@@ -384,16 +290,20 @@ fn e1_lames_own_xing_frame_field_by_field() {
     assert!(own.toc.is_sorted() && tag.toc.is_sorted(), "{what}");
     // The encoder's own settings: zero here.
     assert_eq!(
-      (
-        own.quality,
-        own.revision,
-        own.lowpass,
-        own.encoding_flags,
-        own.bit_rate
-      ),
-      (0, 0, 0, 0, 0),
+      (own.quality, own.lowpass, own.encoding_flags),
+      (0, 0, 0),
       "{what}"
     );
+    // The method: LAME's, but for the algorithm of a variable rate; and
+    // the average, of an average kind, as stated.
+    let (method, theirs, rate) = match coding.kind {
+      BitRateKind::Constant => (1, 1..=1, 0),
+      BitRateKind::Average => (2, 2..=2, tag_header.bit_rate().unwrap() / 1000),
+      BitRateKind::Variable => (0, 3..=6, 0),
+    };
+    assert_eq!(own.revision, method, "{what}");
+    assert!(theirs.contains(&tag.revision), "{what}: {}", tag.revision);
+    assert_eq!(u32::from(own.bit_rate), rate, "{what}");
     assert_eq!((own.misc, own.mp3_gain, own.preset), (0, 0, 0), "{what}");
     assert!(
       tag.quality != 0 && tag.lowpass != 0 && tag.misc != 0,
@@ -428,7 +338,16 @@ fn e1_lames_own_xing_frame_field_by_field() {
   assert_eq!((ours.frames[0].len(), &own.id), (216, b"Xing"));
   assert_eq!(own.frames as usize, theirs.frames.len());
   assert_eq!(own.music_crc, crc16(&made));
-  assert!(written[216..] == made[..] && beside_delay(&finished).is_empty());
+  assert!(written[216..] == made[..]);
+  // Constant, as its method says; and libmpg123, which reads the four
+  // letters alone beside no encoder string, is named (law B26).
+  assert_eq!(own.revision, 1);
+  assert_eq!(
+    beside_delay(&finished),
+    [Uncarried::BitRateKind {
+      read: BitRateKind::Variable
+    }]
+  );
 
   // LAME's `-p`, a CRC after every header: its tag frame holds the tag
   // where it is without one, and is refused as LAME's own; its audio
@@ -790,7 +709,8 @@ fn e4_lames_free_format_frames_are_carried() {
 /// ExifTool stated such a file 0.53 s long, not 2.04 — takes the counts
 /// instead. LAME's `-b 128` is every frame of the tag frame's own rate,
 /// signed `Info` by both; and `Xing` where the caller says the encoder
-/// coded at a variable bit rate ([`Options::with_vbr`]).
+/// coded at a variable bit rate ([`Options::with_bit_rate_kind`]), or
+/// held an average.
 #[test]
 #[ignore = "requires the lame CLI"]
 fn e5_the_signature_is_by_the_rates_or_the_callers_word() {
@@ -829,7 +749,18 @@ fn e5_the_signature_is_by_the_rates_or_the_callers_word() {
   let audio = theirs.audio();
   for (options, signature) in [
     (Options::new(Layer::III), b"Info"),
-    (Options::new(Layer::III).with_vbr(), b"Xing"),
+    (
+      Options::new(Layer::III).with_bit_rate_kind(BitRateKind::Constant),
+      b"Info",
+    ),
+    (
+      Options::new(Layer::III).with_bit_rate_kind(BitRateKind::Average),
+      b"Xing",
+    ),
+    (
+      Options::new(Layer::III).with_bit_rate_kind(BitRateKind::Variable),
+      b"Xing",
+    ),
   ] {
     let (written, _) = write(&options, audio.iter().copied(), |_| {});
     let ours = Parsed::read(&written);
@@ -1117,7 +1048,7 @@ fn e7_a_header_across_the_first_two_frames_is_reported() {
 /// And two built here. A stream of 177-byte frames of one channel, the
 /// least a Xing frame of one channel is, whose Xing frame ends in its
 /// music CRC's low byte and its own CRC, which with the first frame's
-/// first byte read as the header — of the encoder string `E80001466`, and
+/// first byte read as the header — of the encoder string `E80002741`, and
 /// the last frame's last byte `0x07`, found by search: read wrong, and
 /// named; of no encoder string, read right. Without the Xing frame, into
 /// a sink that cannot seek, the same frames read right. And a lone frame
@@ -1201,7 +1132,7 @@ fn e8_libmpg123s_free_format_search_is_reported_at_each_edge() {
   // The 177-byte frames whose Xing frame ends as the header opens.
   let mut least = silent(mono, 177, 8);
   least[7][176] = 0x07;
-  let named = Encoder::new(b"E80001466").unwrap();
+  let named = Encoder::new(b"E80002741").unwrap();
   // The lone frame of 1000 bytes, its header again at 600.
   let mut lone = silent(stereo, 1000, 1);
   lone[0][600..604].copy_from_slice(&stereo);

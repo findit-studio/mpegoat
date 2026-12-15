@@ -1324,6 +1324,7 @@ impl Corpus {
         read["length"][1].as_i64().expect("a length"),
       ),
       vbr: read["vbr"].as_i64().expect("a kind of bit rate"),
+      abr: read["abr"].as_i64().expect("a bit rate"),
       frames: mpg123_frames_of(&read["frames"]),
     };
     Mpg123Streams {
@@ -1657,6 +1658,9 @@ pub struct Mpg123Stream {
   /// (`vbr`): `MPG123_CBR` 0, `MPG123_VBR` 1, `MPG123_ABR` 2; -1 where it
   /// states none.
   pub vbr: i64,
+  /// The average bit rate it states the encoder was set to (`abr_rate`),
+  /// in kbit/s; zero where it states none.
+  pub abr: i64,
   /// The frames decoded, as [`Corpus::mpg123_frames`] states them.
   pub frames: Vec<Mpg123Frame>,
 }
@@ -2060,4 +2064,108 @@ impl Corpus {
     self.ffmpeg(&args);
     std::fs::read(self.path(name)).expect("the reference")
   }
+}
+
+/// The `lame` CLI, and a directory for what it makes.
+pub struct Lame {
+  dir: tempfile::TempDir,
+}
+
+impl Lame {
+  /// The CLI.
+  ///
+  /// # Panics
+  ///
+  /// Where it is not installed: a law that asks for it never passes
+  /// without running.
+  pub fn new() -> Self {
+    let runs = Command::new("lame")
+      .arg("--version")
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status()
+      .is_ok_and(|status| status.success());
+    assert!(runs, "this law requires the lame CLI, and it does not run");
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
+    Self { dir }
+  }
+
+  /// Writes `bytes` as the file `name`, and answers its path.
+  pub fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = self.dir.path().join(name);
+    std::fs::write(&path, bytes).expect("written");
+    path
+  }
+
+  /// The MP3 file LAME makes of `wave` under `args`.
+  pub fn encode(&self, name: &str, wave: &[u8], args: &[&str]) -> Vec<u8> {
+    let source = self.put(&format!("{name}.wav"), wave);
+    let made = self.dir.path().join(format!("{name}.mp3"));
+    let output = Command::new("lame")
+      .arg("--quiet")
+      .args(args)
+      .arg(&source)
+      .arg(&made)
+      .stdin(Stdio::null())
+      .output()
+      .expect("lame runs");
+    assert!(
+      output.status.success(),
+      "lame {args:?} failed: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read(made).expect("LAME's file")
+  }
+}
+
+/// A WAV file of `seconds` of 16-bit digital silence.
+pub fn silence(sample_rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
+  let mut wave = wave(sample_rate, channels, seconds);
+  wave[44..].fill(0);
+  wave
+}
+
+/// A WAV file of `seconds` of 16-bit sound: a sweep that is loud and
+/// quiet by turns, and noise in bursts — so that a variable bit rate
+/// varies.
+pub fn wave(sample_rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
+  let frames = sample_rate * seconds;
+  let data_len = frames * channels as u32 * 2;
+  let mut wave = Vec::with_capacity(44 + data_len as usize);
+  wave.extend_from_slice(b"RIFF");
+  wave.extend_from_slice(&(36 + data_len).to_le_bytes());
+  wave.extend_from_slice(b"WAVEfmt ");
+  wave.extend_from_slice(&16u32.to_le_bytes());
+  wave.extend_from_slice(&1u16.to_le_bytes());
+  wave.extend_from_slice(&channels.to_le_bytes());
+  wave.extend_from_slice(&sample_rate.to_le_bytes());
+  wave.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+  wave.extend_from_slice(&(channels * 2).to_le_bytes());
+  wave.extend_from_slice(&16u16.to_le_bytes());
+  wave.extend_from_slice(b"data");
+  wave.extend_from_slice(&data_len.to_le_bytes());
+
+  let mut state = 0x9E37_79B9_7F4A_7C15u64;
+  for n in 0..frames {
+    let t = n as f64 / sample_rate as f64;
+    let turn = core::f64::consts::TAU * t;
+    let sweep = (turn * (200.0 + 90.0 * t)).sin();
+    let level = 0.1 + 0.4 * (0.5 + 0.5 * (turn * 0.7).sin());
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    let noise = (state >> 40) as f64 / (1u64 << 23) as f64 - 1.0;
+    let burst = if ((t * 2.0) as u64).is_multiple_of(3) {
+      0.25
+    } else {
+      0.0
+    };
+    for channel in 0..channels {
+      let side = if channel == 0 { 1.0 } else { 0.6 };
+      let sample = (level * sweep * side + burst * noise).clamp(-1.0, 1.0);
+      wave.extend_from_slice(&((sample * 32767.0) as i16).to_le_bytes());
+    }
+  }
+  wave
 }

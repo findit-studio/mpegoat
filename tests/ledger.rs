@@ -123,24 +123,27 @@ const LEDGER: [Row; 34] = [
   Row {
     value: "the encoder's bit rate",
     by: &["Options::with_bit_rate(bit_rate)"],
-    file: "the Xing frame's own length, and nothing else",
+    file: "the Xing frame's own length; beside an average kind, its byte of \
+           kbit/s, at most 255",
     ffmpeg: "nothing: the file is its own muxer's of that rate",
-    mpg123: "nothing: the Xing frame is no audio to it",
-    same: &["F2", "X1"],
+    mpg123: "beside an average kind and an encoder string, the average the \
+             encoder was set to (`abr_rate`)",
+    same: &["F2", "X1", "B26"],
     refused: &[],
     reported: &[],
   },
   Row {
-    value: "whether the encoder's rate varied",
-    by: &["Options::with_vbr()"],
-    file: "the Xing frame signed `Xing`, not `Info`",
-    ffmpeg: "the bit rate by the counts",
-    mpg123: "a variable bit rate (`mpg123_info2`), as it states of any \
-             stream that names its encoder: it takes the method of zero, \
-             unknown, for one",
-    same: &["E5", "B26"],
+    value: "the kind of bit rate",
+    by: &["Options::with_bit_rate_kind(kind)"],
+    file: "the recording method, 1 constant, 2 average, 0 unknown; and the \
+           Xing frame's letters, `Info` of a constant rate that is its own",
+    ffmpeg: "nothing; the bit rate of a `Xing` stream by its counts",
+    mpg123: "the kind (`mpg123_info2`'s `vbr`): the method's beside an \
+             encoder string, zero a variable one; by the letters beside \
+             none; a constant one of no Xing frame",
+    same: &["E1", "E5", "B26"],
     refused: &[],
-    reported: &[("Uncarried::VariableBitRate", "B26")],
+    reported: &[("Uncarried::BitRateKind", "B26")],
   },
   // The ID3v2 tag.
   Row {

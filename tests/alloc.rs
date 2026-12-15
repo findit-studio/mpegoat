@@ -12,8 +12,8 @@ use std::{
 };
 
 use mpegoat::{
-  ChannelMode, Chapter, Encoder, FrameId, Gain, Gapless, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
+  BitRateKind, ChannelMode, Chapter, Encoder, FrameId, Gain, Gapless, Id3v1, Id3v2, Id3v2Version,
+  Layer, Options, Picture, PictureType, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use support::{filled, header};
 
@@ -279,6 +279,7 @@ fn m1_the_writer_allocates_nothing() {
           .with_sink(sink_kind)
           .with_encoder(Encoder::LAVF_LAME)
           .with_bit_rate(128_000)
+          .with_bit_rate_kind(BitRateKind::Average)
           .with_id3v2(tag)
           .with_id3v1(
             Id3v1::new()

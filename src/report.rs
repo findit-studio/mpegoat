@@ -13,7 +13,7 @@
 //! |---|---|---|
 //! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open | MP3 into a sink that cannot seek: no Xing frame is written, as its fields are known only after the stream |
 //! | [`Uncarried::Encoder`] | at open; at `finish` | at open the same, where an encoder was named, or a layer I or II stream, which has no place for it; at `finish` a stream of no frame, whose Xing frame was never reserved |
-//! | [`Uncarried::VariableBitRate`] | at open; at `finish` | as the encoder, where the options stated a variable bit rate |
+//! | [`Uncarried::BitRateKind`] | at open; at `finish` | a kind of bit rate libmpg123 hands over otherwise: an average or a variable one stated of a stream with no Xing frame; and at `finish` an average one, or a constant one behind a Xing frame of another rate, beside no encoder string, and frames of more than one rate whose kind nobody stated |
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
@@ -44,7 +44,7 @@
 
 use core::fmt;
 
-use crate::id3v2::Place;
+use crate::{id3v2::Place, xing::BitRateKind};
 
 /// A reader the report names a line of: one that reads what was written
 /// otherwise, where the line says so of it alone.
@@ -127,12 +127,34 @@ pub enum Uncarried {
   /// The encoder's short version string the options named: the LAME
   /// extension's.
   Encoder,
-  /// The variable bit rate the options stated
-  /// ([`Options::with_vbr`](crate::Options::with_vbr)): the Xing frame's
-  /// four letters, `Xing` and not `Info`. libmpg123 states a constant bit
-  /// rate of a stream with no Xing frame (`mpg123_info2`'s `vbr`),
-  /// whatever its frames' rates are.
-  VariableBitRate,
+  /// The kind of bit rate, to mpg123, which hands over `read`
+  /// (`mpg123_info2`'s `vbr`) — of a stream of another kind, or of one
+  /// whose kind nobody stated and whose frames, of more than one bit rate,
+  /// do not say it
+  /// ([`Options::with_bit_rate_kind`](crate::Options::with_bit_rate_kind)).
+  ///
+  /// libmpg123 states a constant kind of a stream with no Xing frame,
+  /// whatever its frames' rates are, and reads a Xing frame's recording
+  /// method beside an encoder string alone (`check_lame_tag`,
+  /// `src/libmpg123/parse.c` 182, 276, 316–331 in mpg123 1.34.1): 1 as
+  /// constant, 2 as average, and any other, zero for unknown among them, as
+  /// variable. Beside none it goes by the frame's four letters: `Xing` as
+  /// variable, `Info` as constant. So it is named:
+  ///
+  /// - constant: of a stream with no Xing frame — a sink that cannot seek,
+  ///   a layer I or II stream, or no frame — where an average or a variable
+  ///   kind was stated, or the frames are of more than one bit rate;
+  /// - variable: of frames of more than one bit rate where no kind was
+  ///   stated, or a constant one, which they refute; and beside no encoder
+  ///   string of an average kind, or of a constant stream whose Xing frame
+  ///   is of a higher rate than its frames, to hold the tag, and signed
+  ///   `Xing` for it.
+  ///
+  /// FFmpeg hands over no kind of bit rate.
+  BitRateKind {
+    /// The kind mpg123 hands over.
+    read: BitRateKind,
+  },
   /// The encoder delay and padding the caller stated, without which
   /// playback is not gapless: the LAME extension's.
   Gapless {
@@ -802,9 +824,10 @@ impl fmt::Display for Uncarried {
       Self::SeekTable => f.write_str("the table of contents"),
       Self::AudioChecksum => f.write_str("the music length and CRC"),
       Self::Encoder => f.write_str("the encoder's short version string"),
-      Self::VariableBitRate => f.write_str(
-        "the variable bit rate, as stated: mpg123 takes a stream with no Xing frame for one of a \
-         constant bit rate",
+      Self::BitRateKind { read } => write!(
+        f,
+        "the kind of bit rate, to mpg123: read as {read}, which was not stated, or which the \
+         frames are not"
       ),
       Self::Gapless { delay, padding } => {
         write!(
@@ -989,8 +1012,8 @@ pub struct Report {
 
 impl Report {
   /// The most lines a report holds, which is every line there is, each
-  /// once: the Xing frame's three, the encoder and the variable bit rate
-  /// not carried; the gapless fields not carried, not heeded and past the
+  /// once: the Xing frame's three and the encoder not carried, the kind of
+  /// bit rate read otherwise; the gapless fields not carried, not heeded and past the
   /// stream, the padding below the decoder's delay, the decoder's delay
   /// dropped by each of the two readers, the count not heeded, the replay
   /// gain not carried, not heeded and raised, overridden and its peak

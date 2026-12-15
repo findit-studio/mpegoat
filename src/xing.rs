@@ -16,13 +16,13 @@
 //! | 16 | 100 | the table of contents ([`TOC_ENTRIES`]) | from the bag |
 //! | 116 | 4 | the quality indicator | zero |
 //! | 120 | 9 | the encoder's short version string | [`Encoder`] |
-//! | 129 | 1 | the tag's revision and the VBR method | zero: unknown |
+//! | 129 | 1 | the tag's revision and the recording method | zero, and by [`BitRateKind`]: 1 constant, 2 average, 0 unknown |
 //! | 130 | 1 | the lowpass filter | zero: unknown |
 //! | 131 | 4 | the peak signal amplitude | [`ReplayGain::peak`] |
 //! | 135 | 2 | the radio (track) replay gain | [`ReplayGain::track`] |
 //! | 137 | 2 | the audiophile (album) replay gain | [`ReplayGain::album`] |
 //! | 139 | 1 | the encoding flags and the ATH type | zero |
-//! | 140 | 1 | the ABR or minimal bit rate | zero: unknown |
+//! | 140 | 1 | the ABR or minimal bit rate, in kbit/s | of an average kind the bit rate the options state, at most 255; else zero: unknown |
 //! | 141 | 3 | the encoder delay and padding, twelve bits each | [`Gapless`] |
 //! | 144 | 1 | misc | zero |
 //! | 145 | 1 | the MP3 gain | zero |
@@ -45,6 +45,7 @@
 //! | the frame's bit rate | the nearest to the codec parameters' bit rate, raised until the tag fits (194–220) | the same where the caller states that rate ([`Options::with_bit_rate`](crate::Options::with_bit_rate)); else the first audio frame's, raised until the tag fits | the writer is handed frames, not codec parameters; the two agree on every constant bit rate stream |
 //! | the reserved frame, before the patch | the tag with zero counts and a straight-line table (226–277) | an `Info` tag of no flag, and zeros: no count of frames or bytes, no table; its header's original bit set against the first frame's | a stream never patched — over a sink that appends or was moved, or cut before `finish` — reads back, in libmpg123 and in FFmpeg, the frames written, on every path they read by: FFmpeg's reader skips a tag frame only of a count (`mp3dec.c` 350), and decodes a tag of zero counts as a frame of silence where the next frame's header agrees with its own in channel mode, copyright, original and emphasis (`MP3_MASK`, 425) — which the original bit never lets it; and a count of bytes would be false, and taken for the file's length or size (`XingFrame::reserve_len`) |
 //! | the encoder's name | the stream's `encoder` tag cut to nine bytes, or `Lavf` (249–259) | what the caller names, or nine zero bytes; a name with a zero before a byte that is not refused by name ([`LameRefusal::EncoderNul`]) | the writer is no part of libavformat, and names nothing the caller did not; FFmpeg's reader hands the string over to its first zero (`mp3dec.c` 296), and would drop the rest |
+//! | the recording method and the average bit rate | zeros (262, 266) | the kind stated, or a constant one of frames of one rate ([`Options::with_bit_rate_kind`](crate::Options::with_bit_rate_kind)) | libmpg123 takes zero, unknown, for a variable bit rate beside an encoder string, of a constant stream too |
 //! | a delay or padding past 4095 samples | clamped, with a log line (452–459) | refused by name where it is stated ([`LameRefusal`]) | a value written otherwise than stated is a loss |
 //! | a first packet's skip below 529 samples | a delay of zero (372) | refused by name ([`LameRefusal::Skip`]) | the tag counts the delay from the decoder's 529, and readers drop `delay + 529`: written as zero, it drops audio the packet kept |
 //! | a replay gain past ±51.1 dB | its low nine bits written (437, 444) | refused by name ([`LameRefusal::Gain`]); a gain in hundred-thousandths of a decibel judged as stated, before it is cut ([`LameRefusal::GainMicrobels`]) | the same: 51.19999 dB is past the tag's 51.1, though its tenths are not |
@@ -76,6 +77,8 @@
 //! `mp3enc.c` 292–316). So the bag always holds between 200 and 399
 //! counts evenly spread over the frames so far, and entry `i` is the count
 //! at `i` percent of the bag (law X2).
+
+use core::fmt;
 
 use crate::{crc, header::FrameHeader};
 
@@ -164,6 +167,29 @@ pub enum LameRefusal {
     /// The hundred-thousandths of a decibel offered.
     microbels: i32,
   },
+}
+
+/// The kind of bit rate an encoder coded at: the LAME extension's recording
+/// method, as far as a muxer is told it
+/// ([`Options::with_bit_rate_kind`](crate::Options::with_bit_rate_kind)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BitRateKind {
+  /// Every frame of one bit rate: LAME's `-b`.
+  Constant,
+  /// Frames of many, held to an average: LAME's `--abr`.
+  Average,
+  /// Frames of as many bits as their audio needs: LAME's `-V`.
+  Variable,
+}
+
+impl fmt::Display for BitRateKind {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::Constant => "constant",
+      Self::Average => "average",
+      Self::Variable => "variable",
+    })
+  }
 }
 
 /// The encoder's short version string: the nine bytes the LAME extension
@@ -810,9 +836,13 @@ impl Bag {
 /// What the Xing frame states of a finished stream.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Fields {
-  /// Whether the frame is signed `Xing`, for a variable bit rate; else
-  /// `Info`.
-  pub(crate) vbr: bool,
+  /// Whether the frame is signed `Xing`; else `Info`, which states that
+  /// its own bit rate is every frame's.
+  pub(crate) xing: bool,
+  /// The kind of bit rate, or `None` where it is not known.
+  pub(crate) kind: Option<BitRateKind>,
+  /// The average bit rate an average kind was set to, in bits a second.
+  pub(crate) average: Option<u32>,
   /// The audio frames.
   pub(crate) frames: u32,
   /// The stream's bytes, the Xing frame's among them.
@@ -1012,7 +1042,7 @@ impl XingFrame {
     self.bytes[..4].copy_from_slice(&self.header.to_bytes());
     let tag_at = self.tag_at;
     let tag = &mut self.bytes[tag_at..tag_at + TAG_LEN];
-    tag[..4].copy_from_slice(if fields.vbr { b"Xing" } else { b"Info" });
+    tag[..4].copy_from_slice(if fields.xing { b"Xing" } else { b"Info" });
     // Frames, bytes, table of contents, quality.
     tag[4..8].copy_from_slice(&0x0000_000Fu32.to_be_bytes());
     tag[8..12].copy_from_slice(&fields.frames.to_be_bytes());
@@ -1020,7 +1050,15 @@ impl XingFrame {
     tag[16..116].copy_from_slice(&fields.toc);
     // 116..120, the quality, stays zero.
     tag[120..129].copy_from_slice(fields.encoder.as_bytes());
-    // 129, the revision and method, and 130, the lowpass, stay zero.
+    // 129: revision 0, and the method. The format's numbers for a variable
+    // one, 3 to 6, each name an algorithm of LAME's, which nobody stated:
+    // it is zero, unknown, as is a kind not known. 130, the lowpass, stays
+    // zero.
+    tag[129] = match fields.kind {
+      Some(BitRateKind::Constant) => 1,
+      Some(BitRateKind::Average) => 2,
+      Some(BitRateKind::Variable) | None => 0,
+    };
     tag[131..135].copy_from_slice(&fields.replay_gain.peak.to_be_bytes());
     if let Some(gain) = fields.replay_gain.track {
       tag[135..137].copy_from_slice(&gain.field(1).to_be_bytes());
@@ -1028,7 +1066,9 @@ impl XingFrame {
     if let Some(gain) = fields.replay_gain.album {
       tag[137..139].copy_from_slice(&gain.field(2).to_be_bytes());
     }
-    // 139 and 140 stay zero.
+    // 139 stays zero, and 140 but for an average stated, which LAME writes
+    // at most 255 of (`VbrTag.c` 806–809 in LAME 4.0).
+    tag[140] = (fields.average.unwrap_or(0) / 1000).min(255) as u8;
     let delays = ((fields.gapless.delay as u32) << 12) | fields.gapless.padding as u32;
     tag[141..144].copy_from_slice(&delays.to_be_bytes()[1..]);
     // 144 to 147 stay zero.
@@ -1466,7 +1506,9 @@ mod tests {
         *entry = (i * 2) as u8;
       }
       let fields = Fields {
-        vbr: true,
+        xing: true,
+        kind: Some(BitRateKind::Average),
+        average: Some(160_000),
         frames: 0x0102_0304,
         bytes: 0x0506_0708,
         toc,
@@ -1501,7 +1543,8 @@ mod tests {
       assert_eq!(tag[16..116], toc);
       assert_eq!(tag[116..120], [0; 4]);
       assert_eq!(&tag[120..129], b"LAME3.100");
-      assert_eq!(tag[129..131], [0; 2]);
+      // Average, the method 2; and the lowpass, zero.
+      assert_eq!(tag[129..131], [2, 0]);
       assert_eq!(tag[131..135], [0x0A, 0x0B, 0x0C, 0x0D]);
       // The radio gain, determined automatically; the audiophile, with
       // the originator FFmpeg's muxer writes: none.
@@ -1510,7 +1553,8 @@ mod tests {
         (0x2000u16 | 0x0C00 | 0x200 | 65).to_be_bytes()
       );
       assert_eq!(tag[137..139], (0x4000u16 | 31).to_be_bytes());
-      assert_eq!(tag[139..141], [0; 2]);
+      // The average of 160 kbit/s.
+      assert_eq!(tag[139..141], [0, 160]);
       // 576 = 0x240, 1200 = 0x4B0.
       assert_eq!(tag[141..144], [0x24, 0x04, 0xB0]);
       assert_eq!(tag[144..148], [0; 4]);
@@ -1529,7 +1573,9 @@ mod tests {
       // A constant bit rate stream's is `Info`.
       let mut info = XingFrame::reserve(header, first).unwrap();
       info.fill(&Fields {
-        vbr: false,
+        xing: false,
+        kind: Some(BitRateKind::Constant),
+        average: None,
         frames: 1,
         bytes: 1,
         toc,

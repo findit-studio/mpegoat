@@ -26,4 +26,4 @@ pub use id3v2::{
 };
 pub use report::{Id3v1Field, Reader, Report, Uncarried};
 pub use writer::{Finished, FrameRefusal, OpenError, Options, Patch, Sink, Writer, Yielded};
-pub use xing::{Encoder, Gain, Gapless, LameRefusal, Originator, ReplayGain};
+pub use xing::{BitRateKind, Encoder, Gain, Gapless, LameRefusal, Originator, ReplayGain};

@@ -21,14 +21,14 @@ mod support;
 use std::path::Path;
 
 use mpegoat::{
-  ChannelMode, Chapter, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Id3v1,
-  Id3v1Field, Id3v2, Id3v2Refusal, Id3v2Version, Layer, OpenError, Options, Originator, Picture,
-  PictureType, Place, Reader, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
+  BitRateKind, ChannelMode, Chapter, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless,
+  Id3v1, Id3v1Field, Id3v2, Id3v2Refusal, Id3v2Version, Layer, OpenError, Options, Originator,
+  Picture, PictureType, Place, Reader, ReplayGain, Sink, TextFrame, Uncarried, Version, Writer,
 };
 use serde_json::Value;
 use support::{
-  ChapterSizes, Corpus, Mpg123Length, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES, TaggedEnd,
-  beside_delay, header, probe_report, silent, write,
+  ChapterSizes, Corpus, Lame, Mpg123Length, Mpg123Tags, OwnedFrame, OwnedTag, Parsed, SOURCES,
+  TaggedEnd, beside_delay, header, probe_report, silent, wave, write,
 };
 
 /// The samples of each channel FFmpeg decodes `file` to.
@@ -4811,59 +4811,122 @@ fn b25_the_decoders_delay_a_reader_drops_unasked_is_reported() {
   eprintln!("B25: FFmpeg named {named_ffmpeg} times, mpg123 {named_mpg123}");
 }
 
-/// **B26 — a variable bit rate stated is what libmpg123 states, or the
-/// report names it as not carried.** LAME's 32 frames, every one of
-/// 128 kbit/s, and the same among them of 160, beside no encoder string
-/// and `LAME4.0`, with a Xing frame and with none, a variable bit rate
-/// stated and not. Opened by the file's path, and fed, libmpg123 states
-/// the kind of bit rate (`mpg123_info2`'s `vbr`): with no Xing frame a
-/// constant one, whatever was stated and whatever the frames are, so a
-/// variable one stated is named ([`Uncarried::VariableBitRate`]); with one
-/// signed `Xing` a variable one; and with one signed `Info` a constant one
-/// beside no encoder named, and beside `LAME4.0` a variable one all the
-/// same, as it takes the LAME extension's method of zero for one — which
-/// the table of `tests/ledger.rs` says, nobody having stated a kind.
+/// **B26 — the kind of bit rate libmpg123 states is the stream's, or the
+/// report names the one it states.** LAME's own three kinds — `-b 128`,
+/// `--abr 128` and `-V 2` — and its `-b 16` of 8 kHz, whose frames are too
+/// short for the tag, so that the Xing frame is of a higher rate; and
+/// LAME's frames of 128 kbit/s with those of 192 after them, whose kind
+/// nobody can state. Each beside no encoder string and `LAME4.0`, with a
+/// Xing frame and with none, with each kind stated and with none.
+///
+/// The kind a stream is of: the one stated, but for a constant one of
+/// frames of more than one rate, which is none; a constant one of frames
+/// of one rate, where none is stated; and none otherwise. Opened by the
+/// file's path, and fed, libmpg123 states that kind (`mpg123_info2`'s
+/// `vbr`) exactly where the report does not name the one it states in its
+/// place ([`Uncarried::BitRateKind`]). Of LAME's own files it states 0, 2
+/// and 1, and so of this crate's beside `LAME4.0` with the kind stated;
+/// and the average LAME was set to, of LAME's file and of this crate's,
+/// where it was stated ([`Options::with_bit_rate`]), in kbit/s and at most
+/// LAME's 255.
 #[test]
-#[ignore = "requires mpg123-tags and the ffmpeg CLI"]
-fn b26_a_variable_bit_rate_stated_is_handed_back_or_reported() {
-  /// `MPG123_CBR` and `MPG123_VBR`.
-  const KINDS: [i64; 2] = [0, 1];
+#[ignore = "requires the lame CLI and mpg123-tags"]
+fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
+  use BitRateKind::{Average, Constant, Variable};
+
+  /// `MPG123_CBR`, `MPG123_VBR` and `MPG123_ABR`.
+  const KINDS: [(i64, BitRateKind); 3] = [(0, Constant), (1, Variable), (2, Average)];
+  let lame = Lame::new();
   let corpus = Corpus::new();
-  let constant: Vec<Vec<u8>> = lame_frames(&corpus).into_iter().cycle().take(32).collect();
-  let first = FrameHeader::parse(*constant[0].first_chunk().unwrap()).unwrap();
-  assert!(constant.iter().all(|frame| frame[2] >> 4 == 9));
-  let mut varied = constant.clone();
-  varied[20] = silent(FrameHeader::from_bits(first.bits() + (1 << 12)).unwrap());
-  assert_eq!(varied[20][2] >> 4, 10);
-  for (name, frames) in [("constant", &constant), ("varied", &varied)] {
+  let coded = |name: &str, rate: u32, channels: u16, args: &[&str]| {
+    let resample = format!("{}", f64::from(rate) / 1000.0);
+    let args = [args, &["--resample", &resample]].concat();
+    let made = lame.encode(name, &wave(rate, channels, 2), &args);
+    let parsed = Parsed::read(&made);
+    let frames: Vec<Vec<u8>> = parsed.audio().iter().map(|frame| frame.to_vec()).collect();
+    (made.clone(), frames)
+  };
+  let constant = coded("constant", 44_100, 2, &["-b", "128"]);
+  let average = coded("average", 44_100, 2, &["--abr", "128"]);
+  let variable = coded("variable", 44_100, 2, &["-V", "2"]);
+  let short = coded("short", 8_000, 1, &["-b", "16"]);
+  let other = coded("other", 44_100, 2, &["-b", "192"]);
+  let joined = [constant.1.clone(), other.1].concat();
+  let streams = [
+    ("constant", Some((&constant.0, Constant, 0)), &constant.1),
+    ("average", Some((&average.0, Average, 2)), &average.1),
+    ("variable", Some((&variable.0, Variable, 1)), &variable.1),
+    ("short", None, &short.1),
+    ("joined", None, &joined),
+  ];
+  let (mut named, mut silent) = ([0; 3], [0; 3]);
+  for (name, own, frames) in streams {
+    let rate = |frame: &Vec<u8>| frame[2] >> 4;
+    let varied = frames.iter().any(|frame| rate(frame) != rate(&frames[0]));
+    assert_eq!(varied, !matches!(name, "constant" | "short"), "{name}");
+    if let Some((file, _, kind)) = own {
+      let read = corpus.mpg123_streams(&corpus.put("b26.mp3", file)).path;
+      let abr = if kind == 2 { 128 } else { 0 };
+      assert_eq!((read.vbr, read.abr), (kind, abr), "LAME's own {name}");
+    }
     for encoder in [Encoder::NONE, Encoder::new(b"LAME4.0").unwrap()] {
       for sink in [Sink::Seekable, Sink::Unseekable] {
-        for stated in [false, true] {
-          let mut options = Options::new(Layer::III)
-            .with_sink(sink)
-            .with_encoder(encoder);
-          if stated {
-            options = options.with_vbr();
-          }
-          let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-          let what = format!("{name}, {encoder:?}, {sink:?}, stated: {stated}");
-          let carried = matches!(sink, Sink::Seekable);
-          assert_eq!(
-            finished
+        for stated in [None, Some(Constant), Some(Average), Some(Variable)] {
+          for bit_rate in [None, Some(128_000), Some(320_000)] {
+            let mut options = Options::new(Layer::III)
+              .with_sink(sink)
+              .with_encoder(encoder);
+            if let Some(kind) = stated {
+              options = options.with_bit_rate_kind(kind);
+            }
+            if let Some(bit_rate) = bit_rate {
+              options = options.with_bit_rate(bit_rate);
+            }
+            assert_eq!(options.bit_rate_kind(), stated);
+            let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+            let what = format!("{name}, {encoder:?}, {sink:?}, {stated:?}, {bit_rate:?}");
+            let kind = match (stated, varied) {
+              (None, false) => Some(Constant),
+              (Some(Constant), true) => None,
+              (stated, _) => stated,
+            };
+            let lines: Vec<BitRateKind> = finished
               .report()
               .uncarried()
-              .contains(&Uncarried::VariableBitRate),
-            stated && !carried,
-            "{what}"
-          );
-          let read = corpus.mpg123_streams(&corpus.put("b26.mp3", &stream));
-          let variable = carried && (stated || name == "varied" || !encoder.is_none());
-          for (how, read) in [("path", &read.path), ("feed", &read.feed)] {
-            assert_eq!(read.frames.len(), 32, "{what}, {how}");
-            assert_eq!(read.vbr, KINDS[usize::from(variable)], "{what}, {how}");
+              .iter()
+              .filter_map(|line| match line {
+                Uncarried::BitRateKind { read } => Some(*read),
+                _ => None,
+              })
+              .collect();
+            let read = corpus.mpg123_streams(&corpus.put("b26.mp3", &stream));
+            for (how, read) in [("path", &read.path), ("feed", &read.feed)] {
+              assert_eq!(read.frames.len(), frames.len(), "{what}, {how}");
+              let (_, states) = KINDS[usize::try_from(read.vbr).expect("a kind")];
+              let expected = Some(states).filter(|_| kind != Some(states));
+              assert_eq!(lines, Vec::from_iter(expected), "{what}, {how}");
+              named[read.vbr as usize] += u32::from(expected.is_some());
+              silent[read.vbr as usize] += u32::from(expected.is_none());
+              // LAME's own answer, of a file that says as much.
+              let told = matches!(sink, Sink::Seekable) && !encoder.is_none();
+              if let Some((_, own, code)) = own
+                && told
+                && stated == Some(own)
+              {
+                assert_eq!(read.vbr, code, "{what}, {how}");
+              }
+              let average = match bit_rate {
+                Some(rate) if told && stated == Some(Average) => i64::from(rate / 1000).min(255),
+                _ => 0,
+              };
+              assert_eq!(read.abr, average, "{what}, {how}");
+            }
           }
         }
       }
     }
   }
+  // Each kind handed back, and the two it states in another's place.
+  assert!(silent.iter().all(|&count| count > 0), "{silent:?}");
+  assert!(named[0] > 0 && named[1] > 0 && named[2] == 0, "{named:?}");
 }

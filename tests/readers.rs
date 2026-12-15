@@ -13,8 +13,8 @@ mod support;
 use std::{io::Cursor, num::NonZeroU8};
 
 use mpegoat::{
-  ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v1Field, Id3v2,
-  Id3v2Version, Layer, Options, Picture, PictureType, Place, TextFrame, Uncarried, Version,
+  BitRateKind, ChannelMode, Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v1, Id3v1Field,
+  Id3v2, Id3v2Version, Layer, Options, Picture, PictureType, Place, TextFrame, Uncarried, Version,
 };
 use support::{
   Corpus, Parsed, SOURCES, beside_delay, filled, header, silent, symphonia_seek, write,
@@ -205,17 +205,19 @@ fn r1_an_independent_demuxer_reads_back_each_frame() {
       // Frames alone: nothing states a trim, and a reader takes the
       // length from the frames it counts.
       assert_eq!((read.delay, read.padding), (None, None), "{what}");
-      assert_eq!(
-        finished.report().uncarried(),
-        [
-          Uncarried::Encoder,
-          Uncarried::Gapless {
-            delay: 576,
-            padding: 1200
-          }
-        ],
-        "{what}"
-      );
+      // Of frames of more than one bit rate, nobody stated the kind.
+      let kind = (rates.len() > 1).then_some(Uncarried::BitRateKind {
+        read: BitRateKind::Constant,
+      });
+      let expected: Vec<Uncarried> = [Uncarried::Encoder]
+        .into_iter()
+        .chain(kind)
+        .chain([Uncarried::Gapless {
+          delay: 576,
+          padding: 1200,
+        }])
+        .collect();
+      assert_eq!(finished.report().uncarried(), expected, "{what}");
     }
   }
 }
@@ -246,7 +248,9 @@ fn r2_the_tags_crc_is_the_one_a_reader_checks() {
     let made = frames(version, Layer::III, 0, mode, &[6, 9, 12], 60);
     let gapless = Gapless::new(1000, 2000).unwrap();
     let stream = |encoder: Encoder| {
-      let options = Options::new(Layer::III).with_encoder(encoder);
+      let options = Options::new(Layer::III)
+        .with_encoder(encoder)
+        .with_bit_rate_kind(BitRateKind::Variable);
       let (stream, finished) = write(&options, made.iter().map(Vec::as_slice), |writer| {
         writer.set_gapless(gapless)
       });
@@ -830,7 +834,7 @@ fn r7_an_independent_reader_seeks_to_the_frame_asked_for() {
   let pictures = [Picture::new(&picture).with_kind(PictureType::FrontCover)];
   let mut seen = Vec::new();
   for tagged in [false, true] {
-    let mut options = Options::new(Layer::III);
+    let mut options = Options::new(Layer::III).with_bit_rate_kind(BitRateKind::Variable);
     if tagged {
       options = options.with_id3v2(Id3v2::new().with_pictures(&pictures));
     }
