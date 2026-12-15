@@ -3202,8 +3202,9 @@ fn c_string(bytes: &[u8]) -> Vec<u8> {
 /// within parentheses, as a text that opens with it — and the report names
 /// it exactly where FFmpeg reads otherwise than written. Of a number past `int`, the
 /// conversion is not C's to define — FFmpeg 9.0.1 on macOS names
-/// `4294967313foo` and `-4294967279tail` `Rock` — and the report names
-/// every such genre, whatever this FFmpeg reads.
+/// `4294967313foo` and `-4294967279tail` `Rock`, and hands `4294967500` and
+/// twenty-five nines over as written — and the report names every such
+/// genre as one FFmpeg may rename, whatever this FFmpeg reads.
 #[test]
 #[ignore = "requires the ffmpeg CLI and avformat-tags"]
 fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
@@ -3218,6 +3219,8 @@ fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
     ("99999999999999999999x", true),
     ("2147483648x", true),
     ("-2147483649x", true),
+    ("4294967500", true),
+    ("9999999999999999999999999", true),
     ("17", false),
     ("(17)", false),
     ("17tail", false),
@@ -3230,10 +3233,9 @@ fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
     let text = [TextFrame::new(FrameId::TCON, genre)];
     let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-    let named = finished
-      .report()
-      .uncarried()
-      .contains(&Uncarried::Id3v2GenreRenamed { at: Place::Text(0) });
+    let line = Uncarried::Id3v2GenreRenamed { at: Place::Text(0) };
+    let named = finished.report().uncarried().contains(&line);
+    assert!(line.to_string().contains("may"), "{line}");
     let read = corpus.avformat_tags(&corpus.put("b12.mp3", &stream));
     let read = read.get("genre").expect("a genre");
     let what = format!("{genre}: FFmpeg reads {:?}", String::from_utf8_lossy(read));

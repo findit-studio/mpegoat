@@ -549,13 +549,15 @@ pub enum Uncarried {
   /// 9.0.1). Of a number alone that is what the format means by it
   /// (ID3v2.4 §4.2.3; ID3v2.3 §4.2.1), and the number is not handed over
   /// all the same. A value that opens with a number past C's `int` is
-  /// named too: FFmpeg reads the number with `%d`, which C leaves
-  /// undefined there, so what it presents is the platform's to make —
-  /// FFmpeg on macOS presents `Rock` of `4294967313foo`, of
-  /// `-4294967279tail` and of `(4294967313)`.
+  /// named too, as one FFmpeg **may** read so: it reads the number with
+  /// `%d`, which C leaves undefined there, so what it presents is the
+  /// platform's to make — FFmpeg on macOS presents `Rock` of
+  /// `4294967313foo`, of `-4294967279tail` and of `(4294967313)`, and
+  /// `4294967500` as it is written.
   /// libmpg123 hands the `TCON` over as written (`process_text`,
   /// `src/libmpg123/id3.c` 465–509 in mpg123 1.34.1): its genre is the
-  /// application's to read. The first such frame.
+  /// application's to read. The first such frame: of one FFmpeg renames,
+  /// where there is one, before any it may.
   Id3v2GenreRenamed {
     /// The frame.
     at: Place,
@@ -901,7 +903,7 @@ impl fmt::Display for Uncarried {
       Self::Id3v2GenreRenamed { at } => write!(
         f,
         "the genre of {at} of the ID3v2 tag, to FFmpeg: a number, or opening with one, which \
-         FFmpeg reads as ID3v1's genre of that index"
+         FFmpeg reads as ID3v1's genre of that index — and may, of a number past C's int"
       ),
       Self::Id3v2KeyShared { at, first } => write!(
         f,

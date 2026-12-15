@@ -138,7 +138,8 @@
 //! list, of which FFmpeg reads the first value
 //! ([`Uncarried::Id3v2ValuesUnread`](crate::Uncarried::Id3v2ValuesUnread));
 //! a genre that is a number, or opens with one, which FFmpeg reads as the
-//! name of ID3v1's genre of that number
+//! name of ID3v1's genre of that number — and may, of a number past C's
+//! `int`
 //! ([`Uncarried::Id3v2GenreRenamed`](crate::Uncarried::Id3v2GenreRenamed));
 //! a frame it presents under a key that is another frame's — a `TXXX`
 //! described `TIT2`, as `title`
@@ -1050,7 +1051,6 @@ impl<'a> Id3v2<'a> {
     None
   }
 
-  /// What FFmpeg reads otherwise than it is written, added to `report`:
   /// Whether FFmpeg reads the chapter at `chapter` right, of a tag whose
   /// first zero falls in the item `zero` ([`Self::first_zero`]). Of a
   /// version 2.3 tag it misreads, the chapters before the first zero —
@@ -1086,6 +1086,7 @@ impl<'a> Id3v2<'a> {
     })
   }
 
+  /// What FFmpeg reads otherwise than it is written, added to `report`:
   /// a text frame of an empty first value, a list, a genre of a number, a
   /// frame read under another's key, one read under a key that is not its
   /// own, a version 2.4 chapter's frame it loses its place after, a chapter
@@ -1153,8 +1154,8 @@ impl<'a> Id3v2<'a> {
           .chapters
           .iter()
           .enumerate()
-          .find_map(|(chapter, entry)| {
           .filter(|(chapter, _)| self.reads_chapter(zero, *chapter))
+          .find_map(|(chapter, entry)| {
             shared_key(entry.text, false).map(|(at, first)| {
               (
                 Place::ChapterText { chapter, frame: at },
@@ -1851,7 +1852,6 @@ fn empty_values_dropped(frame: &TextFrame<'_>, version: Id3v2Version) -> bool {
 /// `libavformat/id3v1.h` in FFmpeg 9.0.1).
 const GENRE_MAX: u64 = 191;
 
-/// Whether FFmpeg reads the genre `value` otherwise than written: as the
 /// Whether FFmpeg hands a genre over as the name of a number it opens
 /// with ([`genre_renamed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1862,6 +1862,7 @@ enum Renamed {
   Perhaps,
 }
 
+/// Whether FFmpeg reads the genre `value` otherwise than written: as the
 /// name of ID3v1's genre of a number it opens with — `sscanf(dst,
 /// "(%d)")`, else `sscanf(dst, "%d")`, of at most [`GENRE_MAX`]
 /// (`read_ttag`, `libavformat/id3v2.c` 356–360 in FFmpeg 9.0.1) — the
@@ -4725,8 +4726,8 @@ mod tests {
   /// drops such a `TXXX`, its own line (I20).
   #[test]
   fn i11_what_ffmpeg_reads_otherwise_is_reported() {
-    for (value, renamed) in [
     let (surely, perhaps) = (Some(Renamed::Surely), Some(Renamed::Perhaps));
+    for (value, renamed) in [
       ("80s Pop", surely),
       ("(4)Eurodisco", surely),
       ("(17", surely),
@@ -4993,7 +4994,6 @@ mod tests {
     }
   }
 
-  /// **I22 — a frame FFmpeg presents under another frame's key is
   /// **I23 — a line names a place FFmpeg hands back, changed.** A chapter
   /// of a version 2.4 tag holding a frame of 128 bytes or more, or a list
   /// before another frame, FFmpeg drops or misreads, which its own line
@@ -5226,6 +5226,7 @@ mod tests {
     );
   }
 
+  /// **I22 — a frame FFmpeg presents under another frame's key is
   /// reported, the first of the tag's and then the chapters'.** A `TXXX`
   /// described by a name FFmpeg renames, case aside, version 2.2's in the
   /// tag alone — not by the name it gives, nor by one no frame has; a
