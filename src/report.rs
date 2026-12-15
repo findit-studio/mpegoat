@@ -16,7 +16,7 @@
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
-//! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2KeyRenamed`](Uncarried::Id3v2KeyRenamed), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that is or opens with a number, a key another frame's is read under, a key that is another frame's name, a version 2.4 chapter's frame of 128 bytes or more, a chapter of no title |
+//! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2KeyRenamed`](Uncarried::Id3v2KeyRenamed), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that is or opens with a number — which it may read, of a number past C's `int` — a key another frame's is read under, a key that is another frame's name, a version 2.4 chapter's frame of 128 bytes or more, or a list before another of its frames, a chapter of no title; each names the first place of its kind FFmpeg hands back, so nothing of a chapter it drops but that |
 //! | [`Uncarried::Id3v2ByteOrderMark`] | at open | a version 2.3 string opening with U+FEFF or U+FFFE, written as the format has it, which libmpg123 takes for a byte order mark |
 //! | [`Uncarried::Id3v2EmptyValuesDropped`], [`Uncarried::Id3v2ChaptersUnread`] | at open | a version 2.4 list opening with an empty value, of which libmpg123 drops it, and a `TXXX` of one empty value but in UTF-16, which it drops whole; chapters, which libmpg123's API has no place for |
 //! | [`Uncarried::Id3v2DescriptionTrimmed`] | at open | a picture's description ending in a space, which FFmpeg drops |
@@ -612,16 +612,24 @@ pub enum Uncarried {
     at: Place,
   },
   /// A chapter, to FFmpeg: one of a version 2.4 tag holding a text frame
-  /// of 128 bytes or more. Its size is written as every version 2.4
-  /// frame's is, in 28 synchsafe bits, and FFmpeg's reader takes a
-  /// chapter's frame's size for 32 plain bits (`read_chapter`,
-  /// `libavformat/id3v2.c` 737–741 in FFmpeg 9.0.1), which from 128 on is
-  /// more than the frame: where that runs past the chapter, it drops the
-  /// chapter whole, its title and its times with it; where not, it reads
-  /// the chapter's frames from the wrong place. 43 Chinese characters
-  /// are 129 bytes of UTF-8. mutagen reads the chapter right, and a
-  /// version 2.3 tag's frame sizes are plain, which FFmpeg reads right.
-  /// The first such frame.
+  /// after which FFmpeg's reader loses its place (`read_chapter`,
+  /// `libavformat/id3v2.c` 731–747 in FFmpeg 9.0.1).
+  ///
+  /// - One of 128 bytes or more. Its size is written as every version 2.4
+  ///   frame's is, in 28 synchsafe bits, and FFmpeg takes a chapter's
+  ///   frame's size for 32 plain bits, which from 128 on is more than the
+  ///   frame. 43 Chinese characters are 129 bytes of UTF-8.
+  /// - A list before another frame of the chapter. FFmpeg reads the list's
+  ///   first value, and the next frame from where the second begins; in the
+  ///   tag it goes to where the next frame is. A list that is the chapter's
+  ///   last frame leads nothing astray ([`Self::Id3v2ValuesUnread`]).
+  ///
+  /// Where what it then reads runs past the chapter, FFmpeg drops the
+  /// chapter whole, its title and its times with it; where not, it hands
+  /// it over with other frames. What it would have made of the chapter's
+  /// frames no other line says. mutagen reads the chapter right, and a
+  /// version 2.3 tag's frame sizes are plain, and it holds no list. The
+  /// first such frame.
   Id3v2ChapterMisread {
     /// The frame.
     at: Place,
@@ -908,7 +916,7 @@ impl fmt::Display for Uncarried {
       Self::Id3v2ChapterMisread { at } => write!(
         f,
         "{at} of the ID3v2 tag, to FFmpeg: 128 bytes or more, its synchsafe size read as \
-         plain, and the chapter dropped or misread"
+         plain, or a list before another frame, and the chapter dropped or misread"
       ),
       Self::Id3v2ChapterUntitled { chapter } => write!(
         f,

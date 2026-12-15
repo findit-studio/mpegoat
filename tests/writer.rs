@@ -1117,10 +1117,10 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// gain, one free format frame, which mpg123 finds no frame after and
 /// FFmpeg's probe chains none of; a
 /// version 2.4 tag whose text of its own is an empty value and a list
-/// that opens with one, a chapter of a genre that opens with a number, a
-/// list, a key two frames share, a key that is another frame's and a
-/// frame of 128 bytes, and a chapter of no title, and a picture whose
-/// description ends in a space; and every ID3v1 field cut, respelled and
+/// that opens with one, a chapter of a frame of 128 bytes, of which no
+/// other line says anything, a chapter of a genre that opens with a
+/// number, a key two frames share and a key that is another frame's, and
+/// one of no title, and a picture whose description ends in a space; and every ID3v1 field cut, respelled and
 /// misread, and a genre past FFmpeg's list — and the report holds every
 /// one of them, in the order they were found, none dropped.
 #[test]
@@ -1141,17 +1141,22 @@ fn w10_the_fullest_report_holds_every_line() {
     Picture::new(b"BM").with_description("kept"),
     Picture::new(b"BM").with_description("trimmed "),
   ];
-  let artists = ["Ana", "Bo"];
   let note = "w".repeat(130);
+  let misread = [
+    TextFrame::new(FrameId::TCON, "80s Pop"),
+    TextFrame::new(FrameId::new(*b"TIT3"), &note),
+  ];
   let chapter = [
     TextFrame::new(FrameId::TCON, "80s Pop"),
-    TextFrame::list(FrameId::TPE1, &artists),
     TextFrame::new(FrameId::TIT2, "Overture"),
     TextFrame::user("Title", "Ouverture"),
-    TextFrame::new(FrameId::new(*b"TIT3"), &note),
     TextFrame::user("TCMP", "1"),
   ];
-  let chapters = [Chapter::new(0, 26, &chapter), Chapter::new(26, 52, &[])];
+  let chapters = [
+    Chapter::new(0, 26, &misread),
+    Chapter::new(26, 52, &chapter),
+    Chapter::new(52, 78, &[]),
+  ];
   // 31 characters: the first ISO-8859-1's and past ASCII, the rest none
   // of ISO-8859-1's; and five for the year.
   let long = format!("é{}", "—".repeat(30));
@@ -1178,18 +1183,24 @@ fn w10_the_fullest_report_holds_every_line() {
     writer.set_gapless(Gapless::new(576, 1000).unwrap());
     writer.set_replay_gain(ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap()));
   });
-  let chapter = |frame| Place::ChapterText { chapter: 0, frame };
+  let in_chapter = |chapter, frame| Place::ChapterText { chapter, frame };
   let mut every = vec![
     Uncarried::Id3v2EmptyText { at: Place::Text(0) },
     Uncarried::Id3v2ValuesUnread { at: Place::Text(1) },
-    Uncarried::Id3v2GenreRenamed { at: chapter(0) },
-    Uncarried::Id3v2KeyShared {
-      at: chapter(3),
-      first: chapter(2),
+    Uncarried::Id3v2GenreRenamed {
+      at: in_chapter(1, 0),
     },
-    Uncarried::Id3v2KeyRenamed { at: chapter(5) },
-    Uncarried::Id3v2ChapterMisread { at: chapter(4) },
-    Uncarried::Id3v2ChapterUntitled { chapter: 1 },
+    Uncarried::Id3v2KeyShared {
+      at: in_chapter(1, 2),
+      first: in_chapter(1, 1),
+    },
+    Uncarried::Id3v2KeyRenamed {
+      at: in_chapter(1, 3),
+    },
+    Uncarried::Id3v2ChapterMisread {
+      at: in_chapter(0, 1),
+    },
+    Uncarried::Id3v2ChapterUntitled { chapter: 2 },
     Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(1) },
     Uncarried::Id3v2ChaptersUnread,
     Uncarried::Id3v2DescriptionTrimmed { picture: 1 },

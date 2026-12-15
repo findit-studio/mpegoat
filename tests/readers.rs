@@ -515,16 +515,18 @@ fn r4_an_independent_reader_reads_back_the_tag() {
       // as it is written, which is what holds the bytes to the format.
       // FFmpeg and mutagen read the empty `TPUB` as no frame, and FFmpeg
       // a list's first value alone, and titles the last chapter, of no
-      // title, `ch2` — but in the version 2.3 tag it misreads, which
-      // unsynchronisation put zeros into each chapter of, and which is
-      // named as misread: named.
+      // title, `ch2`: named — but in the version 2.3 tag it misreads, whose
+      // artist takes the first zero, and of whose frames from there on
+      // FFmpeg hands back what the line of the tag says (I23).
       let mut expected = Vec::new();
       let misread = matches!(version, Id3v2Version::V3) && unsynchronisation;
       if misread {
         expected.push(Uncarried::Id3v2Unsynchronised);
         expected.push(Uncarried::Id3v2Skipped);
       }
-      expected.push(Uncarried::Id3v2EmptyText { at: Place::Text(4) });
+      if !misread {
+        expected.push(Uncarried::Id3v2EmptyText { at: Place::Text(4) });
+      }
       if matches!(version, Id3v2Version::V4) {
         expected.push(Uncarried::Id3v2ValuesUnread { at: Place::Text(9) });
       }

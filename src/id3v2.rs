@@ -41,7 +41,7 @@
 //!
 //! | what | FFmpeg 9.0.1 | here | why |
 //! |---|---|---|---|
-//! | a `CHAP` or `CTOC` frame's size in version 2.4 | 32 plain bits (`avio_wb32`, 283, 321) | 28 synchsafe bits, as every version 2.4 frame's | the format's rule; a chapter frame of 128 bytes or more reads back at another size. FFmpeg's reader reads a chapter's own frames' sizes as plain too (`read_chapter`, `id3v2.c` 737), and misreads such a frame of 128 bytes or more, reported ([`Uncarried::Id3v2ChapterMisread`](crate::Uncarried::Id3v2ChapterMisread)) |
+//! | a `CHAP` or `CTOC` frame's size in version 2.4 | 32 plain bits (`avio_wb32`, 283, 321) | 28 synchsafe bits, as every version 2.4 frame's | the format's rule; a chapter frame of 128 bytes or more reads back at another size. FFmpeg's reader reads a chapter's own frames' sizes as plain too (`read_chapter`, `id3v2.c` 737), and misreads such a frame of 128 bytes or more, or what follows a list in the chapter, reported ([`Uncarried::Id3v2ChapterMisread`](crate::Uncarried::Id3v2ChapterMisread)) |
 //! | more than 255 chapters | the count's low byte in the `CTOC`, every chapter listed after it (274–278) | refused at open ([`Id3v2Refusal::ChapterCount`]) | the count is one byte |
 //! | the tag's size | written as zero, patched by a seek back (216–217, 439–442) | counted first, written once | one seek back in a stream, and it is the Xing frame's |
 //! | an allocation's failure | a frame written empty, its size counted (the census's A18, findit-studio/mediaio#96) | no allocation | — |
@@ -147,7 +147,9 @@
 //! of, or both under the one key
 //! ([`Uncarried::Id3v2KeyShared`](crate::Uncarried::Id3v2KeyShared)); a
 //! version 2.4 chapter's text frame of 128 bytes or more, whose size it
-//! reads as plain, dropping or misreading the chapter
+//! reads as plain, or a list before another frame of the chapter, whose
+//! values past the first it does not pass over, dropping or misreading the
+//! chapter
 //! ([`Uncarried::Id3v2ChapterMisread`](crate::Uncarried::Id3v2ChapterMisread));
 //! and a version 2.3 tag unsynchronisation put a zero into (above), of
 //! which it reads the frames before the first zero. Where FFmpeg takes
@@ -1049,56 +1051,102 @@ impl<'a> Id3v2<'a> {
   }
 
   /// What FFmpeg reads otherwise than it is written, added to `report`:
+  /// Whether FFmpeg reads the chapter at `chapter` right, of a tag whose
+  /// first zero falls in the item `zero` ([`Self::first_zero`]). Of a
+  /// version 2.3 tag it misreads, the chapters before the first zero —
+  /// none, as unsynchronisation puts zeros into each chapter's offsets,
+  /// eight bytes of `0xFF`. The chapter the first zero falls in FFmpeg
+  /// reads short by them (`read_chapter`, `libavformat/id3v2.c` 708–760 in
+  /// FFmpeg 9.0.1): it presents it, titled with its element identifier
+  /// unless a title frame lies whole before the cut, or drops it — a
+  /// misread, which [`Uncarried::Id3v2Unsynchronised`] names. Of a version
+  /// 2.4 tag, not one of a frame that leads it astray, which it drops or
+  /// misreads ([`Uncarried::Id3v2ChapterMisread`]).
+  fn reads_chapter(&self, zero: Option<usize>, chapter: usize) -> bool {
+    // The chapters follow the text frames and the table of contents.
+    let item = self.text.len() + 1 + chapter;
+    zero.is_none_or(|zero| item < zero) && self.leads_astray(chapter).is_none()
+  }
+
+  /// The first text frame of the chapter at `chapter`, of a version 2.4
+  /// tag, after which FFmpeg reads the chapter from the wrong place
+  /// (`read_chapter`, `libavformat/id3v2.c` 731–747 in FFmpeg 9.0.1): one
+  /// whose size it reads as more than it is, of 128 bytes or more
+  /// ([`CHAPTER_FRAME_PLAIN`]); or a list before another frame, as it
+  /// reads the list's first value and goes on from there, where in the tag
+  /// it goes to the next frame (`id3v2_parse`'s `avio_seek`, 1096).
+  fn leads_astray(&self, chapter: usize) -> Option<usize> {
+    if self.version != Id3v2Version::V4 {
+      return None;
+    }
+    let frames = self.chapters[chapter].text;
+    frames.iter().enumerate().position(|(index, frame)| {
+      text_len(frame, self.version) >= CHAPTER_FRAME_PLAIN
+        || (frame.values().len() > 1 && index + 1 < frames.len())
+    })
+  }
+
   /// a text frame of an empty first value, a list, a genre of a number, a
   /// frame read under another's key, one read under a key that is not its
-  /// own, a version 2.4 chapter's frame of 128 bytes or more, a chapter of
-  /// no title — each kind at its first frame, of the tag's and then its
-  /// chapters', as FFmpeg reads a chapter's frames as it reads the tag's
-  /// (`read_ttag`, `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1). And
-  /// what libmpg123 hands over otherwise: a version 2.3 string opening
-  /// with a character it takes for a byte order mark
-  /// ([`Self::byte_order_mark`]).
+  /// own, a version 2.4 chapter's frame it loses its place after, a chapter
+  /// of no title, a picture's description that ends in a space — each kind at
+  /// its first frame, of the tag's and then its chapters', as FFmpeg reads
+  /// a chapter's frames as it reads the tag's (`read_ttag`,
+  /// `libavformat/id3v2.c` 338–375 in FFmpeg 9.0.1). And what libmpg123
+  /// hands over otherwise: a version 2.3 string opening with a character it
+  /// takes for a byte order mark ([`Self::byte_order_mark`]).
+  ///
+  /// A line names a place FFmpeg hands back, changed. Of a frame it hands
+  /// nothing back of, what it would have made of it is said by no line of
+  /// its own: not of a chapter FFmpeg drops or misreads, nor of what
+  /// follows a version 2.3 tag's first zero ([`Self::reads_chapter`]),
+  /// which the lines of those name; nor of a frame whose key a frame before
+  /// it holds ([`filed_before`]), which [`Uncarried::Id3v2KeyShared`] names.
   pub(crate) fn misread(&self, report: &mut Report) {
-    let (mut empty, mut unread, mut genre) = (None, None, None);
-    let chapters = self
-      .chapters
-      .iter()
-      .enumerate()
-      .flat_map(|(chapter, entry)| {
-        entry
-          .text
+    let zero = self.first_zero();
+    let text = &self.text[..zero.map_or(self.text.len(), |zero| zero.min(self.text.len()))];
+    // The first place `find` answers of, in the frames FFmpeg hands back:
+    // the tag's, then each chapter's.
+    let first = |find: &dyn Fn(&[TextFrame<'_>], bool) -> Option<usize>| {
+      find(text, true).map(Place::Text).or_else(|| {
+        self
+          .chapters
           .iter()
           .enumerate()
-          .map(move |(frame, text)| (Place::ChapterText { chapter, frame }, text))
-      });
-    let frames = self
-      .text
-      .iter()
-      .enumerate()
-      .map(|(index, text)| (Place::Text(index), text))
-      .chain(chapters);
-    for (at, frame) in frames {
-      let first = frame.values().first().copied().unwrap_or("");
-      if empty.is_none() && frame.description.is_none() && first.is_empty() {
-        empty = Some(at);
-      }
-      if unread.is_none() && frame.values().len() > 1 {
-        unread = Some(at);
-      }
-      if genre.is_none() && frame.id == FrameId::TCON && genre_renamed(first) {
-        genre = Some(at);
-      }
-    }
-    if let Some(at) = empty {
+          .filter(|(chapter, _)| self.reads_chapter(zero, *chapter))
+          .find_map(|(chapter, entry)| {
+            find(entry.text, false).map(|frame| Place::ChapterText { chapter, frame })
+          })
+      })
+    };
+    let genre = |renamed: Renamed| {
+      first(&|frames, _| {
+        (0..frames.len()).find(|&index| {
+          let value = frames[index].values().first().copied().unwrap_or("");
+          frames[index].id == FrameId::TCON
+            && genre_renamed(value) == Some(renamed)
+            && filed(frames, index)
+        })
+      })
+    };
+    if let Some(at) = first(&|frames, _| {
+      frames
+        .iter()
+        .position(|frame| frame.description.is_none() && !gives_entry(frame))
+    }) {
       report.push(Uncarried::Id3v2EmptyText { at });
     }
-    if let Some(at) = unread {
+    if let Some(at) = first(&|frames, _| {
+      (0..frames.len())
+        .find(|&index| frames[index].values().len() > 1 && filed_before(frames, index).is_none())
+    }) {
       report.push(Uncarried::Id3v2ValuesUnread { at });
     }
-    if let Some(at) = genre {
+    // One FFmpeg renames before one it may.
+    if let Some(at) = genre(Renamed::Surely).or_else(|| genre(Renamed::Perhaps)) {
       report.push(Uncarried::Id3v2GenreRenamed { at });
     }
-    let shared = shared_key(self.text, true)
+    let shared = shared_key(text, true)
       .map(|(at, first)| (Place::Text(at), Place::Text(first)))
       .or_else(|| {
         self
@@ -1106,6 +1154,7 @@ impl<'a> Id3v2<'a> {
           .iter()
           .enumerate()
           .find_map(|(chapter, entry)| {
+          .filter(|(chapter, _)| self.reads_chapter(zero, *chapter))
             shared_key(entry.text, false).map(|(at, first)| {
               (
                 Place::ChapterText { chapter, frame: at },
@@ -1120,35 +1169,18 @@ impl<'a> Id3v2<'a> {
     if let Some((at, first)) = shared {
       report.push(Uncarried::Id3v2KeyShared { at, first });
     }
-    let renamed = renamed_key(self.text, true).map(Place::Text).or_else(|| {
-      self
-        .chapters
-        .iter()
-        .enumerate()
-        .find_map(|(chapter, entry)| {
-          renamed_key(entry.text, false).map(|frame| Place::ChapterText { chapter, frame })
-        })
-    });
-    if let Some(at) = renamed {
+    if let Some(at) = first(&renamed_key) {
       report.push(Uncarried::Id3v2KeyRenamed { at });
     }
-    if self.version == Id3v2Version::V4 {
-      let long = self
-        .chapters
-        .iter()
-        .enumerate()
-        .find_map(|(chapter, entry)| {
-          entry
-            .text
-            .iter()
-            .position(|frame| text_len(frame, self.version) >= CHAPTER_FRAME_PLAIN)
-            .map(|frame| Place::ChapterText { chapter, frame })
-        });
-      if let Some(at) = long {
-        report.push(Uncarried::Id3v2ChapterMisread { at });
-      }
+    let astray = (0..self.chapters.len()).find_map(|chapter| {
+      self
+        .leads_astray(chapter)
+        .map(|frame| Place::ChapterText { chapter, frame })
+    });
+    if let Some(at) = astray {
+      report.push(Uncarried::Id3v2ChapterMisread { at });
     }
-    if let Some(chapter) = self.untitled_chapter() {
+    if let Some(chapter) = self.untitled_chapter(zero) {
       report.push(Uncarried::Id3v2ChapterUntitled { chapter });
     }
     if let Some(at) = self.byte_order_mark() {
@@ -1169,11 +1201,17 @@ impl<'a> Id3v2<'a> {
         report.push(Uncarried::Id3v2ChaptersUnread);
       }
     }
-    if let Some(picture) = self
-      .pictures
-      .iter()
-      .position(|entry| entry.description.ends_with(' '))
-    {
+    // The pictures follow the text frames, and the table of contents and
+    // the chapters it lists.
+    let before = self.text.len()
+      + match self.chapters.len() {
+        0 => 0,
+        chapters => 1 + chapters,
+      };
+    if let Some(picture) = (0..self.pictures.len()).find(|&picture| {
+      self.pictures[picture].description.ends_with(' ')
+        && zero.is_none_or(|zero| before + picture < zero)
+    }) {
       report.push(Uncarried::Id3v2DescriptionTrimmed { picture });
     }
   }
@@ -1213,39 +1251,21 @@ impl<'a> Id3v2<'a> {
   }
 
   /// The first chapter FFmpeg titles with its element identifier, of
-  /// those it reads right: of no frame it files under `title` — a `TIT2`
-  /// of a first value, a `TXXX` of the description `title` or `TIT2`,
-  /// case aside (`avpriv_new_chapter`, `av_dict_copy`,
-  /// `libavformat/id3v2.c` 1238–1243 in FFmpeg 9.0.1). Of a version 2.3
-  /// tag FFmpeg misreads, the chapters before the first zero
-  /// ([`Self::first_zero`]) — none, as unsynchronisation puts zeros into
-  /// each chapter's offsets, eight bytes of `0xFF`. The chapter the first
-  /// zero falls in FFmpeg reads short by them (`read_chapter`, 708–760):
-  /// it presents it, titled with its element identifier unless a title
-  /// frame lies whole before the cut, or drops it — a misread, which
-  /// [`Uncarried::Id3v2Unsynchronised`] names. Of a version 2.4 tag, not
-  /// one holding a frame of 128 bytes or more
-  /// ([`Uncarried::Id3v2ChapterMisread`]).
-  fn untitled_chapter(&self) -> Option<usize> {
-    let zero = self.first_zero();
+  /// those it reads right ([`Self::reads_chapter`]): of no frame it files
+  /// under `title` — a `TIT2` of a first value, a `TXXX` of the description
+  /// `title` or `TIT2`, case aside (`avpriv_new_chapter`, `av_dict_copy`,
+  /// `libavformat/id3v2.c` 1238–1243 in FFmpeg 9.0.1).
+  fn untitled_chapter(&self, zero: Option<usize>) -> Option<usize> {
     self
       .chapters
       .iter()
       .enumerate()
       .find_map(|(chapter, entry)| {
-        // The chapters follow the text frames and the table of contents.
-        let item = self.text.len() + 1 + chapter;
-        let long = self.version == Id3v2Version::V4
-          && entry
-            .text
-            .iter()
-            .any(|frame| text_len(frame, self.version) >= CHAPTER_FRAME_PLAIN);
-        let read = zero.is_none_or(|zero| item < zero) && !long;
         let titled = entry.text.iter().any(|frame| {
           gives_entry(frame)
             && presented_key(filed_key(frame), false).eq_ignore_ascii_case(b"title")
         });
-        (read && !titled).then_some(chapter)
+        (self.reads_chapter(zero, chapter) && !titled).then_some(chapter)
       })
   }
 
@@ -1832,15 +1852,26 @@ fn empty_values_dropped(frame: &TextFrame<'_>, version: Id3v2Version) -> bool {
 const GENRE_MAX: u64 = 191;
 
 /// Whether FFmpeg reads the genre `value` otherwise than written: as the
+/// Whether FFmpeg hands a genre over as the name of a number it opens
+/// with ([`genre_renamed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renamed {
+  /// It does.
+  Surely,
+  /// It may: the number is past C's `int`.
+  Perhaps,
+}
+
 /// name of ID3v1's genre of a number it opens with — `sscanf(dst,
 /// "(%d)")`, else `sscanf(dst, "%d")`, of at most [`GENRE_MAX`]
 /// (`read_ttag`, `libavformat/id3v2.c` 356–360 in FFmpeg 9.0.1) — the
-/// number alone as any text that opens with it. And conservatively
-/// wherever the number is past C's `int`, which `%d` converts to: C
-/// leaves that conversion undefined, so the genre FFmpeg presents is the
-/// platform's to make — FFmpeg on macOS presents `Rock`, index 17, of
-/// `4294967313foo`, of `-4294967279tail` and of `(4294967313)` alike.
-fn genre_renamed(value: &str) -> bool {
+/// number alone as any text that opens with it. And perhaps, wherever the
+/// number is past C's `int`, which `%d` converts to: C leaves that
+/// conversion undefined, so the genre FFmpeg presents is the platform's to
+/// make — FFmpeg on macOS presents `Rock`, index 17, of `4294967313foo`, of
+/// `-4294967279tail` and of `(4294967313)` alike, and `4294967500` and
+/// twenty-five nines as they are written.
+fn genre_renamed(value: &str) -> Option<Renamed> {
   /// What `%d` reads: white space, a sign, and one digit or more — the
   /// number as FFmpeg's `unsigned` holds it, one below zero past every
   /// genre; `None` within, where it is past `int`; `None` without, where
@@ -1880,7 +1911,11 @@ fn genre_renamed(value: &str) -> bool {
     _ => None,
   }
   .or_else(|| number(bytes));
-  read.is_some_and(|number| number.is_none_or(|number| number <= GENRE_MAX))
+  match read? {
+    None => Some(Renamed::Perhaps),
+    Some(number) if number <= GENRE_MAX => Some(Renamed::Surely),
+    Some(_) => None,
+  }
 }
 
 /// The keys FFmpeg takes a replay gain under from the metadata it read
@@ -4691,43 +4726,47 @@ mod tests {
   #[test]
   fn i11_what_ffmpeg_reads_otherwise_is_reported() {
     for (value, renamed) in [
-      ("80s Pop", true),
-      ("(4)Eurodisco", true),
-      ("(17", true),
-      (" 17", true),
-      ("+5 x", true),
-      ("-0", true),
-      ("191x", true),
-      ("17", true),
-      ("(17)", true),
-      ("017", true),
-      ("0", true),
-      ("191", true),
-      ("(191)", true),
-      ("192", false),
-      ("(192)", false),
-      ("192x", false),
-      ("-1x", false),
-      ("Rock", false),
-      ("", false),
-      ("( 4)", true),
-      // Past `int`, where C leaves `%d` undefined: named, the number
-      // alone too — FFmpeg on macOS presents `Rock` of the first three.
-      ("4294967313foo", true),
-      ("-4294967279tail", true),
-      ("(4294967313)", true),
-      ("4294967313", true),
-      ("99999999999999999999x", true),
-      ("2147483648x", true),
-      ("2147483648", true),
-      ("(2147483648)", true),
-      ("-2147483649x", true),
-      ("(-2147483649)", true),
+    let (surely, perhaps) = (Some(Renamed::Surely), Some(Renamed::Perhaps));
+      ("80s Pop", surely),
+      ("(4)Eurodisco", surely),
+      ("(17", surely),
+      (" 17", surely),
+      ("+5 x", surely),
+      ("-0", surely),
+      ("191x", surely),
+      ("17", surely),
+      ("(17)", surely),
+      ("017", surely),
+      ("0", surely),
+      ("191", surely),
+      ("(191)", surely),
+      ("192", None),
+      ("(192)", None),
+      ("192x", None),
+      ("-1x", None),
+      ("Rock", None),
+      ("", None),
+      ("( 4)", surely),
+      // Past `int`, where C leaves `%d` undefined: FFmpeg may, the number
+      // alone too — on macOS it presents `Rock` of the first three, and
+      // the last two as they are written.
+      ("4294967313foo", perhaps),
+      ("-4294967279tail", perhaps),
+      ("(4294967313)", perhaps),
+      ("4294967313", perhaps),
+      ("99999999999999999999x", perhaps),
+      ("2147483648x", perhaps),
+      ("2147483648", perhaps),
+      ("(2147483648)", perhaps),
+      ("-2147483649x", perhaps),
+      ("(-2147483649)", perhaps),
+      ("4294967500", perhaps),
+      ("9999999999999999999999999", perhaps),
       // Within it, as before: past the list, or below zero.
-      ("2147483647x", false),
-      ("2147483647", false),
-      ("-2147483648x", false),
-      ("(-2147483648)", false),
+      ("2147483647x", None),
+      ("2147483647", None),
+      ("-2147483648x", None),
+      ("(-2147483648)", None),
     ] {
       assert_eq!(genre_renamed(value), renamed, "{value:?}");
     }
@@ -4955,6 +4994,238 @@ mod tests {
   }
 
   /// **I22 — a frame FFmpeg presents under another frame's key is
+  /// **I23 — a line names a place FFmpeg hands back, changed.** A chapter
+  /// of a version 2.4 tag holding a frame of 128 bytes or more, or a list
+  /// before another frame, FFmpeg drops or misreads, which its own line
+  /// says: no other names a key, a genre, a list, an empty text or a title
+  /// of it, and each names the first of the chapters FFmpeg reads. Of
+  /// version 2.3 both chapters are read, and the first is named. Of a version 2.3 tag unsynchronisation put a zero
+  /// into, what stands before the first zero is named, and nothing after
+  /// it. Of a frame FFmpeg drops for one before it of its key, the shared
+  /// key is named, and neither its genre nor its list. And a genre of a
+  /// number past C's `int`, which FFmpeg may hand over as written, is named
+  /// only where no other is renamed.
+  #[test]
+  fn i23_a_line_names_a_place_ffmpeg_hands_back() {
+    let user = TextFrame::user;
+    fn new<'a>(id: &[u8; 4], text: &'a str) -> TextFrame<'a> {
+      TextFrame::new(FrameId::new(*id), text)
+    }
+    let in_chapter = |chapter, frame| Place::ChapterText { chapter, frame };
+    let report = |tag: Id3v2<'_>| {
+      let mut report = Report::new();
+      tag.misread(&mut report);
+      report.uncarried().to_vec()
+    };
+
+    // The review's: a chapter FFmpeg drops, alone and before one it reads.
+    let long = "a".repeat(130);
+    let dropped = [user("TIT2", &long), new(b"TCON", "17")];
+    let read = [user("TIT2", "short"), new(b"TCON", "17")];
+    let chapters = [
+      Chapter::new(0, 400, &dropped),
+      Chapter::new(400, 800, &read),
+    ];
+    let v3 = |chapters| {
+      Id3v2::new()
+        .with_version(Id3v2Version::V3)
+        .with_chapters(chapters)
+    };
+    let v4 = |chapters| Id3v2::new().with_chapters(chapters);
+    let unread = Uncarried::Id3v2ChaptersUnread;
+    let misread = Uncarried::Id3v2ChapterMisread {
+      at: in_chapter(0, 0),
+    };
+    let key_and_genre = |chapter| {
+      [
+        Uncarried::Id3v2GenreRenamed {
+          at: in_chapter(chapter, 1),
+        },
+        Uncarried::Id3v2KeyRenamed {
+          at: in_chapter(chapter, 0),
+        },
+      ]
+    };
+    assert_eq!(report(v4(&chapters[..1])), [misread, unread]);
+    assert_eq!(
+      report(v4(&chapters)),
+      [&key_and_genre(1)[..], &[misread, unread]].concat()
+    );
+    for chapters in [&chapters[..1], &chapters] {
+      assert_eq!(
+        report(v3(chapters)),
+        [&key_and_genre(0)[..], &[unread]].concat()
+      );
+    }
+
+    // Every other line of a chapter's frames, the same: an empty text, a
+    // list, a shared key, no title.
+    let values = ["a", "b"];
+    let each = |text| {
+      [
+        new(b"TPE1", text),
+        new(b"TALB", ""),
+        user("k", "a"),
+        user("K", "b"),
+        TextFrame::list(FrameId::TPE2, &values),
+      ]
+    };
+    let (dropped, read) = (each(&long), each("short"));
+    let chapters = [
+      Chapter::new(0, 400, &dropped),
+      Chapter::new(400, 800, &read),
+    ];
+    let lines = |chapter| {
+      [
+        Uncarried::Id3v2EmptyText {
+          at: in_chapter(chapter, 1),
+        },
+        Uncarried::Id3v2ValuesUnread {
+          at: in_chapter(chapter, 4),
+        },
+        Uncarried::Id3v2KeyShared {
+          at: in_chapter(chapter, 3),
+          first: in_chapter(chapter, 2),
+        },
+      ]
+    };
+    let untitled = |chapter| Uncarried::Id3v2ChapterUntitled { chapter };
+    assert_eq!(report(v4(&chapters[..1])), [misread, unread]);
+    assert_eq!(
+      report(v4(&chapters)),
+      [&lines(1)[..], &[misread, untitled(1), unread]].concat()
+    );
+    assert_eq!(
+      report(v4(&chapters[1..])),
+      [&lines(0)[..], &[untitled(0), unread]].concat()
+    );
+
+    // A list before another frame of its chapter, after which FFmpeg loses
+    // its place as after a long frame; and as the last, which is read.
+    let list = TextFrame::list(FrameId::TPE2, &values);
+    let title = new(b"TIT2", "a");
+    for (text, lines) in [
+      (
+        [title, list, new(b"TCON", "17")],
+        &[Uncarried::Id3v2ChapterMisread {
+          at: in_chapter(0, 1),
+        }][..],
+      ),
+      (
+        [title, new(b"TCON", "17"), list],
+        &[
+          Uncarried::Id3v2ValuesUnread {
+            at: in_chapter(0, 2),
+          },
+          Uncarried::Id3v2GenreRenamed {
+            at: in_chapter(0, 1),
+          },
+        ],
+      ),
+    ] {
+      let chapters = [Chapter::new(0, 400, &text)];
+      let tag = Id3v2::new().with_chapters(&chapters);
+      assert_eq!(report(tag), [lines, &[unread]].concat());
+    }
+
+    // A version 2.3 tag with a zero put into a text frame, `U+FFEE`'s bytes
+    // `EE FF` before the next character's `E0`: the frames after it are
+    // lost, and so are the chapters and the pictures.
+    let altered = "\u{FFEE}\u{20E0}";
+    let cover = [Picture::new(b"BM").with_description("Cover  ")];
+    let genre = [new(b"TCON", "17")];
+    let chapters = [Chapter::new(0, 1, &genre)];
+    let whole = |text| {
+      Id3v2::new()
+        .with_version(Id3v2Version::V3)
+        .with_unsynchronisation(true)
+        .with_text(text)
+        .with_chapters(&chapters)
+        .with_pictures(&cover)
+    };
+    let before = [
+      user("TIT2", "a"),
+      new(b"TCON", "17"),
+      new(b"TALB", ""),
+      user("k", "a"),
+      user("K", "b"),
+      new(b"TPE1", altered),
+    ];
+    let after = [
+      new(b"TPE1", altered),
+      user("TIT2", "a"),
+      new(b"TCON", "17"),
+      new(b"TALB", ""),
+      user("k", "a"),
+      user("K", "b"),
+    ];
+    assert_eq!(whole(&before).first_zero(), Some(5));
+    assert_eq!(whole(&after).first_zero(), Some(0));
+    assert_eq!(
+      report(whole(&before)),
+      [
+        Uncarried::Id3v2EmptyText { at: Place::Text(2) },
+        Uncarried::Id3v2GenreRenamed { at: Place::Text(1) },
+        Uncarried::Id3v2KeyShared {
+          at: Place::Text(4),
+          first: Place::Text(3),
+        },
+        Uncarried::Id3v2KeyRenamed { at: Place::Text(0) },
+      ]
+    );
+    assert_eq!(report(whole(&after)), []);
+    // A picture before the one the zero falls in, and that one.
+    let pictures = [
+      Picture::new(b"BM").with_description("Cover  "),
+      Picture::new(b"BM\xFF\xE0").with_description("Back "),
+    ];
+    for (from, expected) in [
+      (0, &[Uncarried::Id3v2DescriptionTrimmed { picture: 0 }][..]),
+      (1, &[]),
+    ] {
+      let tag = Id3v2::new()
+        .with_version(Id3v2Version::V3)
+        .with_unsynchronisation(true)
+        .with_pictures(&pictures[from..]);
+      assert_eq!(tag.first_zero(), Some(1 - from));
+      assert_eq!(report(tag), expected);
+    }
+
+    // A frame FFmpeg drops for one before it of its key.
+    let of = |text: &[TextFrame<'_>]| report(Id3v2::new().with_text(text));
+    let shared = Uncarried::Id3v2KeyShared {
+      at: Place::Text(1),
+      first: Place::Text(0),
+    };
+    let renamed = Uncarried::Id3v2KeyRenamed { at: Place::Text(0) };
+    assert_eq!(
+      of(&[user("tcon", "Pop"), new(b"TCON", "17")]),
+      [shared, renamed]
+    );
+    assert_eq!(
+      of(&[user("tpe1", "a"), TextFrame::list(FrameId::TPE1, &values)]),
+      [shared, renamed]
+    );
+
+    // A genre FFmpeg may rename, and one it does, in either order.
+    let genre = |at| Uncarried::Id3v2GenreRenamed { at };
+    let (perhaps, surely) = ([new(b"TCON", "4294967500")], [new(b"TCON", "17")]);
+    let titled = [new(b"TIT2", "a"), surely[0]];
+    let chapters = [Chapter::new(0, 1, &titled)];
+    let tag = Id3v2::new().with_text(&perhaps);
+    assert_eq!(report(tag), [genre(Place::Text(0))]);
+    assert_eq!(
+      report(tag.with_chapters(&chapters)),
+      [genre(in_chapter(0, 1)), unread]
+    );
+    let titled = [new(b"TIT2", "a"), perhaps[0]];
+    let chapters = [Chapter::new(0, 1, &titled)];
+    assert_eq!(
+      report(Id3v2::new().with_text(&surely).with_chapters(&chapters)),
+      [genre(Place::Text(0)), unread]
+    );
+  }
+
   /// reported, the first of the tag's and then the chapters'.** A `TXXX`
   /// described by a name FFmpeg renames, case aside, version 2.2's in the
   /// tag alone — not by the name it gives, nor by one no frame has; a
@@ -5516,12 +5787,16 @@ mod tests {
     ] {
       let chapters = [Chapter::new(0, 1, text)];
       let tag = Id3v2::new().with_chapters(&chapters);
-      assert_eq!(tag.untitled_chapter(), untitled.then_some(0), "{text:?}");
+      assert_eq!(
+        tag.untitled_chapter(tag.first_zero()),
+        untitled.then_some(0),
+        "{text:?}"
+      );
     }
     let titled = [new("t")];
     let chapters = [Chapter::new(0, 1, &titled), Chapter::new(1, 2, &[])];
     assert_eq!(
-      Id3v2::new().with_chapters(&chapters).untitled_chapter(),
+      Id3v2::new().with_chapters(&chapters).untitled_chapter(None),
       Some(1)
     );
     // Of a version 2.4 frame FFmpeg misreads: that chapter is not read
@@ -5531,7 +5806,11 @@ mod tests {
     let chapters = [Chapter::new(0, 1, &mood)];
     for (version, untitled) in [(Id3v2Version::V4, None), (Id3v2Version::V3, Some(0))] {
       let tag = Id3v2::new().with_version(version).with_chapters(&chapters);
-      assert_eq!(tag.untitled_chapter(), untitled, "{version:?}");
+      assert_eq!(
+        tag.untitled_chapter(tag.first_zero()),
+        untitled,
+        "{version:?}"
+      );
     }
     // Of a version 2.3 tag FFmpeg misreads, none: a chapter's offsets,
     // eight bytes of `0xFF`, take zeros from unsynchronisation, so every
@@ -5544,7 +5823,7 @@ mod tests {
       .with_chapters(&chapters);
     for tag in [v3, v3.with_pictures(&picture)] {
       assert_eq!(tag.first_zero(), Some(1), "{tag:?}");
-      assert_eq!(tag.untitled_chapter(), None, "{tag:?}");
+      assert_eq!(tag.untitled_chapter(tag.first_zero()), None, "{tag:?}");
     }
   }
 
