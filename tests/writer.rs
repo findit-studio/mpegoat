@@ -1106,15 +1106,15 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// of a replay gain among them — so the tag it does not read is named
 /// one line, where six fields it misreads are six; and a layer I or II
 /// stream, which leaves out both tags, judges neither. The most is 37 —
-/// a sink that cannot seek under a named encoder of a variable bit rate, a delay and a replay
-/// gain, one free format frame, which mpg123 finds no frame after and
-/// FFmpeg's probe chains none of; a
-/// version 2.4 tag whose text of its own is an empty value and a list
-/// that opens with one, a chapter of a frame of 128 bytes, of which no
-/// other line says anything, a chapter of a genre that opens with a
-/// number, a key two frames share and a key that is another frame's, and
-/// one of no title, and a picture whose description ends in a space; and every ID3v1 field cut, respelled and
-/// misread, and a genre past FFmpeg's list — and the report holds every
+/// a sink that cannot seek under a named encoder of a variable bit rate,
+/// a delay and a replay gain, one free format frame, which mpg123 finds no
+/// frame after and FFmpeg's probe chains none of; a version 2.4 tag whose
+/// text of its own is an empty value and a list that opens with one, a
+/// chapter of a frame of 128 bytes, of which no other line says anything,
+/// a chapter of a genre that opens with a number, a key two frames share
+/// and a key that is another frame's, and one of no title, and a picture
+/// whose description ends in a space; and every ID3v1 field cut, respelled
+/// and misread, and a genre past FFmpeg's list — and the report holds every
 /// one of them, in the order they were found, none dropped.
 #[test]
 fn w10_the_fullest_report_holds_every_line() {

@@ -551,10 +551,13 @@ const LEDGER: [Row; 34] = [
       "SinkWriter::open(sink)",
       "SinkWriter::open_unseekable(sink)",
     ],
-    file: "the stream, from where the sink stands",
-    ffmpeg: "the stream, where the sink keeps the contract of `open`",
-    mpg123: "the stream, where the sink keeps the contract of `open`",
-    same: &["A1", "A2", "A7"],
+    file: "the stream, from where the sink stands; past its end, what a \
+           longer sink held",
+    ffmpeg: "the stream, where the sink keeps the contract of `open` and \
+             the caller cuts a longer one at the stream's end",
+    mpg123: "the stream, where the sink keeps the contract of `open` and \
+             the caller cuts a longer one at the stream's end",
+    same: &["A1", "A2", "A7", "A8", "B24"],
     refused: &[
       ("SinkOpenError::Refused", "A4"),
       ("WriteError::Refused", "A4"),

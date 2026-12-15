@@ -5007,12 +5007,13 @@ mod tests {
   /// before another frame, FFmpeg drops or misreads, which its own line
   /// says: no other names a key, a genre, a list, an empty text or a title
   /// of it, and each names the first of the chapters FFmpeg reads. Of
-  /// version 2.3 both chapters are read, and the first is named. Of a version 2.3 tag unsynchronisation put a zero
-  /// into, what stands before the first zero is named, and nothing after
-  /// it. Of a frame FFmpeg drops for one before it of its key, the shared
-  /// key is named, and neither its genre nor its list. And a genre of a
-  /// number past C's `int`, which FFmpeg may hand over as written, is named
-  /// only where no other is renamed.
+  /// version 2.3 both chapters are read, and the first is named. Of a
+  /// version 2.3 tag unsynchronisation put a zero into, what stands before
+  /// the first zero is named, and nothing after it. Of a frame FFmpeg drops
+  /// for one before it of its key, the shared key is named, and neither its
+  /// genre nor its list. And a genre of a number past C's `int`, which
+  /// FFmpeg may hand over as written, is named only where no other is
+  /// renamed.
   #[test]
   fn i23_a_line_names_a_place_ffmpeg_hands_back() {
     let user = TextFrame::user;
