@@ -782,10 +782,16 @@ fn w6_a_refused_first_frame_opens_nothing() {
 /// as `from_skip_samples` makes of a first packet that skips no more
 /// than the decoder's own delay; and a delay and padding of zero, which
 /// the tag cannot tell from none stated, but the writer can.
+///
+/// Under Miri, of four strings — two taken, two not — and two figures,
+/// in streams of seven frames.
 #[test]
 fn w7_a_delay_readers_will_not_heed_is_reported() {
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
-  let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
+  // Seven at the least, which FFmpeg's probe asks of a stream with no Xing
+  // frame to be sure of the file.
+  let count = if cfg!(miri) { 7 } else { 10 };
+  let frames: Vec<Vec<u8>> = (0..count).map(|index| filled(first, index)).collect();
   let gapless = Gapless::new(576, 1000).unwrap();
   let unheeded = Uncarried::GaplessUnheeded {
     delay: 576,
@@ -812,12 +818,12 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
       (written.delay() as u32, written.padding() as u32)
     );
     // First, the count, which FFmpeg drops over a pipe: of the Xing frame
-    // and ten frames, 417 bytes each. Then the rest.
+    // and the frames, 417 bytes each. Then the rest.
     let report = finished.report().uncarried();
     assert_eq!(
       report.first(),
       Some(&Uncarried::FrameCountUnheeded {
-        bytes: 11 * 417,
+        bytes: (1 + count as u32) * 417,
         by_path: false
       })
     );
@@ -833,23 +839,33 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
      and taken only beside an encoder string that opens with LAME, Lavf or Lavc"
   );
 
-  for (name, heeded) in [
+  let names = [
     (&b"LAME3.100"[..], true),
+    (b"Lavc62.11", true),
+    (b"", false),
+    (b"LAM", false),
     (b"LAME", true),
     (b"Lavf", true),
     (b"Lavf lame", true),
-    (b"Lavc62.11", true),
-    (b"", false),
     (b"lame3.100", false),
-    (b"LAM", false),
     (b"Lav", false),
     (b"mpegoat", false),
     (b"XLAME", false),
-  ] {
+  ];
+  // Every string is judged; a stream is written of each — under Miri of the
+  // first four, with the first figures and none.
+  let (written, stated) = match cfg!(miri) {
+    true => (4, &[stated[0], stated[3]][..]),
+    false => (names.len(), &stated[..]),
+  };
+  for (index, (name, heeded)) in names.into_iter().enumerate() {
     let encoder = Encoder::new(name).unwrap();
     assert_eq!(encoder.is_heeded(), heeded, "{name:?}");
+    if index >= written {
+      continue;
+    }
     let options = Options::new(Layer::III).with_encoder(encoder);
-    for gapless in stated {
+    for &gapless in stated {
       let what = format!("{name:?}, {gapless:?}");
       let report = finish(&options, Some(gapless));
       if heeded {
@@ -874,7 +890,7 @@ fn w7_a_delay_readers_will_not_heed_is_reported() {
   // No Xing frame at all: not carried, which is the other name, and not
   // both — zeros stated too; and nothing where nothing was stated.
   let unseekable = Options::new(Layer::III).with_sink(Sink::Unseekable);
-  for gapless in stated {
+  for &gapless in stated {
     let (_, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), |writer| {
       writer.set_gapless(gapless)
     });
@@ -1224,7 +1240,8 @@ fn w10_the_fullest_report_holds_every_line() {
 /// streams are joined. Of MPEG-1's 672 headers 480 are taken and 192
 /// refused, and all 672 of MPEG-2's and of 2.5's are taken, as the lower
 /// sampling frequencies have one allocation table for every rate and
-/// mode.
+/// mode. Under Miri, seven headers of each version: of MPEG-1's, five
+/// taken and two refused.
 #[test]
 fn w11_layer_two_frames_are_held_to_the_allowed_modes() {
   let allowed = |kilobits: u32, mode: ChannelMode| match kilobits {
@@ -1247,7 +1264,7 @@ fn w11_layer_two_frames_are_held_to_the_allowed_modes() {
             for protected in [false, true] {
               seen += 1;
               // Miri takes a sample: a writer a header is slow there.
-              if cfg!(miri) && seen % 23 != 0 {
+              if cfg!(miri) && seen % 89 != 0 {
                 continue;
               }
               let plain = header(version, Layer::II, index, sample_rate, padding, mode);
@@ -1297,9 +1314,13 @@ fn w11_layer_two_frames_are_held_to_the_allowed_modes() {
       }
     }
     assert_eq!(seen, 672);
-    if !cfg!(miri) {
-      assert_eq!(taken, if version == Version::Mpeg1 { 480 } else { 672 });
-    }
+    let expected = match (cfg!(miri), version) {
+      (false, Version::Mpeg1) => 480,
+      (false, _) => 672,
+      (true, Version::Mpeg1) => 5,
+      (true, _) => 7,
+    };
+    assert_eq!(taken, expected);
   }
 }
 
