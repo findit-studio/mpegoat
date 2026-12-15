@@ -62,7 +62,7 @@ const LEDGER: [Row; 34] = [
              it estimates",
     mpg123: "the layer it decodes; of layers I and II a length it guesses \
              at open",
-    same: &["F1", "F7", "F8"],
+    same: &["F1", "F7", "F8", "S1"],
     refused: &[("FrameRefusal::Layer", "W6")],
     reported: &[("Uncarried::FrameCount", "W5")],
   },
@@ -72,7 +72,7 @@ const LEDGER: [Row; 34] = [
     file: "a Xing frame, or none",
     ffmpeg: "the count's duration, or one by the bit rate",
     mpg123: "the count's length, or one it scans",
-    same: &["A1", "F1", "B20"],
+    same: &["A1", "F1", "B20", "S1"],
     refused: &[],
     reported: &[
       ("Uncarried::FrameCount", "W5"),
@@ -145,7 +145,7 @@ const LEDGER: [Row; 34] = [
     mpg123: "the kind (`mpg123_info2`'s `vbr`): the method's beside an \
              encoder string, zero a variable one; by the letters beside \
              none; a constant one of no Xing frame",
-    same: &["E1", "E5", "B26", "P1"],
+    same: &["E1", "E5", "B26", "P1", "S1"],
     refused: &[],
     reported: &[("Uncarried::BitRateKind", "B26")],
   },
@@ -414,7 +414,7 @@ const LEDGER: [Row; 34] = [
     file: "twelve bits each",
     ffmpeg: "the samples it skips and discards",
     mpg123: "the samples it leaves out",
-    same: &["B2", "B3", "F9", "B25"],
+    same: &["B2", "B3", "F9", "B25", "S1"],
     refused: &[
       ("LameRefusal::Delay", "X4"),
       ("LameRefusal::Padding", "X4"),
@@ -506,7 +506,7 @@ const LEDGER: [Row; 34] = [
     file: "as given",
     ffmpeg: "the packet",
     mpg123: "the samples it decodes",
-    same: &["F1", "R1", "W2"],
+    same: &["F1", "R1", "W2", "S1", "S2"],
     refused: &[
       ("FrameRefusal::Truncated", "W6"),
       ("FrameRefusal::Length", "W12"),
@@ -620,7 +620,7 @@ const SOURCES: [&str; 8] = [
 ];
 
 /// Where its laws are.
-const LAWS: [&str; 9] = [
+const LAWS: [&str; 10] = [
   include_str!("alloc.rs"),
   include_str!("ffmpeg.rs"),
   include_str!("io.rs"),
@@ -629,6 +629,7 @@ const LAWS: [&str; 9] = [
   include_str!("pairs.rs"),
   include_str!("readback.rs"),
   include_str!("readers.rs"),
+  include_str!("truth.rs"),
   include_str!("writer.rs"),
 ];
 

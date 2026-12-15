@@ -170,7 +170,10 @@ pub enum Uncarried {
     read: BitRateKind,
   },
   /// The encoder delay and padding the caller stated, without which
-  /// playback is not gapless: the LAME extension's.
+  /// playback is not gapless: the LAME extension's. Of layers I and II a
+  /// delay and a padding of zero are what a stream without any is played
+  /// by, and are not named; of layer III they are, as its decoder's own
+  /// 529 samples are dropped only where the two are stated.
   Gapless {
     /// The delay stated, in samples.
     delay: u16,
@@ -431,10 +434,18 @@ pub enum Uncarried {
   /// each channel are not the source's in FFmpeg, 1,729 of them silence,
   /// and the first 3,275 in libmpg123, 2,352 of them.
   ///
-  /// Start the cut early, by as many frames as hold those bytes and one
-  /// more, and state them as the delay ([`Gapless`](crate::Gapless)): this
-  /// line is there all the same, and the readers leave the loss out. Or
-  /// encode without a reservoir (`lame --nores`).
+  /// Start the cut early, and state the frames it is early by as the delay
+  /// ([`Gapless`](crate::Gapless)): this line is there all the same, and
+  /// the readers leave the loss out. They need the frame before the cut
+  /// whole too, as a decoder carries some of each into the next: start by
+  /// that one, and by as many before it as hold 511 bytes of audio, the
+  /// farthest back a frame starts (255 at the lower sampling frequencies).
+  /// Of frames with a CRC start one more early, as libmpg123 blanks two
+  /// bytes past the side information of a frame it lacks audio of, which a
+  /// later one may hold (`layer3.c` 189 in mpg123 1.34.1). At 128 kbit/s
+  /// and 44.1 kHz that is three frames, and four with a CRC. The delay
+  /// states 4,095 samples at most, three frames and a part: where that is
+  /// too few, encode without a reservoir (`lame --nores`).
   ///
   /// The writer looks at the first frame alone, and once. **A join of two
   /// cuts loses the same at the seam, and no line says so**: there too,

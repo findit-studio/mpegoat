@@ -987,7 +987,9 @@ impl Writer {
   /// What is stated is reported as stated, [`Gapless::NONE`] too: the
   /// tag holds zeros for a delay and padding nobody stated, so the file
   /// is the same, but a caller that stated "no delay" stated something a
-  /// reader can fail to take.
+  /// reader can fail to take: the decoder's own delay is dropped beside it.
+  /// Of layers I and II none is, and a stream is played as [`Gapless::NONE`]
+  /// says with nothing written, so there it is not reported.
   pub const fn set_gapless(&mut self, gapless: Gapless) {
     self.gapless = Some(gapless);
   }
@@ -1375,7 +1377,11 @@ impl Writer {
             read: BitRateKind::Constant,
           });
         }
-        if let Some(gapless) = gapless {
+        // Of none on either side, a layer I or II stream is as stated with
+        // nothing written: its decoder adds none of its own to be counted.
+        if let Some(gapless) = gapless
+          && (self.layer == Layer::III || gapless != Gapless::NONE)
+        {
           report.push(Uncarried::Gapless {
             delay: gapless.delay(),
             padding: gapless.padding(),

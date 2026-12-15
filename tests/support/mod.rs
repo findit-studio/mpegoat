@@ -1394,9 +1394,26 @@ impl Corpus {
   /// Where `avformat-tags` is not installed: a law that asks for it never
   /// passes without running.
   pub fn avformat_read(&self, files: &[PathBuf]) -> Vec<AvRead> {
+    self.avformat("--read", files)
+  }
+
+  /// The same, and the samples FFmpeg hands over of each file, the bytes of
+  /// the decoder's floats, the channels interleaved (`avformat-tags
+  /// --open`).
+  pub fn avformat_open(&self, files: &[PathBuf]) -> Vec<(AvRead, Vec<u8>)> {
+    self
+      .avformat("--open", files)
+      .into_iter()
+      .zip(files)
+      .map(|(read, file)| (read, handed_over(file, "ffmpeg")))
+      .collect()
+  }
+
+  /// `avformat-tags` run as `mode` on `files`, and what it prints of each.
+  fn avformat(&self, mode: &str, files: &[PathBuf]) -> Vec<AvRead> {
     let output = Command::new("avformat-tags")
       .current_dir(self.dir.path())
-      .arg("--read")
+      .arg(mode)
       .args(files)
       .stdin(Stdio::null())
       .output()
@@ -1405,7 +1422,7 @@ impl Corpus {
       });
     assert!(
       output.status.success(),
-      "avformat-tags --read fails: {}",
+      "avformat-tags {mode} fails: {}",
       String::from_utf8_lossy(&output.stderr)
     );
     let name = |value: &serde_json::Value| {
@@ -1440,6 +1457,53 @@ impl Corpus {
               )
             })
             .collect(),
+        }
+      })
+      .collect();
+    assert_eq!(read.len(), files.len(), "a line of each file");
+    read
+  }
+
+  /// Each of `files` played as an application plays it through libmpg123's
+  /// API (`mpg123-tags --open`): opened by its path with the library's
+  /// default flags, gapless decoding among them, its length and its kind
+  /// of bit rate asked for before a sample is, and decoded to the end.
+  ///
+  /// # Panics
+  ///
+  /// Where `mpg123-tags` is not installed: a law that asks for it never
+  /// passes without running.
+  pub fn mpg123_open(&self, files: &[PathBuf]) -> Vec<Mpg123Open> {
+    let output = Command::new("mpg123-tags")
+      .current_dir(self.dir.path())
+      .arg("--open")
+      .args(files)
+      .stdin(Stdio::null())
+      .output()
+      .unwrap_or_else(|error| {
+        panic!("this law requires mpg123-tags (ci/tools.sh), and it does not run: {error}")
+      });
+    assert!(
+      output.status.success(),
+      "mpg123-tags --open fails: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let read: Vec<Mpg123Open> = output
+      .stdout
+      .split(|&byte| byte == b'\n')
+      .filter(|line| !line.is_empty())
+      .zip(files)
+      .map(|(line, file)| {
+        let read: serde_json::Value = serde_json::from_slice(line).expect("JSON");
+        let number = |field: &str| read[field].as_i64().expect("a number");
+        let samples = handed_over(file, "mpg123");
+        assert_eq!(samples.len() as i64, number("pcm"), "{file:?}");
+        Mpg123Open {
+          opened: number("open"),
+          length: number("length"),
+          vbr: number("vbr"),
+          end: number("end"),
+          samples,
         }
       })
       .collect();
@@ -1672,6 +1736,34 @@ pub struct Mpg123Stream {
   pub abr: i64,
   /// The frames decoded, as [`Corpus::mpg123_frames`] states them.
   pub frames: Vec<Mpg123Frame>,
+}
+
+/// The bytes a reader's tool left beside `file`, the samples it handed
+/// over, which are taken away.
+fn handed_over(file: &Path, reader: &str) -> Vec<u8> {
+  let mut name = file.as_os_str().to_owned();
+  name.push(format!(".{reader}"));
+  let bytes = std::fs::read(&name).expect("the samples");
+  std::fs::remove_file(&name).expect("removed");
+  bytes
+}
+
+/// A file as libmpg123's API plays it ([`Corpus::mpg123_open`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpg123Open {
+  /// What opening answered: `MPG123_OK`, 0.
+  pub opened: i64,
+  /// The length `mpg123_length64` states once the file is open, before a
+  /// sample is asked for; -1 where the format is never known.
+  pub length: i64,
+  /// The kind of bit rate `mpg123_info2` states then (`vbr`): 0 constant,
+  /// 1 variable, 2 average; -1 where it states none.
+  pub vbr: i64,
+  /// The code decoding ended with: [`MPG123_DONE`] at the track's end.
+  pub end: i64,
+  /// The samples it hands over, the bytes of its 16-bit integers, the
+  /// channels interleaved.
+  pub samples: Vec<u8>,
 }
 
 /// A file as libmpg123's API reads it as a stream: by its path, and fed
