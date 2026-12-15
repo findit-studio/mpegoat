@@ -48,6 +48,16 @@ static CHAPTERS: [Chapter<'_>; 1] = [Chapter::new(1, 1000, &NAME)];
 /// A JPEG's signature, with one byte pair unsynchronisation parts.
 const JPEG: &[u8] = b"\xFF\xD8\xFF\xE0picture";
 
+/// Every picture the settings come to, each a tag's one.
+static PICTURES: [[Picture<'_>; 1]; 4] = [
+  [Picture::new(JPEG)],
+  [Picture::new(JPEG).with_kind(PictureType::FrontCover)],
+  [Picture::new(JPEG).with_description("front")],
+  [Picture::new(JPEG)
+    .with_kind(PictureType::FrontCover)
+    .with_description("front")],
+];
+
 impl Stated {
   fn new() -> Self {
     Self {
@@ -76,7 +86,8 @@ impl Stated {
   /// Hands the picture on, as `build` makes it.
   fn picture(&mut self, build: impl FnOnce(Picture<'static>) -> Picture<'static>) {
     self.picture = build(self.picture);
-    let pictures = Vec::leak(vec![self.picture]);
+    let made = |pictures: &&[Picture<'_>; 1]| pictures[0] == self.picture;
+    let pictures = PICTURES.iter().find(made).expect("one of the four");
     self.id3v2(|tag| tag.with_pictures(pictures));
   }
 
