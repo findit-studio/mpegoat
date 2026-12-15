@@ -130,7 +130,9 @@
 //! ([`Uncarried::LowProbeScore`]), of the frames as the probe reads them,
 //! each whole: a frame among the first seven holding more than two runs
 //! of four bytes alike its header ends the chain, so the writer reads
-//! those frames' bytes for them, and no others. It models MPEG audio's own
+//! those frames' bytes for them, and stops: it looks for runs in no frame
+//! after the seventh, nor in one after the chain ends, and once, at
+//! `finish`, in the Xing frame. It models MPEG audio's own
 //! score, at the round where FFmpeg settles, and no other format's: in the
 //! rounds before FFmpeg reads seven frames, where MPEG audio's scores 25
 //! at most, another format's scoring above 25 would take the file, and no
@@ -780,12 +782,17 @@ struct Probe {
 impl Probe {
   /// Takes `frame`, of `header`, the stream's `index`th from naught,
   /// starting `at` bytes after the first.
+  ///
+  /// It reads every byte of a frame, and of the first [`PROBED`] alone:
+  /// the eighth's header closes the seventh's runs, and where a frame
+  /// before them ends the chain, none after it is read. From there a frame
+  /// costs the two comparisons that say so.
   fn take(&mut self, header: FrameHeader, frame: &[u8], index: u64, at: u64) {
-    if let Some(start) = self.at.get_mut(index as usize) {
-      *start = at;
-    }
     if self.ended || self.chained >= PROBED {
       return;
+    }
+    if let Some(start) = self.at.get_mut(index as usize) {
+      *start = at;
     }
     let bytes = header.to_bytes();
     if let Some(last) = self.last.take() {
@@ -1567,5 +1574,57 @@ mod tests {
       (finished.len(), finished.frames(), finished.samples()),
       (u64::MAX, u64::MAX, u64::MAX)
     );
+  }
+
+  /// **V2 — the probe's model stops after the seventh frame.** What a
+  /// frame costs is its bytes' reading, and the model reads a frame's only
+  /// among the first seven: handed the stream's eighth frame and the
+  /// twentieth thousandth with no byte behind their headers — which it
+  /// would fault on, read — it chains the seven all the same. So too where
+  /// the chain ends before: at a frame of three runs alike its header, the
+  /// frame after it read for its header alone, and at a free format one,
+  /// not read at all.
+  #[test]
+  fn v2_the_probes_model_stops_after_the_seventh_frame() {
+    let frame = frame();
+    let header = FrameHeader::from_bits(u32::from_be_bytes([0xFF, 0xFB, 0x90, 0x00])).unwrap();
+    let free = FrameHeader::from_bits(u32::from_be_bytes([0xFF, 0xFB, 0x00, 0x00])).unwrap();
+    let new = || Writer::open(&Options::new(Layer::III)).unwrap().0.probe;
+    let chained = |probe: Probe| probe.chained(0, None, Some(header), None);
+    let at = |index: u64| index * 417;
+
+    let mut probe = new();
+    for index in 0..7 {
+      probe.take(header, &frame, index, at(index));
+      assert_eq!(chained(probe), index as u8 + 1);
+    }
+    let seven = probe.at;
+    for index in (7..20).chain([20_000, 1 << 32]) {
+      probe.take(header, &[], index, at(index));
+      assert_eq!(chained(probe), PROBED);
+    }
+    assert_eq!(probe.at, seven, "where the seven start");
+
+    // Three runs alike the header in the second frame: the first is
+    // chained, and no more.
+    let mut emulating = frame;
+    for run in 1..4 {
+      emulating[100 * run..100 * run + 4].copy_from_slice(&header.to_bytes());
+    }
+    let mut probe = new();
+    probe.take(header, &frame, 0, at(0));
+    probe.take(header, &emulating, 1, at(1));
+    for index in 2..20 {
+      probe.take(header, &[], index, at(index));
+      assert_eq!(chained(probe), 1);
+    }
+
+    // A free format frame after one: the one is chained.
+    let mut probe = new();
+    probe.take(header, &frame, 0, at(0));
+    for index in 1..20 {
+      probe.take(free, &[], index, at(index));
+      assert_eq!(chained(probe), 1);
+    }
   }
 }
