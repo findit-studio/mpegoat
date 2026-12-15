@@ -1081,19 +1081,18 @@ pub struct Report {
 impl Report {
   /// The most lines a report holds, which is every line there is, each
   /// once: the Xing frame's three and the encoder not carried, the kind of
-  /// bit rate read otherwise; the gapless fields not carried, not heeded and past the
-  /// stream, the padding below the decoder's delay, the decoder's delay
-  /// dropped by each of the two readers, the count not heeded, the replay
-  /// gain not carried, not heeded and raised, overridden and its peak
-  /// unread to each of the two readers, and cut; the probe's low score, the
-  /// short stream, the frames skipped, free format, unsynced, the bit
-  /// reservoir cut, and the audio's end read as an ID3v1 tag —
-  /// twenty-seven; the ID3v2 tag not
-  /// carried, misread, skipped, its empty text, its list, its genre, its
-  /// shared key, its misread chapter, its untitled one, its string opening
-  /// with a byte order mark's character, its list's empty values dropped,
-  /// its chapters unread, its renamed key and its description trimmed —
-  /// fourteen; the ID3v1 tag, each of ID3v1's five fields cut and
+  /// bit rate read otherwise; the gapless fields not carried, not heeded
+  /// and past the stream, the padding below the decoder's delay, the
+  /// decoder's delay dropped by each of the two readers, the count not
+  /// heeded, the replay gain not carried, not heeded and raised, overridden
+  /// and its peak unread to each of the two readers, and cut; the probe's
+  /// low score, the short stream, the frames skipped, free format,
+  /// unsynced, the bit reservoir cut, and the audio's end read as an ID3v1
+  /// tag — twenty-seven; the ID3v2 tag not carried, misread, skipped, its
+  /// empty text, its list, its genre, its shared key, its misread chapter,
+  /// its untitled one, its string opening with a byte order mark's
+  /// character, its list's empty values dropped, its chapters unread, its
+  /// renamed key and its description trimmed — fourteen; the ID3v1 tag, each of ID3v1's five fields cut and
   /// respelled, each of its six misread, and the tag unread — eighteen.
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held

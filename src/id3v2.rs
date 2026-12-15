@@ -105,11 +105,10 @@
 //! a second text frame of one identifier or a second `TXXX` of one
 //! description, a second picture of one type and one description or a
 //! second of either file icon type (ID3v2.3 §4.15, ID3v2.4 §4.14), a 32×32
-//! file icon that
-//! does not open with such a PNG's header, more pictures than the
-//! 999 FFmpeg opens a file of, more chapters than the `CTOC` counts, a
-//! chapter that ends before it starts, and a tag past the 2²⁸ − 1 bytes
-//! its size field holds. Two pictures of one other type — two front
+//! file icon that does not open with such a PNG's header, more pictures
+//! than the 999 FFmpeg opens a file of, more chapters than the `CTOC`
+//! counts, a chapter that ends before it starts, and a tag past the
+//! 2²⁸ − 1 bytes its size field holds. Two pictures of one other type — two front
 //! covers — with descriptions of their own are the format's, and written.
 //! So are two of one description and different types, which are not: the
 //! format asks for a description of its own of every picture ("only one
@@ -4154,8 +4153,9 @@ mod tests {
   /// or `TIPL`, or ending in an empty value — at top level and in a
   /// chapter. Two pictures of one type and one description, and two of one
   /// file icon type; but two front covers of their own descriptions, the
-  /// two icon types once each, and two types of one description, taken. A version 2.3 picture description of
-  /// 64 characters, taken, and of 65 refused, which 2.4 takes.
+  /// two icon types once each, and two types of one description, taken. A
+  /// version 2.3 picture description of 64 characters, taken, and of 65
+  /// refused, which 2.4 takes.
   #[test]
   fn i9_the_formats_rules_on_strings_lists_and_pictures() {
     fn v3(tag: Id3v2<'_>) -> Id3v2<'_> {

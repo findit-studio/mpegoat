@@ -319,10 +319,10 @@ impl<'a> Options<'a> {
   /// libmpg123 hands the kind over (`mpg123_info2`'s `vbr`), by the method
   /// beside an encoder string, and by the letters beside none
   /// (`check_lame_tag`, `src/libmpg123/parse.c` 182, 276, 316–331 in
-  /// mpg123 1.34.1). FFmpeg hands no kind over: it states the bit rate of a `Xing`
-  /// stream by its counts and of an `Info` one by its frames, and seeks an
-  /// `Info` stream by its bytes where it is not told to use the table
-  /// (`libavformat/mp3dec.c` 364, 570–600 in FFmpeg 9.0.1).
+  /// mpg123 1.34.1). FFmpeg hands no kind over: it states the bit rate of
+  /// a `Xing` stream by its counts and of an `Info` one by its frames, and
+  /// seeks an `Info` stream by its bytes where it is not told to use the
+  /// table (`libavformat/mp3dec.c` 364, 570–600 in FFmpeg 9.0.1).
   ///
   /// | stated | the frames' headers | the method | the letters |
   /// |---|---|---|---|
