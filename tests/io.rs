@@ -134,7 +134,7 @@ impl Seek for Watched {
 fn a1_the_adapters_stream_is_the_writers() {
   let picture = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
   let text = [TextFrame::new(FrameId::TIT2, "A1")];
-  let pictures = [Picture::new("image/jpeg", &picture)];
+  let pictures = [Picture::new(&picture)];
   let tagged = Options::new(Layer::III)
     .with_encoder(Encoder::LAVF)
     .with_id3v2(Id3v2::new().with_text(&text).with_pictures(&pictures))

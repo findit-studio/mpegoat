@@ -738,7 +738,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
     Chapter::new(1000, 2500, &titles[1]),
     Chapter::new(2500, 3000, &titles[2]),
   ];
-  let pictures = [Picture::new("image/png", &picture)
+  let pictures = [Picture::new(&picture)
     .with_kind(PictureType::FrontCover)
     .with_description("Front")];
   for (version, unsynchronisation) in [
@@ -873,7 +873,7 @@ fn f4_ffmpegs_demuxer_reads_back_the_tags() {
   }
   data.extend_from_slice(&[0x40, 0x80, 0xC0, 0xFF]);
   assert_eq!(data.len(), 58);
-  let pictures = [Picture::new("image/bmp", &data).with_kind(PictureType::FrontCover)];
+  let pictures = [Picture::new(&data).with_kind(PictureType::FrontCover)];
   for padding in [0, 10] {
     let tag = Id3v2::new()
       .with_version(Id3v2Version::V3)
@@ -952,8 +952,9 @@ fn f5_ffmpegs_demuxer_seeks_by_the_table_of_contents() {
   let theirs = corpus.reference(source, "reference.mp3", &[]);
   let reference = Parsed::read(&theirs);
   let xing = reference.xing().expect("FFmpeg wrote a Xing frame");
-  let picture = vec![0x5Au8; 1 << 20];
-  let pictures = [Picture::new("image/jpeg", &picture).with_kind(PictureType::FrontCover)];
+  let mut picture = vec![0x5Au8; 1 << 20];
+  picture[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+  let pictures = [Picture::new(&picture).with_kind(PictureType::FrontCover)];
   let header = FrameHeader::parse(reference.audio()[0][..4].try_into().unwrap()).unwrap();
   let spf = header.samples() as u64;
   let frames = reference.audio().len() as u64;

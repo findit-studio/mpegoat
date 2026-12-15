@@ -422,15 +422,16 @@ fn values(frame: &TextFrame<'_>) -> String {
 #[test]
 fn r4_an_independent_reader_reads_back_the_tag() {
   // Bytes rich in what unsynchronisation turns on.
-  let jpeg: Vec<u8> = (0..5000u32)
-    .map(|index| match index % 7 {
+  let jpeg: Vec<u8> = [0xFF, 0xD8, 0xFF]
+    .into_iter()
+    .chain((0..5000u32).map(|index| match index % 7 {
       0 | 1 => 0xFF,
       2 => 0xE0 | (index as u8 & 0x1F),
       3 => 0x00,
       _ => (index * 31) as u8,
-    })
+    }))
     .collect();
-  let png = [0x89, b'P', b'N', b'G', 0xFF, 0xFF, 0x00, 0xFF];
+  let png = *b"\x89PNG\r\n\x1a\n\xFF\xFF\x00\xFF";
   let artists = ["Alice", "Bob ÿ"];
   let musicians = ["piano", "Alice", "drums", "Bob"];
   let made = frames(
@@ -478,11 +479,11 @@ fn r4_an_independent_reader_reads_back_the_tag() {
         ]);
       }
       let pictures = [
-        Picture::new("image/jpeg", &jpeg)
+        Picture::new(&jpeg)
           .with_kind(PictureType::FrontCover)
           .with_description(strings[1]),
-        Picture::new("image/png", &png).with_kind(PictureType::Artist),
-        Picture::new("image/gif", &[0x47]).with_description("one byte"),
+        Picture::new(&png).with_kind(PictureType::Artist),
+        Picture::new(b"GIF89a").with_description("six bytes"),
       ];
       let inner = [
         [
@@ -567,12 +568,12 @@ fn r4_an_independent_reader_reads_back_the_tag() {
       let read_pictures: Vec<&id3::frame::Picture> = read.pictures().collect();
       assert_eq!(read_pictures.len(), pictures.len(), "{what}");
       for (theirs, ours) in read_pictures.iter().zip(&pictures) {
-        assert_eq!(theirs.mime_type, ours.mime_type(), "{what}");
+        assert_eq!(Some(theirs.mime_type.as_str()), ours.mime_type(), "{what}");
         assert_eq!(u8::from(theirs.picture_type), ours.kind().byte(), "{what}");
         assert_eq!(theirs.description, ours.description(), "{what}");
         assert!(
           theirs.data == ours.data(),
-          "{what}: {}'s bytes",
+          "{what}: {:?}'s bytes",
           ours.mime_type()
         );
       }
@@ -822,8 +823,9 @@ fn r7_an_independent_reader_seeks_to_the_frame_asked_for() {
     &[9, 1, 14, 5, 11, 3],
     576,
   );
-  let picture = vec![0x5Au8; 1 << 20];
-  let pictures = [Picture::new("image/jpeg", &picture).with_kind(PictureType::FrontCover)];
+  let mut picture = vec![0x5Au8; 1 << 20];
+  picture[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+  let pictures = [Picture::new(&picture).with_kind(PictureType::FrontCover)];
   let mut seen = Vec::new();
   for tagged in [false, true] {
     let mut options = Options::new(Layer::III);

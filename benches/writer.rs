@@ -98,14 +98,15 @@ fn bench(c: &mut Criterion) {
   });
 
   // The head of a tag with a picture of one mebibyte.
-  let picture: Vec<u8> = (0..1 << 20)
+  let mut picture: Vec<u8> = (0..1 << 20)
     .map(|index: u32| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
     .collect();
+  picture[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
   let text = [
     TextFrame::new(FrameId::TIT2, "A title"),
     TextFrame::new(FrameId::TPE1, "An artist — ☃"),
   ];
-  let pictures = [Picture::new("image/jpeg", &picture)];
+  let pictures = [Picture::new(&picture)];
   group.throughput(Throughput::Bytes(picture.len() as u64));
   for (name, unsynchronised) in [("head", false), ("head-unsync", true)] {
     let tag = Id3v2::new()

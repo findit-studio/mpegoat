@@ -876,16 +876,14 @@ fn b4_a_gain_mpg123_will_not_apply_is_reported() {
     tail.extend_from_slice(&u32::try_from(content.len()).unwrap().to_be_bytes());
     tail.extend_from_slice(&[0, 0]);
     tail.extend_from_slice(&content);
-    let mut data = [0xFF, 0xE0].repeat(tail.len());
-    data.extend_from_slice(&tail);
-    data
+    [b"BM", &[0xFF, 0xE0].repeat(tail.len())[..], &tail].concat()
   };
   let unknown = landing(&[0xAA, 0xAA, b'-', 0, b'1', 0, b'2', 0]);
-  let unknown = [Picture::new("image/png", &unknown)];
+  let unknown = [Picture::new(&unknown)];
   let short = landing(b"AA");
-  let short = [Picture::new("image/png", &short)];
+  let short = [Picture::new(&short)];
   let decoded = landing(&[0xFF, 0xFE, b'-', 0, b'1', 0, b'2', 0, b' ', 0]);
-  let decoded = [Picture::new("image/png", &decoded)];
+  let decoded = [Picture::new(&decoded)];
   let v3 = Id3v2::new()
     .with_version(Id3v2Version::V3)
     .with_unsynchronisation(true);
@@ -1445,23 +1443,20 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       .all(|(description, _)| c_string(description) != b"mood"),
     "{extra:?}"
   );
-  // A number alone is the format's way to name ID3v1's genre, and read
-  // so; a name, as it is.
-  for (genre, as_read) in [
-    ("17", "Rock"),
-    ("(17)", "Rock"),
-    ("Electronic", "Electronic"),
+  // A number alone is the format's way to name ID3v1's genre, which
+  // FFmpeg reads as its name, and the report says so; a name, as it is.
+  let renamed = [Uncarried::Id3v2GenreRenamed { at: Place::Text(0) }];
+  for (genre, as_read, report) in [
+    ("17", "Rock", &renamed[..]),
+    ("(17)", "Rock", &renamed),
+    ("Electronic", "Electronic", &[]),
   ] {
     let text = [TextFrame::new(FrameId::TCON, genre)];
     let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
     let read = tags(&corpus, &corpus.put("genre.mp3", &stream));
     assert_eq!(read["genre"], as_read, "{genre}");
-    assert!(
-      beside_count(&finished).is_empty(),
-      "{genre}: {:?}",
-      finished.report()
-    );
+    assert_eq!(beside_count(&finished), report, "{genre}");
   }
 
   // ID3v1 alone: each field read as given, or named.
@@ -1745,7 +1740,15 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
       at: Place::Text(text.len() - 1),
       first: Place::Text(0),
     });
-    assert_eq!(beside_count(&finished), named.as_slice(), "{what}");
+    // A `TDRL` it presents as `date`, and a `TXXX` it presents as
+    // `title`: of a name that is another frame's, and named so too.
+    let last = text.last().expect("a frame");
+    let renamed = (last.id() == FrameId::new(*b"TDRL") || last.description() == Some("TT2"))
+      .then_some(Uncarried::Id3v2KeyRenamed {
+        at: Place::Text(text.len() - 1),
+      });
+    let expected: Vec<Uncarried> = named.into_iter().chain(renamed).collect();
+    assert_eq!(beside_count(&finished), expected, "{what}");
   }
   // In a chapter, as in the tag, but for version 2.2's names — and of
   // one key, the last value kept.
@@ -1952,7 +1955,7 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
   // altered picture it reads, a UTF-16 title of one character cut short
   // it does not, of two it does, a `TXXX` cut short it does.
   let marked = Id3v1::new().with_title("Déjà vu").with_comment("v1");
-  let picture = [Picture::new("image/png", &[0xFF, 0xE0, 1, 2])];
+  let picture = [Picture::new(b"BM\xFF\xE0")];
   let before = [TextFrame::new(FrameId::TIT2, "before")];
   let one = [TextFrame::new(FrameId::TIT2, "é")];
   let two = [TextFrame::new(FrameId::TIT2, "éa")];
@@ -2024,9 +2027,8 @@ fn b6_the_text_ffmpeg_reads_is_the_text_given_or_reported() {
     (b"COMM\0\0\0\x04\0\0\0eng", true, None),
   ] {
     let what = tail.escape_ascii();
-    let mut landing: Vec<u8> = [0xFF, 0xE0].repeat(tail.len());
-    landing.extend_from_slice(tail);
-    let landed = [Picture::new("image/png", &landing)];
+    let landing = [b"BM", &[0xFF, 0xE0].repeat(tail.len())[..], tail].concat();
+    let landed = [Picture::new(&landing)];
     let options = Options::new(Layer::III)
       .with_id3v2(unsynchronised.with_pictures(&landed))
       .with_id3v1(marked);
@@ -2438,7 +2440,7 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
       .collect();
     let pictures: Vec<Picture<'_>> = descriptions
       .iter()
-      .map(|description| Picture::new("image/png", &data).with_description(description))
+      .map(|description| Picture::new(&data).with_description(description))
       .collect();
     for version in [v3, v4] {
       let what = format!("{version:?} {given:?} {descriptions:?}");
@@ -2518,8 +2520,8 @@ fn b9_the_tags_libmpg123_hands_over_are_the_text_given_or_reported() {
     for (first, second, mark) in [(plain, marked, 1), (marked, plain, 0)] {
       let text = [TextFrame::user(first, "1"), TextFrame::user(second, "2")];
       let pictures = [
-        Picture::new("image/png", &one).with_description(first),
-        Picture::new("image/png", &two).with_description(second),
+        Picture::new(&one).with_description(first),
+        Picture::new(&two).with_description(second),
       ];
       for version in [v3, v4] {
         let what = format!("{version:?} {first:?} then {second:?}");
@@ -2669,19 +2671,15 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
     }
     let data: Vec<Vec<u8>> = (0..next(3))
       .map(|_| {
-        let mut data: Vec<u8> = (0..next(200))
-          .map(|_| match next(6) {
-            0 | 1 => 0xFF,
-            2 => 0,
-            3 => 0xE0 + next(32) as u8,
-            4 => b'T',
-            _ => next(256) as u8,
-          })
-          .collect();
-        // A picture of no byte is refused.
-        if data.is_empty() {
-          data.push(0xFF);
-        }
+        // Of a BMP's signature: a picture of no format is refused.
+        let mut data = b"BM".to_vec();
+        data.extend((0..next(200)).map(|_| match next(6) {
+          0 | 1 => 0xFF,
+          2 => 0,
+          3 => 0xE0 + next(32) as u8,
+          4 => b'T',
+          _ => next(256) as u8,
+        }));
         data
       })
       .collect();
@@ -2711,7 +2709,7 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
       .iter()
       .enumerate()
       .map(|(index, data)| {
-        Picture::new("image/png", data)
+        Picture::new(data)
           .with_kind(PictureType::FrontCover)
           .with_description(descriptions[index.min(1)])
       })
@@ -2782,7 +2780,7 @@ fn b7_every_picture_the_format_allows_reads_back() {
   ]);
   let png = std::fs::read(corpus.path("icon.png")).expect("the PNG");
   let picture = |kind, description| {
-    Picture::new("image/png", &png)
+    Picture::new(&png)
       .with_kind(kind)
       .with_description(description)
   };
@@ -2956,7 +2954,7 @@ fn b10_each_picture_type_is_the_formats_byte_to_both_readers() {
       .zip(&data)
       .zip(&descriptions)
       .map(|((&(kind, ..), data), description)| {
-        Picture::new("image/png", data)
+        Picture::new(data)
           .with_kind(kind)
           .with_description(description)
       })
@@ -3041,152 +3039,130 @@ fn b10_each_picture_type_is_the_formats_byte_to_both_readers() {
   }
 }
 
-/// **B11 — a picture a reader skips or retitles is written and reported,
-/// and one the format does not allow is refused.** A PNG reads back from
-/// both readers: FFmpeg attaches its very bytes, titled by its
-/// description. A picture of a MIME type outside FFmpeg's table
-/// (`read_apic`, `id3v2.c` 646–660) — an SVG, or the format's link
-/// (`-->` and a URL) — FFmpeg attaches nothing of, and libmpg123 hands
-/// over whole: the report names it by its index
-/// ([`Uncarried::Id3v2PictureUnread`]). A description that ends in
-/// spaces FFmpeg titles without them (`rstrip_spaces`, 605–610, 689),
-/// and one of spaces alone not at all, while libmpg123 hands it over
-/// whole: the report names it ([`Uncarried::Id3v2DescriptionTrimmed`]).
-/// A MIME type in capitals is FFmpeg's still. A picture of no byte, and a
-/// file icon that is not a 32 by 32 PNG — of 16 by 16 — are refused at
-/// open, by name; the 32 by 32 icon is taken, and FFmpeg names its kind.
+/// Bytes that open with each signature the crate names a MIME type by,
+/// that MIME type, and the codec FFmpeg gives a picture of it
+/// (`ff_id3v2_mime_tags`, `libavformat/id3v2.c` 136–148 in FFmpeg 9.0.1).
+const FORMATS: [(&[u8], &str, &str); 10] = [
+  (b"\xFF\xD8\xFF\xE0 a JPEG", "image/jpeg", "mjpeg"),
+  (b"\x89PNG\r\n\x1a\n a PNG", "image/png", "png"),
+  (b"GIF87a a GIF", "image/gif", "gif"),
+  (b"GIF89a a GIF", "image/gif", "gif"),
+  (b"BM a BMP", "image/bmp", "bmp"),
+  (b"II*\0 a TIFF", "image/tiff", "tiff"),
+  (b"MM\0* a TIFF", "image/tiff", "tiff"),
+  (b"RIFF\x04\0\0\0WEBP a WebP", "image/webp", "webp"),
+  (b"\xFF\x0A a codestream", "image/jxl", "jpegxl"),
+  (b"\0\0\0\x0CJXL \r\n\x87\n a box", "image/jxl", "jpegxl"),
+];
+
+/// **B11 — a picture is handed over of the type its bytes are, and its
+/// description as given or reported; one no reader would attach is
+/// refused.** Of each format FFmpeg reads an attached picture of, the
+/// frame names the MIME type the bytes are of, so libavformat's API hands
+/// over the codec of that format and the very bytes, titled by the
+/// description, and libmpg123 the MIME type, the bytes and the
+/// description. A description that ends in spaces FFmpeg titles without
+/// them (`rstrip_spaces`, `id3v2.c` 605–610, 689), and one of spaces
+/// alone not at all, while libmpg123 hands it over whole: the report names
+/// it ([`Uncarried::Id3v2DescriptionTrimmed`]). An SVG, the URL of the
+/// format's link and no byte at all, none of which FFmpeg attaches
+/// (646–660, 684), and a file icon that is not a 32 by 32 PNG — of 16 by
+/// 16 — are refused at open, by name; the 32 by 32 icon is taken, and
+/// FFmpeg names its kind.
 #[test]
 #[ignore = "requires the ffmpeg CLI, avformat-tags and mpg123-tags"]
-fn b11_a_picture_a_reader_skips_or_retitles_is_reported() {
+fn b11_a_picture_is_typed_by_its_bytes_and_titled_or_reported() {
   let corpus = Corpus::new();
   let frames = lame_frames(&corpus);
   let cover = png(&corpus, 32);
   let small = png(&corpus, 16);
-  let svg: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="5"/></svg>"#;
-  let link: &[u8] = b"https://example.org/cover.png";
   let cover = cover.as_slice();
-  // The case, the pictures — each its MIME type, its data and its
-  // description — the report, and FFmpeg's attached pictures.
-  type Case<'a> = (
-    &'a str,
-    Vec<(&'a str, &'a [u8], &'a str)>,
-    Vec<Uncarried>,
-    Vec<(Option<&'a str>, &'a [u8])>,
-  );
-  let cases: [Case<'_>; 7] = [
-    (
-      "a PNG",
-      vec![("image/png", cover, "Cover")],
-      vec![],
-      vec![(Some("Cover"), cover)],
-    ),
-    (
-      "an SVG",
-      vec![("image/svg+xml", svg, "Cover")],
-      vec![Uncarried::Id3v2PictureUnread { picture: 0 }],
-      vec![],
-    ),
-    (
-      "a link",
-      vec![("-->", link, "Front")],
-      vec![Uncarried::Id3v2PictureUnread { picture: 0 }],
-      vec![],
-    ),
-    (
-      "a description that ends in spaces",
-      vec![("image/png", cover, "Cover  ")],
-      vec![Uncarried::Id3v2DescriptionTrimmed { picture: 0 }],
-      vec![(Some("Cover"), cover)],
-    ),
-    (
-      "a description of spaces",
-      vec![("image/png", cover, "  ")],
-      vec![Uncarried::Id3v2DescriptionTrimmed { picture: 0 }],
-      vec![(None, cover)],
-    ),
-    (
-      "a MIME type in capitals",
-      vec![("IMAGE/PNG", cover, "Cover")],
-      vec![],
-      vec![(Some("Cover"), cover)],
-    ),
-    (
-      "an SVG, then a description that ends in a space",
-      vec![("image/svg+xml", svg, "a"), ("image/png", cover, "b ")],
-      vec![
-        Uncarried::Id3v2PictureUnread { picture: 0 },
-        Uncarried::Id3v2DescriptionTrimmed { picture: 1 },
-      ],
-      vec![(Some("b"), cover)],
-    ),
+  let typed = FORMATS.map(|(data, mime_type, codec)| (data, mime_type, codec, "Cover", false));
+  let described = [
+    (cover, "image/png", "png", "Cover", false),
+    (cover, "image/png", "png", "", false),
+    (cover, "image/png", "png", " Co ver", false),
+    (cover, "image/png", "png", "Cover  ", true),
+    (cover, "image/png", "png", "  ", true),
   ];
-  for (what, given, report, attached) in cases {
-    let pictures: Vec<Picture<'_>> = given
-      .iter()
-      .map(|&(mime, data, description)| {
-        Picture::new(mime, data)
-          .with_kind(PictureType::FrontCover)
-          .with_description(description)
-      })
-      .collect();
-    let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
-    let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
-    assert_eq!(beside_count(&finished), report, "{what}");
-    let file = corpus.put("b11.mp3", &stream);
-    let read = corpus.avformat_tags(&file);
-    let held: Vec<(Option<&[u8]>, &[u8])> = read
-      .pictures()
-      .map(|stream| (stream.get("title"), stream.picture.as_slice()))
-      .collect();
-    let attached: Vec<(Option<&[u8]>, &[u8])> = attached
-      .iter()
-      .map(|&(title, data)| (title.map(str::as_bytes), data))
-      .collect();
-    assert_eq!(held, attached, "{what}: FFmpeg");
-    // libmpg123: each whole, its description untrimmed.
-    let read = corpus.mpg123_tags(&file);
-    let handed: Vec<(Vec<u8>, Vec<u8>, &[u8])> = read
-      .v2
-      .as_ref()
-      .expect("the tag")
-      .pictures
-      .iter()
-      .map(|picture| {
-        (
-          c_string(&picture.mime_type),
-          c_string(&picture.description),
-          picture.data.as_slice(),
-        )
-      })
-      .collect();
-    let given: Vec<(Vec<u8>, Vec<u8>, &[u8])> = given
-      .iter()
-      .map(|&(mime, data, description)| (mime.into(), description.into(), data))
-      .collect();
-    assert_eq!(handed, given, "{what}: libmpg123");
+  for (data, mime_type, codec, description, trimmed) in typed.into_iter().chain(described) {
+    for version in [Id3v2Version::V3, Id3v2Version::V4] {
+      let what = format!("{version:?}, {mime_type}, {description:?}");
+      let pictures = [Picture::new(data)
+        .with_kind(PictureType::FrontCover)
+        .with_description(description)];
+      let tag = Id3v2::new().with_version(version).with_pictures(&pictures);
+      let (stream, finished) = write(
+        &Options::new(Layer::III).with_id3v2(tag),
+        frames.iter().map(Vec::as_slice),
+        |_| {},
+      );
+      let named = trimmed.then_some(Uncarried::Id3v2DescriptionTrimmed { picture: 0 });
+      assert_eq!(beside_count(&finished), named.as_slice(), "{what}");
+      let file = corpus.put("b11.mp3", &stream);
+      let read = corpus.avformat_tags(&file);
+      let held: Vec<_> = read.pictures().collect();
+      let [held] = held[..] else {
+        panic!("{what}: FFmpeg reads {} pictures", held.len());
+      };
+      let title = description.trim_end_matches(' ');
+      let title = (!title.is_empty()).then_some(title.as_bytes());
+      assert_eq!(
+        (&held.codec[..], held.get("title"), &held.picture[..]),
+        (codec.as_bytes(), title, data),
+        "{what}: FFmpeg"
+      );
+      // libmpg123: whole, its description untrimmed.
+      let read = corpus.mpg123_tags(&file);
+      let handed: Vec<(Vec<u8>, Vec<u8>, &[u8])> = read
+        .v2
+        .as_ref()
+        .expect("the tag")
+        .pictures
+        .iter()
+        .map(|picture| {
+          (
+            c_string(&picture.mime_type),
+            c_string(&picture.description),
+            picture.data.as_slice(),
+          )
+        })
+        .collect();
+      assert_eq!(
+        handed,
+        [(mime_type.into(), description.into(), data)],
+        "{what}: libmpg123"
+      );
+    }
   }
 
-  // Refused: a picture of no byte, and an icon of 16 by 16.
+  // Refused: a picture of no format, and an icon of 16 by 16.
   let open = |pictures: &[Picture<'_>]| {
     let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(pictures));
     Writer::open(&options).map(|_| ())
   };
-  for kind in [PictureType::FrontCover, PictureType::FileIcon] {
-    assert_eq!(
-      open(&[Picture::new("image/png", &[]).with_kind(kind)]),
-      Err(OpenError::Id3v2(Id3v2Refusal::EmptyPicture { picture: 0 }))
-    );
+  for data in [
+    &b""[..],
+    br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#,
+    b"https://example.org/cover.png",
+  ] {
+    for kind in [PictureType::FrontCover, PictureType::FileIcon] {
+      assert_eq!(
+        open(&[Picture::new(data).with_kind(kind)]),
+        Err(OpenError::Id3v2(Id3v2Refusal::PictureFormat { picture: 0 }))
+      );
+    }
   }
   assert_eq!(
-    open(&[Picture::new("image/png", &small).with_kind(PictureType::FileIcon)]),
+    open(&[Picture::new(&small).with_kind(PictureType::FileIcon)]),
     Err(OpenError::Id3v2(Id3v2Refusal::FileIcon { picture: 0 }))
   );
   // The 16 by 16 PNG as any other kind, and the 32 by 32 as the icon.
   let pictures = [
-    Picture::new("image/png", &small)
+    Picture::new(&small)
       .with_kind(PictureType::OtherFileIcon)
       .with_description("small"),
-    Picture::new("image/png", cover)
+    Picture::new(cover)
       .with_kind(PictureType::FileIcon)
       .with_description("icon"),
   ];
@@ -3222,11 +3198,9 @@ fn c_string(bytes: &[u8]) -> Vec<u8> {
 /// number past `int` is reported whatever FFmpeg makes of it.** FFmpeg
 /// reads a `TCON` that opens with a number by `sscanf`'s `%d` into an
 /// `unsigned` (`read_ttag`, `id3v2.c` 356–360): of a number C's `int`
-/// holds, the genre of that index where it is one. The number alone, or
-/// within parentheses, is the format's own way of naming that genre
-/// (ID3v2.3 §4.2.1), and FFmpeg's name of it is not named; where the
-/// frame is more than the number, the report names it exactly where
-/// FFmpeg reads otherwise than written. Of a number past `int`, the
+/// holds, the genre of that index where it is one — the number alone, or
+/// within parentheses, as a text that opens with it — and the report names
+/// it exactly where FFmpeg reads otherwise than written. Of a number past `int`, the
 /// conversion is not C's to define — FFmpeg 9.0.1 on macOS names
 /// `4294967313foo` and `-4294967279tail` `Rock` — and the report names
 /// every such genre, whatever this FFmpeg reads.
@@ -3235,30 +3209,23 @@ fn c_string(bytes: &[u8]) -> Vec<u8> {
 fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
   let corpus = Corpus::new();
   let frames = lame_frames(&corpus);
-  // Each genre, and what it is: of a number past `int`, the format's
-  // reference to a genre, or text.
-  #[derive(Debug, Clone, Copy, PartialEq)]
-  enum Kind {
-    PastInt,
-    Reference,
-    Text,
-  }
-  for (genre, kind) in [
-    ("4294967313foo", Kind::PastInt),
-    ("-4294967279tail", Kind::PastInt),
-    ("(4294967313)", Kind::PastInt),
-    ("4294967313", Kind::PastInt),
-    ("99999999999999999999x", Kind::PastInt),
-    ("2147483648x", Kind::PastInt),
-    ("-2147483649x", Kind::PastInt),
-    ("17", Kind::Reference),
-    ("(17)", Kind::Reference),
-    ("17tail", Kind::Text),
-    ("(17)tail", Kind::Text),
-    ("2147483647x", Kind::Text),
-    ("-2147483648x", Kind::Text),
-    ("192x", Kind::Text),
-    ("Rock", Kind::Text),
+  // Each genre, and whether it is of a number past `int`.
+  for (genre, past_int) in [
+    ("4294967313foo", true),
+    ("-4294967279tail", true),
+    ("(4294967313)", true),
+    ("4294967313", true),
+    ("99999999999999999999x", true),
+    ("2147483648x", true),
+    ("-2147483649x", true),
+    ("17", false),
+    ("(17)", false),
+    ("17tail", false),
+    ("(17)tail", false),
+    ("2147483647x", false),
+    ("-2147483648x", false),
+    ("192x", false),
+    ("Rock", false),
   ] {
     let text = [TextFrame::new(FrameId::TCON, genre)];
     let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
@@ -3270,13 +3237,10 @@ fn b12_a_genre_ffmpeg_renames_by_its_number_is_reported() {
     let read = corpus.avformat_tags(&corpus.put("b12.mp3", &stream));
     let read = read.get("genre").expect("a genre");
     let what = format!("{genre}: FFmpeg reads {:?}", String::from_utf8_lossy(read));
-    match kind {
-      Kind::PastInt => assert!(named, "{what}"),
-      Kind::Reference => {
-        assert!(!named, "{what}");
-        assert_eq!(read, b"Rock", "{what}");
-      }
-      Kind::Text => assert_eq!(named, read != genre.as_bytes(), "{what}"),
+    if past_int {
+      assert!(named, "{what}");
+    } else {
+      assert_eq!(named, read != genre.as_bytes(), "{what}");
     }
   }
 }

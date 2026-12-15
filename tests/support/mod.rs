@@ -646,11 +646,19 @@ impl OwnedTag {
           kind,
           description,
           data,
-        } => Some(
-          Picture::new(mime_type, data)
-            .with_kind(PictureType::from_byte(*kind).expect("a picture type"))
-            .with_description(description),
-        ),
+        } => {
+          let picture = Picture::new(data);
+          assert_eq!(
+            picture.mime_type(),
+            Some(mime_type.as_str()),
+            "the MIME type the frame names is its bytes'"
+          );
+          Some(
+            picture
+              .with_kind(PictureType::from_byte(*kind).expect("a picture type"))
+              .with_description(description),
+          )
+        }
         _ => None,
       })
       .collect();

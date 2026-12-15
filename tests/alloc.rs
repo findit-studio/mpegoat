@@ -222,8 +222,10 @@ fn fold(sum: u64, bytes: &[u8]) -> u64 {
 #[test]
 fn m1_the_writer_allocates_nothing() {
   // Everything the stream is made from, before the count starts.
-  let picture: Vec<u8> = (0..if cfg!(miri) { 3_000 } else { 40_000u32 })
-    .map(|index| (index % 251) as u8 | 0xE0)
+  // A JPEG's signature, and bytes rich in those unsynchronisation alters.
+  let picture: Vec<u8> = [0xFF, 0xD8, 0xFF]
+    .into_iter()
+    .chain((0..if cfg!(miri) { 3_000 } else { 40_000u32 }).map(|index| (index % 251) as u8 | 0xE0))
     .collect();
   let frames: Vec<Vec<u8>> = (0..if cfg!(miri) { 12 } else { 5_000u64 })
     .map(|index| {
@@ -258,7 +260,7 @@ fn m1_the_writer_allocates_nothing() {
     TextFrame::new(FrameId::TPE1, "Motörhead ☃ \u{FFFD}"),
     TextFrame::user("mood", "café \u{FFE0}"),
   ];
-  let pictures = [Picture::new("image/jpeg", &picture)
+  let pictures = [Picture::new(&picture)
     .with_kind(PictureType::FrontCover)
     .with_description("Front — ÿ")];
   #[cfg(feature = "std")]

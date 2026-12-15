@@ -934,8 +934,7 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
   // ISO-8859-1, and no `0xFF` in the tag: none does.
   let plain = [TextFrame::new(FrameId::TIT2, "W8")];
   // And a last frame that ends on `0xFF`: a zero goes in after it.
-  let data = [0x89, b'P', b'N', b'G', 0xFF];
-  let ending = [Picture::new("image/png", &data)];
+  let ending = [Picture::new(b"BM\xFF")];
   for (text, pictures, version, on, padding, named, changed) in [
     (&marked, &[][..], V3, true, 0, true, true),
     (&marked, &[], V3, false, 0, false, false),
@@ -1119,8 +1118,8 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// FFmpeg's probe chains none of; a
 /// version 2.4 tag whose text of its own is an empty value and a list
 /// that opens with one, a chapter of a genre that opens with a number, a
-/// list, a key two frames share and a frame of 128 bytes, and a chapter
-/// of no title, a picture of a MIME type FFmpeg skips and one whose
+/// list, a key two frames share, a key that is another frame's and a
+/// frame of 128 bytes, and a chapter of no title, and a picture whose
 /// description ends in a space; and every ID3v1 field cut, respelled and
 /// misread, and a genre past FFmpeg's list — and the report holds every
 /// one of them, in the order they were found, none dropped.
@@ -1139,8 +1138,8 @@ fn w10_the_fullest_report_holds_every_line() {
     TextFrame::list(FrameId::TIT2, &dropped),
   ];
   let pictures = [
-    Picture::new("image/svg+xml", b"<svg/>").with_description("skipped"),
-    Picture::new("image/png", &[1]).with_description("trimmed "),
+    Picture::new(b"BM").with_description("kept"),
+    Picture::new(b"BM").with_description("trimmed "),
   ];
   let artists = ["Ana", "Bo"];
   let note = "w".repeat(130);
@@ -1150,6 +1149,7 @@ fn w10_the_fullest_report_holds_every_line() {
     TextFrame::new(FrameId::TIT2, "Overture"),
     TextFrame::user("Title", "Ouverture"),
     TextFrame::new(FrameId::new(*b"TIT3"), &note),
+    TextFrame::user("TCMP", "1"),
   ];
   let chapters = [Chapter::new(0, 26, &chapter), Chapter::new(26, 52, &[])];
   // 31 characters: the first ISO-8859-1's and past ASCII, the rest none
@@ -1187,11 +1187,11 @@ fn w10_the_fullest_report_holds_every_line() {
       at: chapter(3),
       first: chapter(2),
     },
+    Uncarried::Id3v2KeyRenamed { at: chapter(5) },
     Uncarried::Id3v2ChapterMisread { at: chapter(4) },
     Uncarried::Id3v2ChapterUntitled { chapter: 1 },
     Uncarried::Id3v2EmptyValuesDropped { at: Place::Text(1) },
     Uncarried::Id3v2ChaptersUnread,
-    Uncarried::Id3v2PictureUnread { picture: 0 },
     Uncarried::Id3v2DescriptionTrimmed { picture: 1 },
   ];
   for field in [

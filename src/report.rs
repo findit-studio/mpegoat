@@ -16,10 +16,10 @@
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
-//! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that opens with a number, a key another frame's is read under, a version 2.4 chapter's frame of 128 bytes or more, a chapter of no title |
+//! | [`Uncarried::Id3v2EmptyText`], [`Id3v2ValuesUnread`](Uncarried::Id3v2ValuesUnread), [`Id3v2GenreRenamed`](Uncarried::Id3v2GenreRenamed), [`Id3v2KeyShared`](Uncarried::Id3v2KeyShared), [`Id3v2KeyRenamed`](Uncarried::Id3v2KeyRenamed), [`Id3v2ChapterMisread`](Uncarried::Id3v2ChapterMisread), [`Id3v2ChapterUntitled`](Uncarried::Id3v2ChapterUntitled) | at open | a text frame written as the format has it, and read otherwise by FFmpeg: an empty first value, a list, a genre that is or opens with a number, a key another frame's is read under, a key that is another frame's name, a version 2.4 chapter's frame of 128 bytes or more, a chapter of no title |
 //! | [`Uncarried::Id3v2ByteOrderMark`] | at open | a version 2.3 string opening with U+FEFF or U+FFFE, written as the format has it, which libmpg123 takes for a byte order mark |
 //! | [`Uncarried::Id3v2EmptyValuesDropped`], [`Uncarried::Id3v2ChaptersUnread`] | at open | a version 2.4 list opening with an empty value, of which libmpg123 drops it, and a `TXXX` of one empty value but in UTF-16, which it drops whole; chapters, which libmpg123's API has no place for |
-//! | [`Uncarried::Id3v2PictureUnread`], [`Uncarried::Id3v2DescriptionTrimmed`] | at open | a picture of a MIME type outside FFmpeg's list, which FFmpeg skips; a picture's description ending in a space, which FFmpeg drops |
+//! | [`Uncarried::Id3v2DescriptionTrimmed`] | at open | a picture's description ending in a space, which FFmpeg drops |
 //! | [`Uncarried::Id3v1Cut`], [`Uncarried::Id3v1Respelled`] | at open | an ID3v1 field holds 30 bytes of ISO-8859-1, its year four |
 //! | [`Uncarried::Id3v1Misread`] | at open | an ID3v1 field past ASCII, or ending in a space, or a genre past FFmpeg's list, which FFmpeg reads otherwise where the ID3v2 tag gives it no text |
 //! | [`Uncarried::Id3v1Unread`] | at open | an ID3v1 tag of anything FFmpeg reads, beside an ID3v2 tag that gives FFmpeg text, of which it reads none |
@@ -524,14 +524,14 @@ pub enum Uncarried {
     /// The frame.
     at: Place,
   },
-  /// A genre, to FFmpeg: a `TCON` whose first value opens with a number
-  /// — `80s Pop`, `(4)Eurodisco` — and is not that number alone, of
-  /// which FFmpeg reads the number and presents ID3v1's genre of that
-  /// index in its place, the rest dropped: `Folk`, `Disco` (`read_ttag`,
-  /// `libavformat/id3v2.c` 356–360 in FFmpeg 9.0.1). A value that is a
-  /// number alone, as `17` or `(17)`, is the format's way to name ID3v1's
-  /// genre (ID3v2.4 §4.2.3; ID3v2.3 §4.2.1), and FFmpeg reads it so. A
-  /// value that opens with a number past C's `int`, alone or not, is
+  /// A genre, to FFmpeg: a `TCON` whose first value is a number of ID3v1's
+  /// list or opens with one — `17`, `(17)`, `80s Pop`, `(4)Eurodisco` —
+  /// of which FFmpeg reads the number and presents the name of ID3v1's
+  /// genre of that index in its place, the rest dropped: `Rock`, `Rock`,
+  /// `Folk`, `Disco` (`read_ttag`, `libavformat/id3v2.c` 356–360 in FFmpeg
+  /// 9.0.1). Of a number alone that is what the format means by it
+  /// (ID3v2.4 §4.2.3; ID3v2.3 §4.2.1), and the number is not handed over
+  /// all the same. A value that opens with a number past C's `int` is
   /// named too: FFmpeg reads the number with `%d`, which C leaves
   /// undefined there, so what it presents is the platform's to make —
   /// FFmpeg on macOS presents `Rock` of `4294967313foo`, of
@@ -572,6 +572,27 @@ pub enum Uncarried {
     at: Place,
     /// The earlier frame, whose key it is read under.
     first: Place,
+  },
+  /// A text frame's name, to FFmpeg: one it presents under a key that is
+  /// another frame's, so that a reader of its API finds a frame nobody
+  /// wrote. A `TXXX` it files under its description, and then renames as
+  /// it renames the frame of that name, case ignored (`ff_metadata_conv`,
+  /// `libavformat/metadata.c` 26–55 in FFmpeg 9.0.1): described `TIT2`, as
+  /// `title`; described `TCMP`, as `compilation` — which FFmpeg's own
+  /// muxer writes so, of a `TCMP` key — and in the tag, not a chapter,
+  /// described by version 2.2's `TT2` as well. In the tag a `TXXX`
+  /// described `TYER` (or `TYE`), of four digits, it makes its `date` of,
+  /// and one described `TDAT` or `TIME` beside it a part of that date
+  /// (`merge_date`, `libavformat/id3v2.c` 566–598). And the release time,
+  /// `TDRL`, it presents as `date`, as it does the recording time, `TDRC`
+  /// (48–91). Every other text frame's key is its identifier, or the name
+  /// FFmpeg gives that identifier alone, and every other `TXXX`'s is its
+  /// description. libmpg123 hands the identifier and the description over
+  /// as written. The first such frame, of the tag's and then each
+  /// chapter's.
+  Id3v2KeyRenamed {
+    /// The frame.
+    at: Place,
   },
   /// A chapter, to FFmpeg: one of a version 2.4 tag holding a text frame
   /// of 128 bytes or more. Its size is written as every version 2.4
@@ -679,21 +700,6 @@ pub enum Uncarried {
   /// chapters libmpg123 reads; a tag it skips whole is
   /// [`Self::Id3v2Skipped`].
   Id3v2ChaptersUnread,
-  /// A picture, to FFmpeg: one of a MIME type outside the list FFmpeg's
-  /// reader knows — `image/gif`, `image/jpeg`, `image/jpg`, `image/jxl`,
-  /// `image/png`, `image/tiff`, `image/bmp`, `image/webp`, and version
-  /// 2.2's `JPG` and `PNG`, matched with ASCII case ignored
-  /// (`ff_id3v2_mime_tags`, `libavformat/id3v2.c` 136–148 in FFmpeg
-  /// 9.0.1) — which it skips ("Unknown attached picture mimetype",
-  /// `read_apic`, 646–660), presenting no attached picture of it:
-  /// `image/svg+xml`, the format's `-->` of a picture linked to by its
-  /// URL, an empty MIME type. Each is written as the format has it, and
-  /// libmpg123 hands each over (`MPG123_PICTURE`). The first such
-  /// picture.
-  Id3v2PictureUnread {
-    /// The picture.
-    picture: usize,
-  },
   /// A picture's description, to FFmpeg: one that ends in a space, which
   /// FFmpeg drops the spaces of before it presents the description as
   /// the attached picture's `title` (`rstrip_spaces`, `read_apic`,
@@ -702,7 +708,7 @@ pub enum Uncarried {
   /// (`ff_id3v2_parse_apic`, 1216). libmpg123 hands the description over
   /// as written. Of an empty description FFmpeg presents no `title`, the
   /// way its API states an empty one, and that is not reported. The first
-  /// such picture of those FFmpeg reads ([`Self::Id3v2PictureUnread`]).
+  /// such picture.
   Id3v2DescriptionTrimmed {
     /// The picture.
     picture: usize,
@@ -869,13 +875,18 @@ impl fmt::Display for Uncarried {
       ),
       Self::Id3v2GenreRenamed { at } => write!(
         f,
-        "the genre of {at} of the ID3v2 tag, to FFmpeg: it opens with a number, which FFmpeg \
-         reads as ID3v1's genre of that index"
+        "the genre of {at} of the ID3v2 tag, to FFmpeg: a number, or opening with one, which \
+         FFmpeg reads as ID3v1's genre of that index"
       ),
       Self::Id3v2KeyShared { at, first } => write!(
         f,
         "{at} of the ID3v2 tag, to FFmpeg: read under the key of {first}, one of their values \
          kept, or both under one key"
+      ),
+      Self::Id3v2KeyRenamed { at } => write!(
+        f,
+        "the name of {at} of the ID3v2 tag, to FFmpeg, which presents it under the key of \
+         another frame"
       ),
       Self::Id3v2ChapterMisread { at } => write!(
         f,
@@ -899,11 +910,6 @@ impl fmt::Display for Uncarried {
       ),
       Self::Id3v2ChaptersUnread => f.write_str(
         "the chapters of the ID3v2 tag, to mpg123: written, and handed over by none of its API",
-      ),
-      Self::Id3v2PictureUnread { picture } => write!(
-        f,
-        "picture {picture} of the ID3v2 tag, to FFmpeg: of a MIME type outside its list, and \
-         skipped"
       ),
       Self::Id3v2DescriptionTrimmed { picture } => write!(
         f,
@@ -949,11 +955,11 @@ impl Report {
   /// decoder's delay, the count not heeded, the replay gain not carried,
   /// not heeded and raised, overridden and its peak unread to each of the
   /// two readers, and cut; the probe's low score, the short stream, the
-  /// frames skipped, free format, unsynced — twenty-two; the ID3v2 tag not carried, misread,
+  /// frames skipped, free format and unsynced — twenty-two; the ID3v2 tag not carried, misread,
   /// skipped, its empty text, its list, its genre, its shared key, its
   /// misread chapter, its untitled one, its string opening with a byte
   /// order mark's character, its list's empty values dropped, its
-  /// chapters unread, its picture unread and its description trimmed —
+  /// chapters unread, its renamed key and its description trimmed —
   /// fourteen; the ID3v1 tag, each of ID3v1's five fields cut and
   /// respelled, each of its six misread, and the tag unread — eighteen.
   /// A line of the ID3v2 tag's frames names the first frame of its kind
