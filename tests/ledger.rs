@@ -565,22 +565,24 @@ const ASIDE: [(&str, &str); 6] = [
 ];
 
 /// The crate's modules that hold its public functions and names.
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 8] = [
   include_str!("../src/crc.rs"),
   include_str!("../src/header.rs"),
   include_str!("../src/id3v1.rs"),
   include_str!("../src/id3v2.rs"),
   include_str!("../src/io.rs"),
+  include_str!("../src/report.rs"),
   include_str!("../src/writer.rs"),
   include_str!("../src/xing.rs"),
 ];
 
 /// Where its laws are.
-const LAWS: [&str; 7] = [
+const LAWS: [&str; 8] = [
   include_str!("alloc.rs"),
   include_str!("ffmpeg.rs"),
   include_str!("io.rs"),
   include_str!("lame.rs"),
+  include_str!("ledger.rs"),
   include_str!("readback.rs"),
   include_str!("readers.rs"),
   include_str!("writer.rs"),
@@ -704,7 +706,15 @@ fn text_of<'s>(sources: &[&'s str], law: &str) -> &'s str {
 /// its own.
 #[test]
 fn l1_the_ledger_is_whole() {
-  let takers: BTreeSet<String> = SOURCES.iter().flat_map(|source| takers(source)).collect();
+  // A checkout may end its lines with a carriage return, as Windows' do.
+  let [code, laws] = [SOURCES, LAWS].map(|files| files.map(|file| file.replace("\r\n", "\n")));
+  let (code, laws) = (
+    code.each_ref().map(String::as_str),
+    laws.each_ref().map(String::as_str),
+  );
+  let laws = [code, laws].concat();
+
+  let takers: BTreeSet<String> = code.iter().flat_map(|source| takers(source)).collect();
   let listed: BTreeSet<String> = LEDGER
     .iter()
     .flat_map(|row| row.by)
@@ -716,8 +726,6 @@ fn l1_the_ledger_is_whole() {
   let gone: Vec<&String> = listed.difference(&takers).collect();
   assert!(gone.is_empty(), "no such function: {gone:?}");
 
-  let mut sources = SOURCES.to_vec();
-  sources.push(include_str!("../src/report.rs"));
   let verdicts: BTreeSet<String> = LEDGER
     .iter()
     .flat_map(|row| row.refused.iter().chain(row.reported))
@@ -735,19 +743,13 @@ fn l1_the_ledger_is_whole() {
     "Uncarried",
   ]
   .iter()
-  .flat_map(|name| variants(&sources, name))
+  .flat_map(|name| variants(&code, name))
   .collect();
   let missing: Vec<&String> = names.difference(&verdicts).collect();
   assert!(missing.is_empty(), "no row's verdict: {missing:?}");
   let gone: Vec<&String> = verdicts.difference(&names).collect();
   assert!(gone.is_empty(), "no such name: {gone:?}");
 
-  let laws: Vec<&str> = SOURCES
-    .iter()
-    .chain(&LAWS)
-    .copied()
-    .chain([include_str!("ledger.rs")])
-    .collect();
   let mut unnamed = Vec::new();
   for row in &LEDGER {
     assert!(!row.same.is_empty(), "{}: no law", row.value);
