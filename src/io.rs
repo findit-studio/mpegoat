@@ -48,7 +48,9 @@
 //! before `finish` — asking where the sink stands at open, the head, a
 //! frame. Nothing is written over what a failed write left: every later
 //! frame and `finish` answer a fault again
-//! ([`SinkFault::is_after_failure`]).
+//! ([`SinkFault::is_after_failure`]), and `finish`'s hands over the failed
+//! write's error, at its stage: a caller that keeps that fault alone knows
+//! what failed.
 //!
 //! A fault of `finish`'s is a [`FinishError`], which hands back the sink
 //! and the account of the stream — the report whole, the lines only
@@ -108,9 +110,13 @@ enum FaultCause {
   /// The sink's own account.
   #[error(transparent)]
   Io(io::Error),
-  /// An earlier write failed, and nothing is written over what it left.
+  /// An earlier write failed, and nothing is written over what it left:
+  /// to a later frame.
   #[error("an earlier write failed, and the stream ends where it did")]
   Failed,
+  /// The same, to `finish`: with that write's error.
+  #[error("an earlier write failed, and the stream ends where it did: {0}")]
+  Earlier(#[source] io::Error),
   /// The sink does not stand where the writer left it: where the frames
   /// end, before the patch, or where the patch ends, after it.
   #[error("the sink stands at byte {found}, and the stream has it at {expected}")]
@@ -130,18 +136,27 @@ impl SinkFault {
     self.stage
   }
 
-  /// The sink's own error, where the fault is one.
+  /// The sink's own error, where the fault is one — and, of a fault
+  /// [`SinkWriter::finish`] answers after an earlier write failed
+  /// ([`is_after_failure`](Self::is_after_failure)), that write's.
+  ///
+  /// An [`io::Error`] cannot be had twice, and
+  /// [`write_frame`](SinkWriter::write_frame) handed the sink's to its
+  /// caller: `finish`'s is of the same kind, the same code of the operating
+  /// system's and the same text. One a sink made of an error of its own
+  /// (`io::Error::new`) is that in the first alone.
   pub const fn io_error(&self) -> Option<&io::Error> {
     match &self.cause {
-      FaultCause::Io(error) => Some(error),
+      FaultCause::Io(error) | FaultCause::Earlier(error) => Some(error),
       _ => None,
     }
   }
 
   /// Whether this is the answer to a call made after an earlier write
-  /// failed: the frame's stage, where the stream stopped.
+  /// failed: the frame's stage, where the stream stopped. `finish`'s holds
+  /// that write's error ([`io_error`](Self::io_error)).
   pub const fn is_after_failure(&self) -> bool {
-    matches!(self.cause, FaultCause::Failed)
+    matches!(self.cause, FaultCause::Failed | FaultCause::Earlier(_))
   }
 
   /// Whether `finish` found the sink elsewhere than where it left it:
@@ -247,8 +262,9 @@ pub struct SinkWriter<W> {
   seek: Option<fn(&mut W, SeekFrom) -> io::Result<u64>>,
   /// Where the sink stood at open.
   start: u64,
-  /// Whether a write failed.
-  failed: bool,
+  /// The write that failed, where one did: its error again
+  /// ([`SinkFault::io_error`]).
+  failed: Option<io::Error>,
 }
 
 impl<W> core::fmt::Debug for SinkWriter<W> {
@@ -265,6 +281,13 @@ impl<W> core::fmt::Debug for SinkWriter<W> {
 impl<W: Write + Seek> SinkWriter<W> {
   /// Opens a stream over a sink that seeks, from where the sink stands,
   /// and writes its head.
+  ///
+  /// **The stream is the [`Finished::len`] bytes from here, and what the
+  /// sink held past them stays.** A sink that held something longer — a
+  /// file opened to be updated, not emptied — is the caller's to cut where
+  /// the stream ends (`File::set_len`), which is where
+  /// [`finish`](Self::finish) leaves it standing, or to hand on no further
+  /// than that: a reader of the whole reads on into what is left.
   ///
   /// **From here to [`finish`](Self::finish), nothing but the writer may
   /// move the sink's position.** A handle that shares it — a file's cloned
@@ -283,13 +306,6 @@ impl<W: Write + Seek> SinkWriter<W> {
   ///
   /// The options are judged whole first, and a refusal writes nothing
   /// ([`SinkOpenError::Refused`]). `sink` is dropped with a refusal or a
-  /// **The stream is the [`Finished::len`] bytes from here, and what the
-  /// sink held past them stays.** A sink that held something longer — a
-  /// file opened to be updated, not emptied — is the caller's to cut where
-  /// the stream ends (`File::set_len`), which is where
-  /// [`finish`](Self::finish) leaves it standing, or to hand on no further
-  /// than that: a reader of the whole reads on into what is left.
-  ///
   /// fault.
   pub fn open(mut sink: W, options: &Options<'_>) -> Result<Self, SinkOpenError> {
     // Judged before the sink is so much as asked where it stands.
@@ -332,7 +348,7 @@ impl<W: Write> SinkWriter<W> {
       writer,
       seek,
       start,
-      failed: false,
+      failed: None,
     })
   }
 
@@ -367,8 +383,11 @@ impl<W: Write> SinkWriter<W> {
 
   /// Writes one coded frame — before the stream's first, the reserved
   /// Xing frame.
+  ///
+  /// The sink's error is handed over here, and told again by
+  /// [`finish`](Self::finish) ([`SinkFault::io_error`]).
   pub fn write_frame(&mut self, frame: &[u8]) -> Result<(), WriteError> {
-    if self.failed {
+    if self.failed.is_some() {
       return Err(WriteError::Fault(SinkFault {
         stage: Stage::Frame,
         cause: FaultCause::Failed,
@@ -380,7 +399,7 @@ impl<W: Write> SinkWriter<W> {
         continue;
       }
       if let Err(error) = self.sink.write_all(slice) {
-        self.failed = true;
+        self.failed = Some(again(&error));
         return Err(WriteError::Fault(SinkFault::io(Stage::Frame, error)));
       }
     }
@@ -407,11 +426,11 @@ impl<W: Write> SinkWriter<W> {
     } = self;
     let finished = writer.finish();
     let ended = match failed {
-      true => Err(SinkFault {
+      Some(error) => Err(SinkFault {
         stage: Stage::Frame,
-        cause: FaultCause::Failed,
+        cause: FaultCause::Earlier(error),
       }),
-      false => end(&mut sink, &finished, seek, start),
+      None => end(&mut sink, &finished, seek, start),
     };
     match ended {
       Ok(()) => Ok((sink, finished)),
@@ -421,6 +440,17 @@ impl<W: Write> SinkWriter<W> {
         finished,
       }),
     }
+  }
+}
+
+/// `error` a second time, an [`io::Error`] being none to clone: of the same
+/// code of the operating system's, or of the same kind and text. It is made
+/// where a write fails, once a stream at most, and allocates for an error
+/// of no such code alone.
+fn again(error: &io::Error) -> io::Error {
+  match error.raw_os_error() {
+    Some(code) => io::Error::from_raw_os_error(code),
+    None => io::Error::new(error.kind(), error.to_string()),
   }
 }
 

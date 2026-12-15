@@ -315,7 +315,9 @@ fn a2_a_sink_that_does_not_seek_gets_no_xing_frame() {
 /// later frame and `finish`, which answer that an earlier write failed, at
 /// the frame, where the stream stopped; and the sink holds what it took
 /// before that request: up to the patch, the stream with its Xing frame as
-/// reserved. `finish`'s error hands back the account of the stream the
+/// reserved. `finish` hands over the frame's error with that answer: a
+/// caller that keeps `finish`'s alone knows what failed. Its error hands
+/// back the account of the stream the
 /// writer meant to write, always — of every frame handed in, its report
 /// among it, with the line only `finish` learns of — whatever the sink
 /// holds.
@@ -451,6 +453,10 @@ fn a3_a_sinks_fault_names_its_stage_and_is_never_written_over() {
             Some(fault) => {
               assert_eq!(later.stage(), Stage::Frame, "{what}");
               assert!(later.is_after_failure() && !later.is_moved(), "{what}");
+              let kept = later.io_error().expect("the first write's error");
+              assert_eq!(kept.kind(), io::ErrorKind::Other, "{what}");
+              assert_eq!(kept.to_string(), own, "{what}");
+              assert!(later.to_string().contains(&own), "{what}: {later}");
               fault
             }
             None => {
@@ -974,5 +980,116 @@ fn a8_a_stream_ends_where_the_account_says_and_the_caller_cuts_there() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), older.len() as u64);
     file.set_len(finished.len()).expect("cut");
     assert!(std::fs::read(&path).expect("read") == stream, "a file, cut");
+  }
+}
+
+/// A sink that takes the head and then answers every write with one error,
+/// or takes nothing of it.
+#[derive(Debug)]
+struct Full {
+  error: Option<fn() -> io::Error>,
+  head: usize,
+  taken: usize,
+}
+
+impl Write for Full {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    if self.taken >= self.head {
+      return self.error.map_or(Ok(0), |error| Err(error()));
+    }
+    self.taken += bytes.len();
+    Ok(bytes.len())
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    unreachable!("nothing is asked of a sink that failed")
+  }
+}
+
+/// **A9 — `finish` hands over the error of the write that failed, and where
+/// it did.** A sink fails the first frame: with a code of the operating
+/// system's (28, a full disk on Unix), with a kind of error and no more,
+/// with an error of its own, or by taking none of the bytes. `write_frame`
+/// answers that error. `finish` — at once, and after two more frames that
+/// answer only that an earlier write failed — answers at the same stage,
+/// the frame's, that an earlier write failed, and holds an error of the
+/// same code, the same kind and the same text, with the sink and the
+/// account of the one frame: a caller that keeps that error alone tells a
+/// full disk from a device that went away.
+#[test]
+fn a9_finish_hands_over_the_error_of_the_write_that_failed() {
+  type Case = (
+    &'static str,
+    Option<fn() -> io::Error>,
+    io::ErrorKind,
+    Option<i32>,
+  );
+  let cases: [Case; 4] = [
+    (
+      "a code",
+      Some(|| io::Error::from_raw_os_error(28)),
+      io::Error::from_raw_os_error(28).kind(),
+      Some(28),
+    ),
+    (
+      "a kind",
+      Some(|| io::ErrorKind::StorageFull.into()),
+      io::ErrorKind::StorageFull,
+      None,
+    ),
+    (
+      "its own",
+      Some(|| io::Error::new(io::ErrorKind::ConnectionReset, "the bucket is gone")),
+      io::ErrorKind::ConnectionReset,
+      None,
+    ),
+    ("no byte taken", None, io::ErrorKind::WriteZero, None),
+  ];
+  let text = [TextFrame::new(FrameId::TIT2, "A9")];
+  let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_text(&text));
+  let frames = frames(Layer::III, 3);
+  let (whole, model) = write(
+    &options.with_sink(Sink::Unseekable),
+    [&frames[0][..]],
+    |_| {},
+  );
+  let head = whole.len() - frames[0].len();
+
+  for (what, error, kind, code) in cases {
+    for more in [0, 2] {
+      let sink = Full {
+        error,
+        head,
+        taken: 0,
+      };
+      let mut writer = SinkWriter::open_unseekable(sink, &options).expect("opened");
+      let first = match writer.write_frame(&frames[0]) {
+        Err(WriteError::Fault(fault)) => fault,
+        other => panic!("{what}: {other:?}"),
+      };
+      assert!(!first.is_after_failure(), "{what}");
+      for frame in &frames[1..][..more] {
+        match writer.write_frame(frame) {
+          Err(WriteError::Fault(later)) => {
+            assert!(later.is_after_failure(), "{what}");
+            assert!(later.io_error().is_none(), "{what}");
+          }
+          other => panic!("{what}: {other:?}"),
+        }
+      }
+      let error = writer.finish().expect_err("the sink is full");
+      assert_eq!(stated(error.finished()), stated(&model), "{what}");
+      let (last, sink, _) = error.into_parts();
+      assert_eq!(sink.taken, head, "{what}");
+      assert_eq!((first.stage(), last.stage()), (Stage::Frame, Stage::Frame));
+      assert!(last.is_after_failure() && !last.is_moved(), "{what}");
+      let first = first.io_error().expect("the sink's own");
+      let last = last.io_error().expect("the sink's own, again");
+      for (which, error) in [("first", first), ("last", last)] {
+        assert_eq!(error.kind(), kind, "{what}, {which}");
+        assert_eq!(error.raw_os_error(), code, "{what}, {which}");
+      }
+      assert_eq!(first.to_string(), last.to_string(), "{what}");
+    }
   }
 }
