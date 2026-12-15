@@ -1389,7 +1389,8 @@ fn read(
 /// FFmpeg's keys, a replay gain, white space at either end, control
 /// characters, byte order marks, text past ASCII and past U+FFFF, and
 /// text long enough for a version 2.4 size to read otherwise; and two
-/// chapters of one span, told apart by their places and their titles. Of
+/// chapters of one span, told apart by their places and their titles, and
+/// two pictures of one description, by their types. Of
 /// each tag
 /// libavformat's API hands back every entry, chapter and picture as given
 /// exactly where the report holds no line that names FFmpeg's reading, and
@@ -1490,7 +1491,7 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
   ];
 
   let (mut read_whole, mut read_otherwise, mut refused, mut places) = ([0; 2], [0; 2], 0, 0);
-  let mut twins = [0; 2];
+  let (mut twins, mut alike) = ([0; 2], 0);
   let mut lines = BTreeSet::new();
   for _ in 0..600 {
     let version = [Id3v2Version::V3, Id3v2Version::V4][next(2)];
@@ -1563,16 +1564,24 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
       .collect();
     let mut pictures: Vec<Picture<'_>> = Vec::new();
     for _ in 0..next(5).saturating_sub(2) {
-      let description = string(&mut next);
+      // Half the second ones described as the first, of a type of its own.
+      let described = match pictures.first() {
+        Some(first) if next(2) == 0 => first.description(),
+        _ => string(&mut next),
+      };
+      let picture = Picture::new(data[next(data.len())])
+        .with_kind(kinds[next(kinds.len())])
+        .with_description(described);
       if pictures
         .iter()
-        .all(|other| other.description() != description)
+        .all(|other| (other.kind(), other.description()) != (picture.kind(), described))
       {
-        pictures.push(
-          Picture::new(data[next(data.len())])
-            .with_kind(kinds[next(kinds.len())])
-            .with_description(description),
+        alike += usize::from(
+          pictures
+            .iter()
+            .any(|other| other.description() == described),
         );
+        pictures.push(picture);
       }
     }
     let tag = Id3v2::new()
@@ -1637,6 +1646,7 @@ fn l2_what_no_report_names_is_handed_back_as_given() {
   );
   assert!(places > 300, "{places}");
   assert!(twins[0] > 0 && twins[1] > 30, "{twins:?}");
+  assert!(alike > 30, "{alike} pictures described as another");
   // Every line a tag can have, beside the decoder's delay's.
   assert_eq!(lines.len(), 1 + 17, "{lines:?}");
 }

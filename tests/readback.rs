@@ -2736,7 +2736,7 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
     if text.is_empty() && chapters.is_empty() && pictures.is_empty() {
       continue;
     }
-    // Two pictures of one description are refused: one, then.
+    // Two front covers of one description are refused: one, then.
     let pictures = if descriptions[0] == descriptions[1] {
       &pictures[..pictures.len().min(1)]
     } else {
@@ -2776,11 +2776,14 @@ fn b8_beside_a_misread_tag_the_id3v1_tag_is_read_where_reported() {
 
 /// **B7 — every picture the format allows reads back, and the ones it
 /// does not are refused by name.** Two front covers of their own
-/// descriptions and the two file icons, once each: FFprobe reads four
-/// attached pictures, each with its description and its type, and the
+/// descriptions, the two file icons, once each, and — which the format
+/// does not allow, and FFmpeg writes — a back cover and an artist of no
+/// description, both: FFprobe reads six attached pictures, each with its
+/// description and its type, libmpg123 hands over the same six, and the
 /// report is empty. (The `id3` crate keeps one picture of a type, so it
 /// cannot read the two covers back: FFmpeg's reader can.) Two pictures of
-/// one description, or two icons of one type, are refused at open.
+/// one type and one description, or two icons of one type, are refused at
+/// open.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn b7_every_picture_the_format_allows_reads_back() {
@@ -2808,6 +2811,8 @@ fn b7_every_picture_the_format_allows_reads_back() {
     picture(PictureType::FrontCover, "front, inside"),
     picture(PictureType::FileIcon, "icon"),
     picture(PictureType::OtherFileIcon, "other icon"),
+    picture(PictureType::BackCover, ""),
+    picture(PictureType::Artist, ""),
   ];
   let options = Options::new(Layer::III).with_id3v2(Id3v2::new().with_pictures(&pictures));
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
@@ -2842,15 +2847,71 @@ fn b7_every_picture_the_format_allows_reads_back() {
       ("front, inside", "Cover (front)"),
       ("icon", "32x32 pixels 'file icon'"),
       ("other icon", "Other file icon"),
+      ("", "Cover (back)"),
+      ("", "Artist/performer"),
     ]
     .map(|(title, kind)| (title.to_owned(), kind.to_owned()))
+  );
+
+  // As FFmpeg's muxer writes a front and a back cover nobody described.
+  let cover =
+    |index: usize, kind: &str| [format!("-metadata:s:v:{index}"), format!("comment={kind}")];
+  let (front, back) = (cover(0, "Cover (front)"), cover(1, "Cover (back)"));
+  let sound = "sine=frequency=440:sample_rate=44100:duration=1";
+  let mut args = vec![
+    "-f", "lavfi", "-i", sound, "-i", "icon.png", "-i", "icon.png",
+  ];
+  args.extend([
+    "-map",
+    "0",
+    "-map",
+    "1",
+    "-map",
+    "2",
+    "-c:a",
+    "libmp3lame",
+    "-c:v",
+    "copy",
+  ]);
+  args.extend(front.iter().chain(&back).map(String::as_str));
+  args.push("covers.mp3");
+  corpus.ffmpeg(&args);
+  let theirs = std::fs::read(corpus.path("covers.mp3")).expect("FFmpeg's file");
+  let theirs = OwnedTag::read(Parsed::read(&theirs).id3v2, ChapterSizes::Plain);
+  let covers: Vec<(u8, &str)> = theirs
+    .frames
+    .iter()
+    .filter_map(|frame| match frame {
+      OwnedFrame::Picture {
+        kind, description, ..
+      } => Some((*kind, description.as_str())),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(covers, [(3, ""), (4, "")]);
+
+  let handed = corpus.mpg123_tags(&corpus.path("pictures.mp3"));
+  let handed: Vec<(u8, Vec<u8>)> = handed
+    .v2
+    .expect("the tag")
+    .pictures
+    .into_iter()
+    .map(|held| {
+      let end = held.description.iter().position(|&byte| byte == 0);
+      let end = end.unwrap_or(held.description.len());
+      (held.kind, held.description[..end].to_vec())
+    })
+    .collect();
+  assert_eq!(
+    handed,
+    pictures.map(|given| (given.kind().byte(), given.description().as_bytes().to_vec()))
   );
 
   for (pictures, refusal) in [
     (
       [
-        picture(PictureType::FrontCover, "front"),
-        picture(PictureType::BackCover, "front"),
+        picture(PictureType::BackCover, ""),
+        picture(PictureType::BackCover, ""),
       ],
       Id3v2Refusal::Repeated {
         at: Place::Picture(1),

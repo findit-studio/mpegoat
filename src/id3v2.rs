@@ -103,13 +103,19 @@
 //! MIME type it is written with is its bytes' ([`Picture::mime_type`]) —
 //! a version 2.3 picture description past 64 characters (ID3v2.3 §4.15),
 //! a second text frame of one identifier or a second `TXXX` of one
-//! description, a second picture of one description or a second of either
-//! file icon type (ID3v2.3 §4.15, ID3v2.4 §4.14), a 32×32 file icon that
+//! description, a second picture of one type and one description or a
+//! second of either file icon type (ID3v2.3 §4.15, ID3v2.4 §4.14), a 32×32
+//! file icon that
 //! does not open with such a PNG's header, more pictures than the
 //! 999 FFmpeg opens a file of, more chapters than the `CTOC` counts, a
 //! chapter that ends before it starts, and a tag past the 2²⁸ − 1 bytes
 //! its size field holds. Two pictures of one other type — two front
 //! covers — with descriptions of their own are the format's, and written.
+//! So are two of one description and different types, which are not: the
+//! format asks for a description of its own of every picture ("only one
+//! with the same content descriptor"), and FFmpeg writes a front and a
+//! back cover with none. Both readers hand back both. Describe each, and
+//! the tag is the format's.
 //!
 //! A repeated frame is found by holding each text frame against those
 //! before it, and each picture against those before it: the judging
@@ -583,7 +589,11 @@ impl<'a> Picture<'a> {
     self
   }
 
-  /// Sets the description (consuming builder).
+  /// Sets the description (consuming builder). The format asks for one of
+  /// its own of every picture of a tag (ID3v2.3 §4.15, ID3v2.4 §4.14);
+  /// pictures of different types are written without all the same, as
+  /// FFmpeg writes them, and two of one type refused
+  /// ([`Id3v2Refusal::Repeated`]).
   #[must_use]
   pub const fn with_description(mut self, description: &'a str) -> Self {
     self.description = description;
@@ -692,7 +702,8 @@ pub enum Id3v2Refusal {
   /// A character past U+FFFF in a version 2.3 tag, whose Unicode strings
   /// are UCS-2 (ID3v2.3 §3.3), which has none: written as UTF-16, its
   /// surrogate pair is two characters no UCS-2 reader recovers it from.
-  /// Version 2.4's UTF-8 holds it.
+  /// Write the tag in version 2.4, whose UTF-8 holds it and which both
+  /// readers hand over as written ([`Id3v2::with_version`]): the default.
   #[error("{at} holds a character past U+FFFF, which version 2.3's UCS-2 does not")]
   Supplementary {
     /// The frame.
@@ -749,10 +760,11 @@ pub enum Id3v2Refusal {
     picture: usize,
   },
   /// A second text frame of one identifier, or a second `TXXX` of one
-  /// description; a second picture of one description, or a second of
-  /// the file icons' two types ([`PictureType::FileIcon`],
-  /// [`PictureType::OtherFileIcon`]): the format allows one (ID3v2.3
-  /// §4.2 and §4.15, ID3v2.4 §4.2 and §4.14).
+  /// description; a second picture of one type and one description, of
+  /// which libmpg123 keeps the later, or a second of the file icons' two
+  /// types ([`PictureType::FileIcon`], [`PictureType::OtherFileIcon`]):
+  /// the format allows one (ID3v2.3 §4.2 and §4.15, ID3v2.4 §4.2 and
+  /// §4.14).
   #[error("{at} repeats {first}")]
   Repeated {
     /// The second frame.
@@ -988,7 +1000,7 @@ impl<'a> Id3v2<'a> {
         PictureType::FileIcon | PictureType::OtherFileIcon
       );
       if let Some(first) = self.pictures[..picture].iter().position(|other| {
-        other.description == entry.description || (icon && other.kind == entry.kind)
+        other.kind == entry.kind && (icon || other.description == entry.description)
       }) {
         return Err(Id3v2Refusal::Repeated {
           at,
@@ -4140,9 +4152,9 @@ mod tests {
   /// U+FFFF taken and U+10000 refused, and taken in 2.4; a list of no
   /// value, of more than one in version 2.3, of an odd count in a `TMCL`
   /// or `TIPL`, or ending in an empty value — at top level and in a
-  /// chapter. Two pictures of one description, and two of one file icon
-  /// type; but two front covers of their own descriptions, and the two
-  /// icon types once each, taken. A version 2.3 picture description of
+  /// chapter. Two pictures of one type and one description, and two of one
+  /// file icon type; but two front covers of their own descriptions, the
+  /// two icon types once each, and two types of one description, taken. A version 2.3 picture description of
   /// 64 characters, taken, and of 65 refused, which 2.4 takes.
   #[test]
   fn i9_the_formats_rules_on_strings_lists_and_pictures() {
@@ -4327,7 +4339,7 @@ mod tests {
     for pictures in [
       [
         picture(PictureType::FrontCover, ""),
-        picture(PictureType::BackCover, ""),
+        picture(PictureType::FrontCover, ""),
       ],
       [
         picture(PictureType::FrontCover, "a"),
@@ -4357,6 +4369,16 @@ mod tests {
       [
         picture(PictureType::FileIcon, "a"),
         picture(PictureType::OtherFileIcon, "b"),
+      ],
+      // One description and two types, as FFmpeg writes a front and a back
+      // cover.
+      [
+        picture(PictureType::FrontCover, ""),
+        picture(PictureType::BackCover, ""),
+      ],
+      [
+        picture(PictureType::FileIcon, "a"),
+        picture(PictureType::OtherFileIcon, "a"),
       ],
     ] {
       taken(v3(Id3v2::new()).with_pictures(&pictures));
