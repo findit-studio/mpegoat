@@ -18,8 +18,10 @@
 //! standing at its end. **What a sink held past that end stays there**, and
 //! a file of it is the stream and an older recording's audio, which readers
 //! read on into. Nothing here cuts a sink: the caller opens an empty one
-//! (`File::create`), cuts it there (`File::set_len`), or hands on that many
-//! bytes of it.
+//! (`File::create`), cuts it there (`File::set_len`), or hands on those
+//! bytes of it. **Cut there, a file is the stream alone only where the
+//! stream began at zero.** What stood before one begun further in stays,
+//! and a reader of the file starts at that: hand on the stream's bytes.
 //!
 //! Over a sink that seeks, a stream of a Xing frame reserved ends so:
 //!
@@ -288,7 +290,9 @@ impl<W: Write + Seek> SinkWriter<W> {
   /// file opened to be updated, not emptied — is the caller's to cut where
   /// the stream ends (`File::set_len`), which is where
   /// [`finish`](Self::finish) leaves it standing, or to hand on no further
-  /// than that: a reader of the whole reads on into what is left.
+  /// than that: a reader of the whole reads on into what is left. What the
+  /// sink held before here stays as well, and a reader of the whole starts
+  /// at that: of a stream not begun at zero, hand on its bytes alone.
   ///
   /// **From here to [`finish`](Self::finish), nothing but the writer may
   /// move the sink's position.** A handle that shares it — a file's cloned
