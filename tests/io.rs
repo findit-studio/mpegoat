@@ -1028,7 +1028,17 @@ fn a9_finish_hands_over_the_error_of_the_write_that_failed() {
     io::ErrorKind,
     Option<i32>,
   );
-  let cases: [Case; 6] = [
+  // An error that writes its text in two parts, the first a kind's own.
+  #[derive(Debug)]
+  struct Parts;
+  impl std::fmt::Display for Parts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      write!(f, "{}", io::ErrorKind::StorageFull)?;
+      f.write_str(", and more")
+    }
+  }
+  impl std::error::Error for Parts {}
+  let cases: [Case; 7] = [
     (
       "a code",
       Some(|| io::Error::from_raw_os_error(28)),
@@ -1052,6 +1062,12 @@ fn a9_finish_hands_over_the_error_of_the_write_that_failed() {
       "more than a kind",
       Some(|| io::Error::other(format!("{}, and more", io::ErrorKind::Other))),
       io::ErrorKind::Other,
+      None,
+    ),
+    (
+      "more than a kind, in parts",
+      Some(|| io::Error::new(io::ErrorKind::StorageFull, Parts)),
+      io::ErrorKind::StorageFull,
       None,
     ),
     (
