@@ -161,7 +161,7 @@ The report answers for what real encoders make, in a file opened by its path. Wh
 - **FFmpeg's fast seek (`AVFMT_FLAG_FAST_SEEK`) hands over times that are off by thousands of samples** — 2880 and 3571 in 12 seconds of LAME's `-V 2` — as the Xing frame's table has a hundred steps; its default seek is exact.
 - **FFmpeg takes a stream for MPEG-TS, and reads no audio of it, where the frames' ancillary bytes hold an MPEG-TS packet's header every 188 bytes.** The writer models MPEG audio's probe alone (`Uncarried::LowProbeScore`).
 - **FFmpeg opens a stream inside a frame whose ancillary bytes hold two headers alike, a frame's length apart**, and reads frames from there. The writer looks at the frames as they are handed in, and may say that FFmpeg opens none (`Uncarried::ShortStream`).
-- **A stream's first frame whose ancillary bytes read `Xing` or `Info` where a tag would stand is refused** (`FrameRefusal::XingFrame`), as both readers look for a tag there by those letters; where the frame's side information is of audio, both may decode it as audio all the same.
+- **A stream's first frame whose ancillary bytes read `Xing`, `Info` or `VBRI` where a tag would stand is refused** (`FrameRefusal::XingFrame`), as readers look for a tag there by those letters; where the rest is no tag's, they may decode it as audio all the same.
 
 ## Tests
 

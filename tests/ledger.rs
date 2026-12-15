@@ -497,7 +497,7 @@ const LEDGER: [Row; 34] = [
     file: "as given",
     ffmpeg: "the packet",
     mpg123: "the samples it decodes",
-    same: &["F1", "R1", "W2", "B18"],
+    same: &["F1", "R1", "W2"],
     refused: &[
       ("FrameRefusal::Truncated", "W6"),
       ("FrameRefusal::Length", "W12"),

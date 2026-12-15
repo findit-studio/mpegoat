@@ -1569,17 +1569,12 @@ fn w12_a_free_format_stream_is_taken_whole() {
 /// first, by name; after the first, a frame is audio whatever it holds.**
 /// Where FFmpeg and mpg123 look for an encoder's frame of counts — `Xing`
 /// or `Info` after a layer III frame's side information, `VBRI` 32 bytes
-/// after its header, of version 1 and a count of bytes or frames — a
-/// first frame that holds one is refused, naming the four letters, and
-/// opens nothing — after a frame's CRC as without one, for LAME (`-p`)
+/// after its header — a first frame that holds the four letters is
+/// refused, naming them, and opens nothing — after a frame's CRC as without one, for LAME (`-p`)
 /// writes the tag, and FFmpeg's `xing_offtbl` and mpg123's `lame_offset`
 /// look for it, at the side information's length from the header's end,
 /// the CRC not counted. The same frame after the first is taken, as
-/// readers decode it; and a layer II frame is no such frame. `VBRI` of
-/// another version, or of counts of zero, FFmpeg does not take for one
-/// (`mp3_parse_vbri_tag`), and the frame is taken; where its version or
-/// counts lie past the frame — a short free format frame — FFmpeg reads
-/// them from what follows, and it is refused.
+/// readers decode it; and a layer II frame is no such frame.
 #[test]
 fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
   for (version, mode, protected, at, signature) in [
@@ -1619,11 +1614,6 @@ fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
     assert_eq!(plain.is_protected(), protected);
     let mut tagged = silent(plain);
     tagged[at..at + 4].copy_from_slice(&signature);
-    if &signature == b"VBRI" {
-      // Version 1, and a count of frames.
-      tagged[at + 4..at + 6].copy_from_slice(&[0, 1]);
-      tagged[at + 17] = 20;
-    }
     let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
     assert_eq!(
       writer.frame(&tagged).map(|_| ()),
@@ -1649,72 +1639,6 @@ fn w13_an_encoders_xing_frame_is_refused_as_the_first() {
   frame[36..40].copy_from_slice(b"Xing");
   let (mut writer, _) = Writer::open(&Options::new(Layer::II)).unwrap();
   assert!(writer.frame(&frame).is_ok());
-
-  // `VBRI` as FFmpeg takes it: version 1 at 40, then past the delay and
-  // the quality a count of bytes at 46 and of frames at 50, either not
-  // zero.
-  let stereo = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
-  let vbri = |version: [u8; 2], bytes: u32, frames: u32| {
-    let mut frame = silent(stereo);
-    frame[36..40].copy_from_slice(b"VBRI");
-    frame[40..42].copy_from_slice(&version);
-    frame[46..50].copy_from_slice(&bytes.to_be_bytes());
-    frame[50..54].copy_from_slice(&frames.to_be_bytes());
-    frame
-  };
-  for (frame, taken) in [
-    // Review 2's 57: version zero, ancillary bytes.
-    (vbri([0, 0], 0, 0), true),
-    (vbri([0, 0], 4096, 20), true),
-    (vbri([0, 2], 4096, 20), true),
-    (vbri([1, 1], 4096, 20), true),
-    (vbri([0, 1], 0, 0), true),
-    (vbri([0, 1], 4096, 0), false),
-    (vbri([0, 1], 0, 20), false),
-    (vbri([0, 1], 1, 0), false),
-    (vbri([0, 1], 0, 1 << 24), false),
-  ] {
-    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
-    let judged = writer.frame(&frame).map(|_| ());
-    if taken {
-      assert_eq!(judged, Ok(()), "{:x?}", &frame[36..54]);
-    } else {
-      assert_eq!(
-        judged,
-        Err(FrameRefusal::XingFrame {
-          signature: *b"VBRI"
-        }),
-        "{:x?}",
-        &frame[36..54]
-      );
-    }
-  }
-  // A free format frame that ends before the version, or the counts:
-  // read by FFmpeg from what follows, so refused — but of a version it
-  // holds that is not 1.
-  let short = header(Version::Mpeg2, Layer::III, 9, 0, false, ChannelMode::Mono);
-  for (len, version, taken) in [
-    (40, None, false),
-    (41, None, false),
-    (42, Some([0, 1]), false),
-    (53, Some([0, 1]), false),
-    (42, Some([0, 0]), true),
-    (53, Some([0, 2]), true),
-    (54, Some([0, 1]), true),
-  ] {
-    let mut frame = free_frame(short, len, false, 1);
-    frame[4..].fill(0);
-    frame[36..40].copy_from_slice(b"VBRI");
-    if let Some(version) = version {
-      frame[40..42].copy_from_slice(&version);
-    }
-    let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
-    assert_eq!(
-      writer.frame(&frame).map(|_| ()).is_ok(),
-      taken,
-      "{len} bytes, version {version:?}"
-    );
-  }
 }
 
 /// **W14 — where FFmpeg opens a stream is reported: the frames it skips,

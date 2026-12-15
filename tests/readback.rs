@@ -3636,54 +3636,6 @@ fn b17_the_tags_libmpg123_hands_over_are_the_files_at_its_end() {
   assert_eq!(v2.fields[4].as_deref(), Some(&b"Rock"[..]));
 }
 
-/// **B18 — a first frame whose ancillary bytes read `VBRI` but no VBRI
-/// header is audio, taken, and decoded as its stream.** Two streams of
-/// 20 MPEG-1 layer III frames of silence at 128 kbit/s, every granule of
-/// no main data, so that a frame's bytes from 36 on are ancillary; the
-/// first frame of one holds `VBRI` at 36 and version 0, which FFmpeg
-/// reads as no VBRI header (`mp3dec.c` 305–315). Both are taken whole,
-/// into a sink that cannot seek, and written as given; FFmpeg decodes
-/// the two to the same samples, and libmpg123 decodes each to its 20
-/// frames. A genuine VBRI header — version 1, a count — is refused.
-#[test]
-#[ignore = "requires the ffmpeg CLI and mpg123-tags"]
-fn b18_ancillary_bytes_that_read_vbri_are_audio() {
-  let corpus = Corpus::new();
-  let mut plain = vec![0u8; 417];
-  plain[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
-  let mut ancillary = plain.clone();
-  ancillary[36..40].copy_from_slice(b"VBRI");
-  let options = Options::new(Layer::III).with_sink(Sink::Unseekable);
-  let mut decoded = Vec::new();
-  for first in [&plain, &ancillary] {
-    let frames: Vec<&[u8]> = std::iter::once(first.as_slice())
-      .chain(std::iter::repeat_n(plain.as_slice(), 19))
-      .collect();
-    let (stream, finished) = write(&options, frames.iter().copied(), |_| {});
-    assert!(stream == frames.concat());
-    assert_eq!(finished.frames(), 20);
-    let file = corpus.put("b18.mp3", &stream);
-    let pcm = corpus.decode(&file);
-    assert_eq!(pcm.len(), 20 * 1152 * 2 * 2);
-    let read = corpus.mpg123_decoded(&file);
-    assert_eq!(
-      (read.end, read.pcm),
-      (support::MPG123_DONE, 20 * 1152 * 2 * 2)
-    );
-    decoded.push((pcm, beside_delay(&finished)));
-  }
-  assert!(decoded[0] == decoded[1], "the two read alike");
-
-  let mut genuine = ancillary.clone();
-  genuine[40..42].copy_from_slice(&1u16.to_be_bytes());
-  genuine[50..54].copy_from_slice(&20u32.to_be_bytes());
-  let (mut writer, _) = Writer::open(&options).unwrap();
-  assert!(matches!(
-    writer.frame(&genuine).map(|_| ()),
-    Err(FrameRefusal::XingFrame { .. })
-  ));
-}
-
 /// A free format layer I frame, MPEG-1 at 44.1 kHz, of one channel: 104
 /// four-byte slots, and a slot more where `padded`, of which the last
 /// three bytes are `slot`. Its first subband is coded of four-bit samples

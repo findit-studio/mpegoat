@@ -428,20 +428,15 @@ pub enum FrameRefusal {
   /// encoder's file, its frames are handed in without it: this writer
   /// writes its own of the stream it is handed, where it writes one.
   ///
-  /// `VBRI` is refused where FFmpeg takes the frame for one: of version
-  /// 1, and of a count of bytes or of frames that is not zero (`VBRI`'s
-  /// version at 40 and counts at 46 and 50, `mp3_parse_vbri_tag` and
-  /// `mp3_parse_vbr_tags`, 305–315, 341–342), or where those fields lie
-  /// past the frame, which FFmpeg reads from what follows. Of any other
-  /// version, or of counts of zero, the four letters are audio's bytes —
-  /// ancillary data, say — which both readers decode as audio, and the
-  /// frame is taken. `Xing` and `Info` are refused on the four letters:
-  /// mpg123 skips the frame wherever the side information before them is
-  /// zeros, whatever follows (`check_lame_tag`, `src/libmpg123/parse.c`
-  /// 133–192 in mpg123 1.34.1), and FFmpeg acts on the frame's fields
-  /// whatever its counts — it trims the audio by a delay beside an
-  /// encoder string it knows, and takes the gain and the encoder under
-  /// the tag's CRC (`mp3_parse_info_tag`, 247–296).
+  /// The frame is refused on the four letters: of `Xing` and `Info`
+  /// mpg123 skips it wherever the side information before them is zeros,
+  /// whatever follows (`check_lame_tag`, `src/libmpg123/parse.c` 133–192
+  /// in mpg123 1.34.1), and FFmpeg acts on the frame's fields whatever its
+  /// counts — it trims the audio by a delay beside an encoder string it
+  /// knows, and takes the gain and the encoder under the tag's CRC
+  /// (`mp3_parse_info_tag`, 247–296). A frame of audio that holds the
+  /// letters there in its ancillary data, which no encoder is known to
+  /// make, is refused too.
   #[error("the stream's first frame is an encoder's {} frame, not audio", signature.escape_ascii())]
   XingFrame {
     /// The four letters found where readers look for them: `Xing`,
@@ -606,8 +601,7 @@ const fn concatenated_to_ffmpeg(bytes: u64, after: u64) -> bool {
 /// The four letters of an encoder's Xing, Info or VBRI frame, where
 /// readers look for them in a stream's first frame: `Xing` or `Info`
 /// after a layer III frame's side information, `VBRI` 32 bytes after its
-/// header, of a version and counts FFmpeg takes it by (see
-/// [`FrameRefusal::XingFrame`]); `None` of any other frame.
+/// header (see [`FrameRefusal::XingFrame`]); `None` of any other frame.
 fn signature(header: FrameHeader, frame: &[u8]) -> Option<[u8; 4]> {
   if header.layer() != Layer::III {
     return None;
@@ -615,18 +609,7 @@ fn signature(header: FrameHeader, frame: &[u8]) -> Option<[u8; 4]> {
   let at = |at: usize| frame.get(at..at + 4)?.first_chunk::<4>().copied();
   at(4 + header.side_info_len())
     .filter(|found| found == b"Xing" || found == b"Info")
-    .or_else(|| {
-      let found = at(4 + 32).filter(|found| found == b"VBRI")?;
-      // FFmpeg's: of version 1, then past the delay and the quality, a
-      // count of bytes and one of frames, either not zero. A field past
-      // the frame FFmpeg reads from what follows it: taken.
-      let taken = match (frame.get(40..42), frame.get(46..54)) {
-        (Some(version), _) if version != [0, 1] => false,
-        (Some(_), Some(counts)) => counts.iter().any(|&byte| byte != 0),
-        _ => true,
-      };
-      taken.then_some(found)
-    })
+    .or_else(|| at(4 + 32).filter(|found| found == b"VBRI"))
 }
 
 /// The header bits libmpg123 holds a free format stream's next frame to
