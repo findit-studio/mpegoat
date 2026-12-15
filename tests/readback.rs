@@ -113,11 +113,7 @@ fn b1_layer_two_frames_the_standard_forbids_are_refused() {
     let finished = writer.finish();
     if allowed {
       assert!(stream == made, "the frames as FFmpeg wrote them");
-      assert!(
-        beside_delay(&finished).is_empty(),
-        "{:?}",
-        finished.report()
-      );
+      assert_eq!(beside_delay(&finished), [Uncarried::FrameCount]);
       let ours = corpus.put("ours.mp2", &stream);
       let theirs = corpus.path(&name);
       let heard = ffmpeg_hears(&corpus, &ours, channels);
@@ -3742,7 +3738,8 @@ fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
 /// **B20 — the length libmpg123 states of a stream is the samples
 /// written: of layer III as soon as it opens, by the writer's Info frame;
 /// of layer I and II after a scan, or decoding to the end — and before
-/// either, a guess by the file's size the report does not name.**
+/// either, a guess by the file's size, which the report names
+/// ([`Uncarried::FrameCount`]).**
 /// libmpg123 reads an Info frame of layer III alone (`parse.c` 618 in
 /// mpg123 1.34.1), and of a stream it reads none of, `mpg123_length64`
 /// "will guess based on file size if neither Info frame nor scan data
@@ -3751,9 +3748,7 @@ fn b19_a_layer_one_stream_libmpg123_counts_the_padding_of_is_reported() {
 /// and 58 samples below. `mpg123_scan`
 /// stores "an accurate length value", and so does decoding to the
 /// track's end. No writer gives libmpg123 a layer I or II stream's length
-/// before a scan, and the guess is the reader's estimate, not a reading
-/// of anything written: nothing is reported of it. Of frames of silence,
-/// each judged by libmpg123's API at open, after a scan and after
+/// before a scan. Of frames of silence, each judged by libmpg123's API at open, after a scan and after
 /// decoding:
 ///
 /// - free format layer II of one channel, the first frame padded and the
@@ -3800,17 +3795,17 @@ fn b20_libmpg123s_length_is_the_samples_written_once_it_can_know_them() {
       "free format layer II, the first of four frames padded",
       Layer::II,
       vec![free(mono, true, 547), free(mono, false, 546), free(mono, false, 546), free(mono, false, 546)],
-      Sink::Seekable, &[Uncarried::FreeFormat, UNPROBED, Uncarried::ShortStream { frames: 4 }], 4601,
+      Sink::Seekable, &[Uncarried::FrameCount, Uncarried::FreeFormat, UNPROBED, Uncarried::ShortStream { frames: 4 }], 4601,
     ),
     (
       "free format layer II, the second of two frames padded",
       Layer::II, vec![free(joint, false, 964), free(joint, true, 965)],
-      Sink::Unseekable, &[Uncarried::FreeFormat, UNPROBED, Uncarried::ShortStream { frames: 2 }], 2305,
+      Sink::Unseekable, &[Uncarried::FrameCount, Uncarried::FreeFormat, UNPROBED, Uncarried::ShortStream { frames: 2 }], 2305,
     ),
     (
       "layer II at 192 kbit/s, padded by turns",
       Layer::II, (0..64).map(|index| standard(Layer::II, 10, index % 2 == 1)).collect(),
-      Sink::Seekable, &[], 73786,
+      Sink::Seekable, &[Uncarried::FrameCount], 73786,
     ),
     (
       "layer III at 128 kbit/s, a delay and a padding stated",

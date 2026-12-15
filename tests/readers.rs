@@ -209,7 +209,7 @@ fn r1_an_independent_demuxer_reads_back_each_frame() {
       let kind = (rates.len() > 1).then_some(Uncarried::BitRateKind {
         read: BitRateKind::Constant,
       });
-      let expected: Vec<Uncarried> = [Uncarried::Encoder]
+      let expected: Vec<Uncarried> = [Uncarried::FrameCount, Uncarried::Encoder]
         .into_iter()
         .chain(kind)
         .chain([Uncarried::Gapless {

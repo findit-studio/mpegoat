@@ -1301,9 +1301,8 @@ fn layer_one(seed: u32, padded: bool, full: bool) -> Vec<u8> {
 /// after decoding is the samples written: there the report names more
 /// than the samples and the scanned length need. Before any scan,
 /// libmpg123 states a length it guesses by the file's size and the bytes
-/// it took (`mpg123_length64`), which of a lone layer I or II frame — no
-/// Info frame, and no [`Uncarried::FrameCount`] — only this report names:
-/// of the lone layer II frame below, 1974 samples, of 1152 written, as
+/// it took (`mpg123_length64`; [`Uncarried::FrameCount`]): of the lone
+/// layer II frame below, 1974 samples, of 1152 written, as
 /// [`Uncarried::Unsynced`] quotes it. Each judged by libmpg123's API — a
 /// frame at a time, gapless decoding off, and the length at open, after
 /// a scan and after decoding — beside the same last frame taken whole:
@@ -1360,7 +1359,7 @@ fn e9_a_last_frame_libmpg123_takes_short_is_reported() {
   // Each case: its last frame taken short, and taken whole; the bytes
   // libmpg123 takes the last; whether the samples of the two are the
   // same; and the length it states at open of the one taken short, where
-  // it is the report's alone to name.
+  // the docs quote it.
   let (unseekable, seekable) = (Sink::Unseekable, Sink::Seekable);
   #[rustfmt::skip]
   let cases = [

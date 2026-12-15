@@ -621,7 +621,8 @@ fn w4_a_long_stream_is_written_in_constant_memory() {
 /// written half.** A sink that cannot seek, a layer that holds no tag,
 /// and a stream of no frame each leave out what has no place — and the
 /// report says what, at open where the options settle it and at `finish`
-/// where the stream does.
+/// where the stream does. Of a layer I or II stream it names the count of
+/// frames whatever is stated and whatever the sink: no reader finds one.
 #[test]
 fn w5_what_a_stream_cannot_carry_is_reported() {
   let text = [TextFrame::new(FrameId::TIT2, "W5")];
@@ -720,6 +721,7 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     let at_open = [
       Uncarried::Id3v2,
       Uncarried::Id3v1,
+      Uncarried::FrameCount,
       Uncarried::Encoder,
       Uncarried::BitRateKind {
         read: BitRateKind::Constant,
@@ -731,9 +733,17 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
     assert!(stream == frames.concat(), "{layer:?}: frames alone");
     assert_eq!(
-      finished.report().uncarried()[4..],
+      finished.report().uncarried()[5..],
       [lost, Uncarried::ReplayGain]
     );
+    // Nothing stated, of either sink: the count alone, at open.
+    for sink in [Sink::Seekable, Sink::Unseekable] {
+      let options = Options::new(layer).with_sink(sink);
+      let (writer, _) = Writer::open(&options).unwrap();
+      assert_eq!(writer.report().uncarried(), [Uncarried::FrameCount]);
+      let (_, finished) = write(&options, frames.iter().map(Vec::as_slice), |_| {});
+      assert_eq!(finished.report().uncarried(), [Uncarried::FrameCount]);
+    }
     // An ID3v2 tag such a stream would not carry is not judged either.
     let empty = Options::new(layer).with_id3v2(Id3v2::new());
     assert!(Writer::open(&empty).is_ok());
@@ -1039,7 +1049,10 @@ fn w8_a_tag_ffmpeg_misreads_is_reported_at_open() {
     .with_unsynchronisation(true)
     .with_text(&marked);
   let (writer, _) = Writer::open(&Options::new(Layer::II).with_id3v2(tag)).unwrap();
-  assert_eq!(writer.report().uncarried(), [Uncarried::Id3v2]);
+  assert_eq!(
+    writer.report().uncarried(),
+    [Uncarried::Id3v2, Uncarried::FrameCount]
+  );
 }
 
 /// **W9 — a stream so short that FFmpeg takes the ID3v1 tag after it for
@@ -1575,6 +1588,7 @@ fn w12_a_free_format_stream_is_taken_whole() {
   assert_eq!(
     finished.report().uncarried(),
     [
+      Uncarried::FrameCount,
       Uncarried::FreeFormat,
       Uncarried::Unsynced,
       unprobed,

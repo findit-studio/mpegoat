@@ -1133,8 +1133,8 @@ fn f6_a_sink_that_cannot_seek_gets_ffmpegs_stream() {
 /// **F7 — a layer II stream is FFmpeg's raw stream: the frames, and
 /// nothing else.** FFmpeg's MP2 encoder's frames, written by its raw
 /// muxer (`ff_mp2_muxer`, `rawenc.c`), are the file this crate writes of
-/// them; tags offered to such a stream are reported, not written; and
-/// FFmpeg's demuxer reads the frames back as layer II.
+/// them; tags offered to such a stream are reported, not written, as is
+/// the count of its frames; and FFmpeg's demuxer reads the frames back as layer II.
 #[test]
 #[ignore = "requires the ffmpeg and ffprobe CLIs"]
 fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
@@ -1160,7 +1160,7 @@ fn f7_a_layer_two_stream_is_ffmpegs_raw_stream() {
     assert!(ours == theirs, "{rate} Hz: not FFmpeg's stream");
     assert_eq!(
       beside_delay(&finished),
-      [Uncarried::Id3v2, Uncarried::Id3v1]
+      [Uncarried::Id3v2, Uncarried::Id3v1, Uncarried::FrameCount]
     );
     assert_eq!(finished.frames(), reference.frames.len() as u64);
     assert_eq!(finished.samples(), reference.frames.len() as u64 * 1152);
@@ -1204,7 +1204,7 @@ fn f8_ffmpegs_demuxer_reads_back_a_layer_one_stream() {
     |_| {},
   );
   assert!(ours == frames.concat());
-  assert!(beside_delay(&finished).is_empty());
+  assert_eq!(beside_delay(&finished), [Uncarried::FrameCount]);
   assert_eq!(finished.samples(), 200 * 384);
   let path = corpus.put("ours.mp1", &ours);
   let probed = corpus.probe(&["-count_packets", "-show_streams"], &path);

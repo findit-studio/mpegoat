@@ -23,7 +23,9 @@
 //!   nothing else — no header and no trailer, as FFmpeg's raw muxers write
 //!   them (`ff_mp2_muxer`, `rawenc.c` in FFmpeg 9.0.1). Tags offered to
 //!   such a stream are reported ([`Uncarried::Id3v2`],
-//!   [`Uncarried::Id3v1`]), not written.
+//!   [`Uncarried::Id3v1`]), not written; and so is the count of its frames
+//!   ([`Uncarried::FrameCount`]), of every one, as it has no place for it
+//!   and a reader that opens the file estimates its length.
 //!
 //! # The Xing frame, and the one seek back
 //!
@@ -870,10 +872,14 @@ impl Writer {
       None => None,
     };
     let reserves = tagged && matches!(options.sink, Sink::Seekable);
-    if tagged && !reserves {
+    if !reserves {
+      // With no Xing frame to count them — a layer I or II stream has no
+      // place for one — every reader estimates the stream's length.
       report.push(Uncarried::FrameCount);
-      report.push(Uncarried::SeekTable);
-      report.push(Uncarried::AudioChecksum);
+      if tagged {
+        report.push(Uncarried::SeekTable);
+        report.push(Uncarried::AudioChecksum);
+      }
     }
     if !reserves && !options.encoder.is_none() {
       report.push(Uncarried::Encoder);

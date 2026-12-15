@@ -56,11 +56,13 @@ const LEDGER: [Row; 34] = [
     value: "the layer",
     by: &["Options::new(layer)"],
     file: "each frame's header",
-    ffmpeg: "the codec: mp1, mp2 or mp3",
-    mpg123: "the layer it decodes",
+    ffmpeg: "the codec: mp1, mp2 or mp3; of layers I and II a duration \
+             it estimates",
+    mpg123: "the layer it decodes; of layers I and II a length it guesses \
+             at open",
     same: &["F1", "F7", "F8"],
     refused: &[("FrameRefusal::Layer", "W6")],
-    reported: &[],
+    reported: &[("Uncarried::FrameCount", "W5")],
   },
   Row {
     value: "whether the sink seeks",

@@ -11,7 +11,8 @@
 //!
 //! | what | when | why |
 //! |---|---|---|
-//! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open | MP3 into a sink that cannot seek: no Xing frame is written, as its fields are known only after the stream |
+//! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open; at the first frame | MP3 into a sink that cannot seek, or of free format frames too short or too long for one: no Xing frame is written |
+//! | [`Uncarried::FrameCount`] | at open | every layer I or II stream, which has no place for a count |
 //! | [`Uncarried::Encoder`] | at open; at `finish` | at open the same, where an encoder was named, or a layer I or II stream, which has no place for it; at `finish` a stream of no frame, whose Xing frame was never reserved |
 //! | [`Uncarried::BitRateKind`] | at open; at `finish` | a kind of bit rate libmpg123 hands over otherwise: an average or a variable one stated of a stream with no Xing frame; and at `finish` an average one, or a constant one behind a Xing frame of another rate, beside no encoder string, and frames of more than one rate whose kind nobody stated |
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
@@ -58,12 +59,11 @@ pub enum Reader {
   /// metadata holds it as written, and of which nothing is reported.
   Ffmpeg,
   /// mpg123 1.34.1: libmpg123, as its API hands an application the
-  /// tags, the decoded samples, the replay gain and the gapless trim, and
-  /// the track's length it states after `mpg123_scan` or decoding to the
-  /// end. Not its guess of the length before either (`mpg123_length64`),
-  /// which of a layer I or II stream — of no Info frame, which it reads of
-  /// layer III alone — is by the file's size, and of which nothing is
-  /// reported. Not
+  /// tags, the decoded samples, the replay gain, the gapless trim and the
+  /// track's length (`mpg123_length64`) — as soon as the file is opened,
+  /// which of a stream with no Xing frame is a guess by the file's size
+  /// ([`Uncarried::FrameCount`]), and after `mpg123_scan` or decoding to
+  /// the end, which is counted. Not
   /// the `mpg123` program's display of the tags (`-t`, `--long-tag`),
   /// which rewrites their text by the locale and by whether its output
   /// is a terminal (`check_locale`, `utf8outstr`, `src/local.c`), and of
@@ -115,10 +115,23 @@ impl fmt::Display for Id3v1Field {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Uncarried {
-  /// The count of frames and of bytes, from which a reader takes a
-  /// variable bit rate stream's duration without reading all of it: the
-  /// Xing frame's, which an MP3 stream into a sink that cannot seek is
-  /// written without.
+  /// The count of frames and of bytes, from which a reader takes the
+  /// stream's duration without reading all of it: the Xing frame's. An MP3
+  /// stream into a sink that cannot seek is written without one, and a
+  /// layer I or II stream has no place for one, whatever its sink.
+  ///
+  /// A reader that opens the file then **estimates the duration**, and it
+  /// may be off: FFmpeg by the file's size and the bit rate it reads of
+  /// the first frames (`estimate_timings_from_bit_rate`,
+  /// `libavformat/demux.c` in FFmpeg 9.0.1), libmpg123 by the size and the
+  /// first frame's length (`mpg123_length64`: "It will guess based on file
+  /// size if neither Info frame nor scan data are present", `mpg123.h` in
+  /// mpg123 1.34.1). Of a constant bit rate that is off by a frame's
+  /// padding or an ID3v1 tag's bytes — FFmpeg's own MP2 of 192 kbit/s, of
+  /// 132,480 samples, is 132,478 to FFmpeg and 132,676 to libmpg123 — and
+  /// of two streams joined, of 192 and of 64 kbit/s, by a third. It is
+  /// named of every such stream, though an estimate may come out right.
+  /// `mpg123_scan`, and decoding to the end in either, count the samples.
   FrameCount,
   /// The table of contents a reader seeks by: the Xing frame's.
   SeekTable,
@@ -491,9 +504,7 @@ pub enum Uncarried {
   /// `mpg123_scan` or after decoding to the end, and the report names
   /// more than the samples and the scanned length need. Before any scan
   /// it states a length it guesses by the file's size and the bytes it
-  /// took (`mpg123_length64`), and of a lone layer I or II frame — of no
-  /// Info frame, which it reads of layer III alone — this report is the
-  /// only one that names a stream whose guess is off: of a lone layer II
+  /// took (`mpg123_length64`; [`Self::FrameCount`]): of a lone layer II
   /// frame of 1200 bytes, its header again at 700, 1974 samples, of 1152
   /// written. The writer reads no frame's audio — not layer I's or II's
   /// allocation, nor layer III's side information and main data — and
@@ -820,7 +831,9 @@ pub enum Uncarried {
 impl fmt::Display for Uncarried {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::FrameCount => f.write_str("the count of frames and bytes"),
+      Self::FrameCount => f.write_str(
+        "the count of frames and bytes: a reader that opens the file estimates its duration",
+      ),
       Self::SeekTable => f.write_str("the table of contents"),
       Self::AudioChecksum => f.write_str("the music length and CRC"),
       Self::Encoder => f.write_str("the encoder's short version string"),
