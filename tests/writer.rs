@@ -624,13 +624,16 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   };
 
   // Everything has its place: nothing to report.
-  let options = Options::new(Layer::III).with_encoder(lame).with_id3v2(tag);
+  let options = Options::new(Layer::III)
+    .with_encoder(lame)
+    .with_vbr()
+    .with_id3v2(tag);
   let (writer, _) = Writer::open(&options).unwrap();
   assert!(writer.report().is_empty());
   let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
   assert!(finished.report().is_empty());
   let xing = Parsed::read(&stream).xing().unwrap();
-  assert_eq!(&xing.encoder, b"LAME3.100");
+  assert_eq!((&xing.id, &xing.encoder), (b"Xing", b"LAME3.100"));
   // The gain's name, its originator — determined automatically — its
   // sign and its tenths of a decibel.
   assert_eq!(xing.track_gain, (1 << 13) | (3 << 10) | (1 << 9) | 65);
@@ -645,12 +648,13 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     Uncarried::SeekTable,
     Uncarried::AudioChecksum,
     Uncarried::Encoder,
+    Uncarried::VariableBitRate,
   ];
   assert_eq!(writer.report().uncarried(), at_open);
   let (stream, finished) = write(&unseekable, frames.iter().map(Vec::as_slice), settle);
-  assert_eq!(finished.report().uncarried()[..4], at_open);
+  assert_eq!(finished.report().uncarried()[..5], at_open);
   assert_eq!(
-    finished.report().uncarried()[4..],
+    finished.report().uncarried()[5..],
     [lost, Uncarried::ReplayGain]
   );
   assert!(finished.patch().is_none());
@@ -669,6 +673,7 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
     [
       Uncarried::Id3v1Unread,
       Uncarried::Encoder,
+      Uncarried::VariableBitRate,
       lost,
       Uncarried::ReplayGain,
       Uncarried::LowProbeScore { chained: 0 },
@@ -686,18 +691,24 @@ fn w5_what_a_stream_cannot_carry_is_reported() {
   for layer in [Layer::I, Layer::II] {
     let options = Options::new(layer)
       .with_encoder(lame)
+      .with_vbr()
       .with_id3v2(tag)
       .with_id3v1(Id3v1::new().with_title("W5"));
     let (writer, mut head) = Writer::open(&options).unwrap();
     assert!(head.is_empty() && head.next().is_none());
-    let at_open = [Uncarried::Id3v2, Uncarried::Id3v1, Uncarried::Encoder];
+    let at_open = [
+      Uncarried::Id3v2,
+      Uncarried::Id3v1,
+      Uncarried::Encoder,
+      Uncarried::VariableBitRate,
+    ];
     assert_eq!(writer.report().uncarried(), at_open);
     let first = header(Version::Mpeg1, layer, 9, 0, false, ChannelMode::Stereo);
     let frames: Vec<Vec<u8>> = (0..10).map(|index| filled(first, index)).collect();
     let (stream, finished) = write(&options, frames.iter().map(Vec::as_slice), settle);
     assert!(stream == frames.concat(), "{layer:?}: frames alone");
     assert_eq!(
-      finished.report().uncarried()[3..],
+      finished.report().uncarried()[4..],
       [lost, Uncarried::ReplayGain]
     );
     // An ID3v2 tag such a stream would not carry is not judged either.
@@ -1087,15 +1098,15 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 
 /// **W10 — the fullest report a stream can have holds every line of it.**
 /// No stream has all the report's lines: a Xing frame's absence, which
-/// leaves out five things, is what the lines of what a Xing frame holds
+/// leaves out six things, is what the lines of what a Xing frame holds
 /// and readers drop — and a gain it cuts — cannot be beside; a free
 /// format stream is searched by FFmpeg from no header, so skips no frame;
 /// a text frame FFmpeg takes at the tag's top level, where it would read
 /// the frame otherwise, keeps it from reading the ID3v1 tag — a `TXXX`
 /// of a replay gain among them — so the tag it does not read is named
 /// one line, where six fields it misreads are six; and a layer I or II
-/// stream, which leaves out both tags, judges neither. The most is 36 —
-/// a sink that cannot seek under a named encoder, a delay and a replay
+/// stream, which leaves out both tags, judges neither. The most is 37 —
+/// a sink that cannot seek under a named encoder of a variable bit rate, a delay and a replay
 /// gain, one free format frame, which mpg123 finds no frame after and
 /// FFmpeg's probe chains none of; a
 /// version 2.4 tag whose text of its own is an empty value and a list
@@ -1145,6 +1156,7 @@ fn w10_the_fullest_report_holds_every_line() {
   let options = Options::new(Layer::III)
     .with_sink(Sink::Unseekable)
     .with_encoder(Encoder::new(b"LAME3.100").unwrap())
+    .with_vbr()
     .with_id3v2(
       Id3v2::new()
         .with_version(Id3v2Version::V4)
@@ -1206,6 +1218,7 @@ fn w10_the_fullest_report_holds_every_line() {
     Uncarried::SeekTable,
     Uncarried::AudioChecksum,
     Uncarried::Encoder,
+    Uncarried::VariableBitRate,
     Uncarried::FreeFormat,
     Uncarried::Gapless {
       delay: 576,
@@ -1216,7 +1229,7 @@ fn w10_the_fullest_report_holds_every_line() {
     Uncarried::LowProbeScore { chained: 0 },
     Uncarried::ShortStream { frames: 1 },
   ]);
-  assert_eq!(every.len(), 36);
+  assert_eq!(every.len(), 37);
   assert_eq!(finished.report().uncarried(), every);
 }
 

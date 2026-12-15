@@ -13,6 +13,7 @@
 //! |---|---|---|
 //! | [`Uncarried::FrameCount`], [`SeekTable`](Uncarried::SeekTable), [`AudioChecksum`](Uncarried::AudioChecksum) | at open | MP3 into a sink that cannot seek: no Xing frame is written, as its fields are known only after the stream |
 //! | [`Uncarried::Encoder`] | at open; at `finish` | at open the same, where an encoder was named, or a layer I or II stream, which has no place for it; at `finish` a stream of no frame, whose Xing frame was never reserved |
+//! | [`Uncarried::VariableBitRate`] | at open; at `finish` | as the encoder, where the options stated a variable bit rate |
 //! | [`Uncarried::Id3v2`], [`Uncarried::Id3v1`] | at open | a layer I or II stream is frames alone, with no header and no trailer |
 //! | [`Uncarried::Id3v2Unsynchronised`] | at open | a version 2.3 tag that unsynchronisation put a zero into a frame of: written as the format has it, and misread by FFmpeg ([`Id3v2::with_unsynchronisation`](crate::Id3v2::with_unsynchronisation)) |
 //! | [`Uncarried::Id3v2Skipped`] | at open | a version 2.3 tag written with unsynchronisation, which mpg123 skips whole |
@@ -126,6 +127,12 @@ pub enum Uncarried {
   /// The encoder's short version string the options named: the LAME
   /// extension's.
   Encoder,
+  /// The variable bit rate the options stated
+  /// ([`Options::with_vbr`](crate::Options::with_vbr)): the Xing frame's
+  /// four letters, `Xing` and not `Info`. libmpg123 states a constant bit
+  /// rate of a stream with no Xing frame (`mpg123_info2`'s `vbr`),
+  /// whatever its frames' rates are.
+  VariableBitRate,
   /// The encoder delay and padding the caller stated, without which
   /// playback is not gapless: the LAME extension's.
   Gapless {
@@ -795,6 +802,10 @@ impl fmt::Display for Uncarried {
       Self::SeekTable => f.write_str("the table of contents"),
       Self::AudioChecksum => f.write_str("the music length and CRC"),
       Self::Encoder => f.write_str("the encoder's short version string"),
+      Self::VariableBitRate => f.write_str(
+        "the variable bit rate, as stated: mpg123 takes a stream with no Xing frame for one of a \
+         constant bit rate",
+      ),
       Self::Gapless { delay, padding } => {
         write!(
           f,
@@ -978,24 +989,24 @@ pub struct Report {
 
 impl Report {
   /// The most lines a report holds, which is every line there is, each
-  /// once: the Xing frame's three, the encoder; the gapless fields not
-  /// carried, not heeded and past the stream, the padding below the
-  /// decoder's delay, the decoder's delay dropped by each of the two
-  /// readers, the count not heeded, the replay gain not carried, not
-  /// heeded and raised, overridden and its peak unread to each of the two
-  /// readers, and cut; the probe's low score, the short stream, the
-  /// frames skipped, free format, unsynced, and the audio's end read as an
-  /// ID3v1 tag — twenty-five; the ID3v2 tag not carried, misread,
-  /// skipped, its empty text, its list, its genre, its shared key, its
-  /// misread chapter, its untitled one, its string opening with a byte
-  /// order mark's character, its list's empty values dropped, its
-  /// chapters unread, its renamed key and its description trimmed —
+  /// once: the Xing frame's three, the encoder and the variable bit rate
+  /// not carried; the gapless fields not carried, not heeded and past the
+  /// stream, the padding below the decoder's delay, the decoder's delay
+  /// dropped by each of the two readers, the count not heeded, the replay
+  /// gain not carried, not heeded and raised, overridden and its peak
+  /// unread to each of the two readers, and cut; the probe's low score, the
+  /// short stream, the frames skipped, free format, unsynced, and the
+  /// audio's end read as an ID3v1 tag — twenty-six; the ID3v2 tag not
+  /// carried, misread, skipped, its empty text, its list, its genre, its
+  /// shared key, its misread chapter, its untitled one, its string opening
+  /// with a byte order mark's character, its list's empty values dropped,
+  /// its chapters unread, its renamed key and its description trimmed —
   /// fourteen; the ID3v1 tag, each of ID3v1's five fields cut and
   /// respelled, each of its six misread, and the tag unread — eighteen.
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 57;
+  const LINES: usize = 58;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

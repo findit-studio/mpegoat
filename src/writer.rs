@@ -318,6 +318,14 @@ impl<'a> Options<'a> {
   /// by its frames, and seeks an `Info` stream by its bytes where it is
   /// not told to use the table (`libavformat/mp3dec.c` 364, 570–600 in
   /// FFmpeg 9.0.1): for frames of one rate, the same rate and place.
+  /// libmpg123 states the kind of bit rate (`mpg123_info2`'s `vbr`): of
+  /// `Xing` a variable one, and of `Info` a constant one beside no encoder
+  /// named, but a variable one beside any, as it takes the LAME
+  /// extension's method of zero, unknown, for one (`src/libmpg123/parse.c`
+  /// 323–331 in mpg123 1.34.1).
+  ///
+  /// A stream with no Xing frame has no place for it, and the report names
+  /// it ([`Uncarried::VariableBitRate`]).
   #[must_use]
   pub const fn with_vbr(mut self) -> Self {
     self.vbr = true;
@@ -848,6 +856,9 @@ impl Writer {
     if !reserves && !options.encoder.is_none() {
       report.push(Uncarried::Encoder);
     }
+    if !reserves && options.vbr {
+      report.push(Uncarried::VariableBitRate);
+    }
     let writer = Self {
       layer: options.layer,
       reserves,
@@ -1282,9 +1293,12 @@ impl Writer {
       }
       None => {
         // No frame to hold what the caller stated — nor, in a stream of
-        // no frame, the encoder the options named.
+        // no frame, what the options did.
         if reserves && !encoder.is_none() {
           report.push(Uncarried::Encoder);
+        }
+        if reserves && vbr {
+          report.push(Uncarried::VariableBitRate);
         }
         if let Some(gapless) = gapless {
           report.push(Uncarried::Gapless {

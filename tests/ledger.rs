@@ -135,10 +135,12 @@ const LEDGER: [Row; 34] = [
     by: &["Options::with_vbr()"],
     file: "the Xing frame signed `Xing`, not `Info`",
     ffmpeg: "the bit rate by the counts",
-    mpg123: "a variable bit rate (`mpg123_info2`)",
-    same: &["E5", "B21"],
+    mpg123: "a variable bit rate (`mpg123_info2`), as it states of any \
+             stream that names its encoder: it takes the method of zero, \
+             unknown, for one",
+    same: &["E5", "B26"],
     refused: &[],
-    reported: &[],
+    reported: &[("Uncarried::VariableBitRate", "B26")],
   },
   // The ID3v2 tag.
   Row {
