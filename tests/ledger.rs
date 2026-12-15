@@ -191,7 +191,7 @@ const LEDGER: [Row; 34] = [
     file: "its four bytes",
     ffmpeg: "the key: its name for that frame, or the identifier",
     mpg123: "the identifier",
-    same: &["B6", "L2"],
+    same: &["B6", "L2", "L5", "L6"],
     refused: &[
       ("Id3v2Refusal::FrameId", "I6"),
       ("Id3v2Refusal::NotText", "I6"),
@@ -1546,6 +1546,130 @@ fn l4_a_name_ffmpeg_presents_another_under_is_reported() {
     assert_eq!(line(&report).is_some(), id == "TDRL", "{id}");
     if id == "TDRL" {
       assert!(keys.contains(key), "{}", key.escape_ascii());
+    }
+  }
+}
+
+/// Every identifier the crate names, written out by hand from the formats
+/// (ID3v2.3 §4.2, ID3v2.4 `frames` §4.2) and from what FFmpeg 9.0.1 was
+/// seen to hand back, and from nothing of the crate's: the constant and its
+/// name, the four bytes a file holds, and the key FFmpeg files a text of
+/// `2024` under.
+const NAMED: [(FrameId, &str, [u8; 4], &str); 18] = [
+  (FrameId::TIT2, "TIT2", [0x54, 0x49, 0x54, 0x32], "title"),
+  (FrameId::TIT3, "TIT3", [0x54, 0x49, 0x54, 0x33], "TIT3"),
+  (FrameId::TPE1, "TPE1", [0x54, 0x50, 0x45, 0x31], "artist"),
+  (
+    FrameId::TPE2,
+    "TPE2",
+    [0x54, 0x50, 0x45, 0x32],
+    "album_artist",
+  ),
+  (FrameId::TALB, "TALB", [0x54, 0x41, 0x4C, 0x42], "album"),
+  (FrameId::TRCK, "TRCK", [0x54, 0x52, 0x43, 0x4B], "track"),
+  (FrameId::TPOS, "TPOS", [0x54, 0x50, 0x4F, 0x53], "disc"),
+  (FrameId::TCON, "TCON", [0x54, 0x43, 0x4F, 0x4E], "genre"),
+  (FrameId::TCOM, "TCOM", [0x54, 0x43, 0x4F, 0x4D], "composer"),
+  (FrameId::TCOP, "TCOP", [0x54, 0x43, 0x4F, 0x50], "copyright"),
+  (FrameId::TPUB, "TPUB", [0x54, 0x50, 0x55, 0x42], "publisher"),
+  (FrameId::TLAN, "TLAN", [0x54, 0x4C, 0x41, 0x4E], "language"),
+  (
+    FrameId::TENC,
+    "TENC",
+    [0x54, 0x45, 0x4E, 0x43],
+    "encoded_by",
+  ),
+  (FrameId::TSSE, "TSSE", [0x54, 0x53, 0x53, 0x45], "encoder"),
+  (FrameId::TDRC, "TDRC", [0x54, 0x44, 0x52, 0x43], "date"),
+  // Four digits, which FFmpeg makes a date of (`merge_date`).
+  (FrameId::TYER, "TYER", [0x54, 0x59, 0x45, 0x52], "date"),
+  (FrameId::TDAT, "TDAT", [0x54, 0x44, 0x41, 0x54], "TDAT"),
+  // Under its description.
+  (FrameId::TXXX, "TXXX", [0x54, 0x58, 0x58, 0x58], "described"),
+];
+
+/// The text frame of `id` and the text `2024`: a `TXXX` described
+/// `described`.
+fn dated(id: FrameId, name: &str) -> TextFrame<'static> {
+  match name {
+    "TXXX" => {
+      let frame = TextFrame::user("described", "2024");
+      assert_eq!(frame.id(), id, "what `TextFrame::user` makes");
+      frame
+    }
+    _ => TextFrame::new(id, "2024"),
+  }
+}
+
+/// **L5 — each identifier the crate names writes its own four bytes.**
+/// Every public constant of [`FrameId`], read from the crate's source, is
+/// in a table written out by hand ([`NAMED`]), once, and a tag of one frame
+/// of it holds those four bytes at the frame's start, right after the
+/// tag's ten-byte header, in either version. A constant of another's
+/// letters — the language's written as the encoder's — fails here.
+#[test]
+fn l5_each_identifier_writes_its_own_bytes() {
+  let source = include_str!("../src/id3v2.rs").replace("\r\n", "\n");
+  let (_, constants) = source.split_once("\nimpl FrameId {\n").expect("its impl");
+  let constants: Vec<&str> = constants
+    .split("\n}\n")
+    .next()
+    .expect("its end")
+    .lines()
+    .filter_map(|line| line.trim().strip_prefix("pub const "))
+    .filter(|line| !line.starts_with("fn "))
+    .map(|line| line.split_once(':').expect("a type").0)
+    .collect();
+  assert_eq!(constants, NAMED.map(|(_, name, ..)| name));
+  for (id, name, bytes, _) in NAMED {
+    for version in [Id3v2Version::V3, Id3v2Version::V4] {
+      let text = [dated(id, name)];
+      let tag = Id3v2::new().with_version(version).with_text(&text);
+      let options = Options::new(Layer::III).with_id3v2(tag);
+      let (stream, _) = write(&options, [], |_| {});
+      assert_eq!(&stream[..3], b"ID3", "{name}");
+      assert_eq!(
+        &stream[10..14],
+        bytes,
+        "{name}: {}",
+        stream[10..14].escape_ascii()
+      );
+    }
+  }
+}
+
+/// **L6 — FFmpeg files the text of each identifier the crate names under
+/// the key the table states.** A tag of one frame of each ([`NAMED`]), in
+/// either version: libavformat's API hands back one entry, under that key,
+/// and libmpg123's the frame by its four bytes — a `TXXX` by its
+/// description — with the text.
+#[test]
+#[ignore = "requires avformat-tags and mpg123-tags"]
+fn l6_each_identifier_is_filed_under_its_key() {
+  let corpus = Corpus::new();
+  for (id, name, bytes, key) in NAMED {
+    for version in [Id3v2Version::V3, Id3v2Version::V4] {
+      let text = [dated(id, name)];
+      let tag = Id3v2::new().with_version(version).with_text(&text);
+      let (read, _) = read(&corpus, Some(tag), None).expect("a tag");
+      let what = format!("{name}, {version:?}");
+      assert_eq!(
+        read.ffmpeg.metadata,
+        [(key.as_bytes().to_vec(), b"2024".to_vec())],
+        "{what}"
+      );
+      let v2 = read.mpg123.v2.expect("the tag");
+      match name {
+        "TXXX" => {
+          assert!(v2.text.is_empty(), "{what}: {v2:?}");
+          let [(description, text)] = &v2.extra[..] else {
+            panic!("{what}: {v2:?}");
+          };
+          assert!(description.starts_with(b"described"), "{what}: {v2:?}");
+          assert_eq!(text, b"2024", "{what}");
+        }
+        _ => assert_eq!(v2.text, [(bytes, b"2024".to_vec())], "{what}"),
+      }
     }
   }
 }
