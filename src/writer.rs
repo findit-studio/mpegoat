@@ -160,16 +160,17 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 9.5 KiB, a [`Head`] about 700 bytes, and neither
+//! A [`Writer`] is about 10 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
-//! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 9.5
-//! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — about 3 KiB the report,
-//! which holds every line it can have, and 128 bytes the frames' last,
-//! which readers may take for an ID3v1 tag
-//! ([`Uncarried::AudioReadAsId3v1`]). Nothing here allocates, so no
-//! allocation can fail.
+//! long the stream ([`crate::xing::BAGS`]), the joins the stream's delay
+//! and padding can reach are its first and last eleven
+//! ([`crate::seam`]), and the pictures and strings are the caller's own,
+//! borrowed until the head is written. Of the 10 KiB, 2880 bytes are the
+//! Xing frame — the longest a free format stream's may be, twice a stated
+//! bit rate's — about 3 KiB the report, which holds every line it can
+//! have, 704 bytes those joins, and 128 bytes the frames' last, which
+//! readers may take for an ID3v1 tag ([`Uncarried::AudioReadAsId3v1`]).
+//! Nothing here allocates, so no allocation can fail.
 
 use core::fmt;
 
@@ -1522,15 +1523,15 @@ impl Writer {
       }
     }
     // The cut and the joins stated: what readers play there that is not
-    // the source's, past where the delay stated says the sound starts — or
-    // from the first sample, where none was stated — and between the
-    // pieces' sounds.
-    let spliced = splices.finish(first);
-    if let (Some(wrong), Some(header)) = (spliced.cut, first) {
-      let start = gapless.map_or(0, |gapless| gapless.delay() as u64 + seam::late(header));
-      if let samples @ 1.. = wrong.saturating_sub(start) {
-        report.push(Uncarried::CutHistory { samples });
-      }
+    // the source's, and between the pieces' sounds, of the sound as
+    // stated — from the delay to the padding, or every sample where none
+    // was stated.
+    let sound = first.map_or(0..0, |header| seam::sound(samples, header, gapless));
+    let spliced = splices.finish(first, sound);
+    if spliced.cut > 0 {
+      report.push(Uncarried::CutHistory {
+        samples: spliced.cut,
+      });
     }
     if spliced.between > 0 {
       report.push(Uncarried::JoinTrim {

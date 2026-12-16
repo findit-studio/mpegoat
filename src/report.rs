@@ -454,14 +454,14 @@ pub enum Uncarried {
   /// The audio before the cut the caller stated
   /// ([`Writer::splice`](crate::Writer::splice)), which a decoder needs to
   /// decode the stream's first frames as the recording's: the first
-  /// `samples` samples of the sound, from where the delay says it starts,
-  /// are not the source's. A decoder carries its filterbank's history from
-  /// frame to frame and, of layer III, the transform's overlap and the bit
-  /// reservoir's bytes ([the seam module](crate::seam)); a cut has none of
-  /// them, so the samples its first frames decode to are not the
-  /// recording's up to a bound the writer reads off the frames, and where
-  /// the delay stated ([`Gapless`](crate::Gapless)) does not skip them all,
-  /// the rest are played. It is the most that are: the last may differ by
+  /// `samples` samples of the sound as stated, from where the delay says it
+  /// starts, are not the source's. A decoder carries its filterbank's
+  /// history from frame to frame and, of layer III, the transform's overlap
+  /// and the bit reservoir's bytes ([the seam module](crate::seam)); a cut
+  /// has none of them, so the samples its first frames decode to are not
+  /// the recording's up to a bound the writer reads off the frames, and
+  /// where the delay stated ([`Gapless`](crate::Gapless)) does not skip
+  /// them all, the rest are played. It is the most that are: the last may differ by
   /// less than a sample's last bit, and FFmpeg decodes a frame's second
   /// granule whose audio is there though its first's is not.
   ///
@@ -494,14 +494,19 @@ pub enum Uncarried {
   },
   /// The padding and delay at the joins the caller stated
   /// ([`Writer::splice`](crate::Writer::splice), [`Seam`](crate::Seam)):
-  /// `samples` in all, which every reader plays between the pieces'
+  /// `samples` in all, of the sound as stated, which every reader that
+  /// takes the stream's delay and padding plays between the pieces'
   /// sounds, and counts in the duration it states. A stream has one delay,
   /// at its start, and one padding, at its end ([`Gapless`](crate::Gapless)),
   /// and no place for these: of two recordings LAME made of three seconds
   /// each, (576, 756) each, joined whole, FFmpeg and libmpg123 alike play
-  /// 1,332 samples more than the two one after the other. No join of
-  /// frames is exact ([the seam module](crate::seam)): to join without
-  /// them, decode the pieces, and encode them again.
+  /// 1,332 samples more than the two one after the other. What the
+  /// stream's delay or padding drops is not played, and not counted
+  /// ([the seam module](crate::seam)): of LAME's two frames of 320 samples,
+  /// (576, 1408), before one of the three seconds, the 1,984 at the join
+  /// are played of a delay of 576, 115 of one of 2,765, and none of one of
+  /// 2,880, of which there is no line. No join in the sound is exact: to
+  /// join without these, decode the pieces, and encode them again.
   JoinTrim {
     /// The samples played between the pieces' sounds, of each channel.
     samples: u64,
@@ -509,7 +514,8 @@ pub enum Uncarried {
   /// The audio before each piece joined on in its own recording, which a
   /// decoder needs to decode its first frames as the recording's
   /// ([`Writer::splice`](crate::Writer::splice)): `samples` of the sound
-  /// after the joins, in all, are not the source's. A reader decodes the
+  /// as stated after the joins, in all, are not the source's
+  /// ([the seam module](crate::seam)). A reader decodes the
   /// frames joined on with what it carries from the piece before — its
   /// filterbank's history, and of layer III the transform's overlap and
   /// the bit reservoir's bytes, which it takes for the piece's own audio

@@ -581,13 +581,13 @@ proptest! {
 }
 
 /// **W4 — a stream of a hundred thousand frames is written in the memory
-/// of one.** The writer and the head are of a fixed size, under 10.5 KiB
+/// of one.** The writer and the head are of a fixed size, under 11 KiB
 /// together, whatever the stream's length; and a long stream's table of
 /// contents is still FFmpeg's, the bag halved eight times over.
 #[test]
 fn w4_a_long_stream_is_written_in_constant_memory() {
   let (writer, head) = (size_of::<Writer>(), size_of::<Head<'_>>());
-  assert!(writer + head <= 21 * 512, "{writer} and {head}");
+  assert!(writer + head <= 22 * 512, "{writer} and {head}");
   assert!(
     size_of::<mpegoat::Finished>() <= 6 * 1024,
     "{}",
@@ -1172,7 +1172,7 @@ fn w10_the_fullest_report_holds_every_line() {
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
   // Two free format frames past 3460 bytes, of which mpg123 finds no
   // spacing: the first cut from a recording, its audio starting 1 byte
-  // before it; the second joined on, after a padding of 1000 samples.
+  // before it; the second joined on, after a padding of 100 samples.
   let mut frame = free_frame(first, 3500, false, 1);
   frame[5] |= 0x80;
   let next = free_frame(first, 3500, false, 2);
@@ -1229,7 +1229,7 @@ fn w10_the_fullest_report_holds_every_line() {
     );
   let frames = [
     (Some(Seam::NONE), &frame[..]),
-    (Some(Seam::new(1000, 0)), &next[..]),
+    (Some(Seam::new(100, 0)), &next[..]),
   ];
   let (_, finished) = write_spliced(&options, frames, |writer| {
     writer.set_gapless(Gapless::new(576, 1000).unwrap());
@@ -1288,15 +1288,18 @@ fn w10_the_fullest_report_holds_every_line() {
     Uncarried::ReplayGain,
     Uncarried::LowProbeScore { chained: 0 },
     Uncarried::ShortStream { frames: 2 },
-    // The first frame, which lacks audio, the granule after it and the
-    // filterbank's 480, past the delay and the decoder's 529; and of the
-    // second, a granule and the 480, past the 529.
+    // Of the sound as stated, from the delay and the decoder's 529 to the
+    // padding, 1105 to 1833: the first frame, which lacks audio, to the
+    // join; the padding at the join; and the first frame's last samples
+    // its padding leaves within the 529, out of the decoder with the
+    // second, and of the second, a granule and the 480 past the 529, to
+    // the padding.
     Uncarried::CutHistory {
-      samples: 1152 + 576 + 480 - (576 + 529),
+      samples: 1152 - (576 + 529),
     },
-    Uncarried::JoinTrim { samples: 1000 },
+    Uncarried::JoinTrim { samples: 100 },
     Uncarried::JoinHistory {
-      samples: 576 + 480 - 529,
+      samples: (529 - 100) + (2304 + 529 - 1000) - (1152 + 529),
     },
   ]);
   assert_eq!(every.len(), 40);
@@ -1408,8 +1411,15 @@ fn w17_audio_taken_from_before_the_stream_is_reported() {
 /// counts the padding and delay ([`Uncarried::JoinTrim`]), and the piece
 /// before's samples that its padding leaves within the decoder's 529, with
 /// the joined piece's decoded so past its delay and the 529
-/// ([`Uncarried::JoinHistory`]): of each join, summed. Not stated, a first
-/// frame's audio from before it is reported alone
+/// ([`Uncarried::JoinHistory`]): of each join, summed. Each counts only the
+/// samples in the sound the stream's delay and padding leave, and says
+/// nothing where they drop it all, partly or wholly, at the stream's start
+/// or its end, of the first joins and the last; each sample is counted
+/// once, as what it is — a padding past the sound of the piece before, or
+/// a delay past its own samples, is taken as those samples, and the
+/// samples a padding or a delay takes are not the sound's — and of 39
+/// joins, those of the middle, which nothing drops, in full. Not stated, a
+/// first frame's audio from before it is reported alone
 /// ([`Uncarried::ReservoirCut`]); a cut's padding and delay are not read; a
 /// statement before a frame refused is kept for the next, the last of two
 /// is taken, and one after the last frame states nothing.
@@ -1483,6 +1493,15 @@ fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
   );
   assert_eq!(three(&whole, skip(1055)), [CutHistory { samples: 1 }]);
   assert_eq!(three(&whole, skip(1056)), []);
+  // Of a sound the padding ends 833 or 529 in, to there.
+  let padding = |padding| Some(Gapless::new(0, padding).unwrap());
+  assert_eq!(
+    three(&whole, padding(2000)),
+    [CutHistory {
+      samples: 2304 + 529 - 2000 - 529
+    }]
+  );
+  assert_eq!(three(&whole, padding(2304)), []);
   // Its padding and delay, not read.
   let stated = [(Some(Seam::new(100, 200)), frame(0, false)), plain(0)];
   assert_eq!(three(&stated, None), [CutHistory { samples: CARRIED }]);
@@ -1515,7 +1534,10 @@ fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
   // audio, the first of its 379: the second frame's audio, 379 back, holds
   // them, and 377 back does not; without a CRC, none are blanked.
   assert_eq!(
-    three(&[(cut, frame(100, true)), protected(379)], None),
+    three(
+      &[(cut, frame(100, true)), protected(379), protected(0)],
+      None
+    ),
     [CutHistory {
       samples: 2 * FRAME + CARRIED
     }]
@@ -1586,6 +1608,134 @@ fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
     ]
   );
 
+  // The stream's delay or padding across a join: of a padding of 1000
+  // and a delay of 576 after one frame, played from 681 to 2257, the
+  // sound from 2029 holds 228 of them, and from 2257 none.
+  let at = |before: usize, seam, after: usize| {
+    let mut frames = vec![plain(0); before];
+    frames.push((Some(seam), frame(0, false)));
+    frames.extend(vec![plain(0); after]);
+    frames
+  };
+  let delay = |delay| Some(Gapless::new(delay, 0).unwrap());
+  let early = at(1, Seam::new(1000, 576), 3);
+  assert_eq!(three(&early, None), [JoinTrim { samples: 1576 }]);
+  assert_eq!(
+    three(&early, delay(1500)),
+    [JoinTrim {
+      samples: 2257 - (1500 + 529)
+    }]
+  );
+  assert_eq!(three(&early, delay(1728)), []);
+  // After three frames, from 2985 to 4561: the sound to 4289 holds 1304,
+  // and to 2985 none.
+  let late = at(3, Seam::new(1000, 576), 1);
+  assert_eq!(
+    three(&late, padding(2000)),
+    [JoinTrim {
+      samples: 5760 + 529 - 2000 - 2985
+    }]
+  );
+  assert_eq!(three(&late, padding(5760 + 529 - 2985)), []);
+  // Of a join of neither, the piece before's last 529 and the joined
+  // one's 527 past them: the sound to 4289 holds the 529 and 304.
+  assert_eq!(
+    three(&at(3, Seam::NONE, 1), padding(2000)),
+    [JoinHistory { samples: 529 + 304 }]
+  );
+
+  // A padding past the piece before's 1152 samples is those samples; a
+  // delay past the joined piece's, those, of which the 2304 samples hold
+  // 623 past its 529.
+  assert_eq!(
+    three(&at(1, Seam::new(2000, 0), 1), None),
+    [JoinTrim { samples: 1152 }, JoinHistory { samples: 527 }]
+  );
+  assert_eq!(
+    three(&at(1, Seam::new(0, 2000), 0), None),
+    [JoinTrim { samples: 623 }, JoinHistory { samples: 529 }]
+  );
+  // Each sample once. Of a piece of a frame before a padding of 1000, its
+  // sound ends at 1833, where the samples the padding takes start: of its
+  // granule and 480 past the 529, 152 are its sound. Of a cut so, 681 of
+  // its 1056 are.
+  let frames = [
+    plain(0),
+    (Some(Seam::NONE), frame(0, false)),
+    (Some(Seam::new(1000, 0)), frame(0, false)),
+    plain(0),
+  ];
+  assert_eq!(
+    three(&frames, None),
+    [
+      JoinTrim { samples: 1000 },
+      JoinHistory {
+        samples: 529 + 152 + (CARRIED - 529)
+      }
+    ]
+  );
+  assert_eq!(
+    three(
+      &[
+        (cut, frame(0, false)),
+        (Some(Seam::new(1000, 0)), frame(0, false)),
+        plain(0)
+      ],
+      None
+    ),
+    [
+      CutHistory { samples: 681 },
+      JoinTrim { samples: 1000 },
+      JoinHistory {
+        samples: CARRIED - 529
+      }
+    ]
+  );
+  // Of a piece of a frame of a delay of 1000, its sound starts at 2681,
+  // where the samples the delay takes end: of the 529 out of the decoder
+  // with the next piece's frame, from 2304, 152 are its sound.
+  let frames = [
+    plain(0),
+    (Some(Seam::new(0, 1000)), frame(0, false)),
+    (Some(Seam::NONE), frame(0, false)),
+    plain(0),
+  ];
+  assert_eq!(
+    three(&frames, None),
+    [
+      JoinTrim { samples: 1000 },
+      JoinHistory {
+        samples: 529 + 152 + (CARRIED - 529)
+      }
+    ]
+  );
+  // Of 39 joins of a padding of 100, each plays the 100 and has 429 and
+  // 527 not the source's; a delay of 1152 drops all but the first's 527,
+  // and a padding of 1252 all but the last's 429.
+  let many = |gapless| {
+    let mut frames = vec![plain(0)];
+    frames.extend(vec![(Some(Seam::new(100, 0)), frame(0, false)); 39]);
+    three(&frames, gapless)
+  };
+  assert_eq!(
+    many(None),
+    [
+      JoinTrim { samples: 39 * 100 },
+      JoinHistory {
+        samples: 39 * (429 + 527)
+      }
+    ]
+  );
+  assert_eq!(
+    many(Some(Gapless::new(1152, 1252).unwrap())),
+    [
+      JoinTrim { samples: 37 * 100 },
+      JoinHistory {
+        samples: 37 * (429 + 527) + 527 + 429
+      }
+    ]
+  );
+
   // A statement before a frame refused, kept; of two, the last; after the
   // last frame, none.
   let layer_two = silent(header(
@@ -1625,7 +1775,6 @@ fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
     lines(Layer::II, &frames, gapless)
   };
   assert_eq!(two([cut, None], None), [CutHistory { samples: 480 }]);
-  let delay = |delay| Some(Gapless::new(delay, 0).unwrap());
   assert_eq!(two([cut, None], delay(100)), [CutHistory { samples: 380 }]);
   assert_eq!(two([cut, None], delay(480)), []);
   assert_eq!(
@@ -1635,6 +1784,27 @@ fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
   assert_eq!(
     two([None, Some(Seam::new(0, 481))], None),
     [JoinTrim { samples: 481 }]
+  );
+  // Layer I, of frames of 384 samples, the fewest: of 29 joins of
+  // neither, each piece's 384 are not the source's, and the sound the
+  // most delay and padding leave, from 4095 to 11520 less 4095, holds 3330
+  // of them, of the tenth joined piece's last 129 to the nineteenth's
+  // first 129.
+  let frame = filled(
+    header(Version::Mpeg1, Layer::I, 8, 0, false, ChannelMode::Stereo),
+    1,
+  );
+  let mut frames = vec![(None, frame.clone())];
+  frames.extend(vec![(Some(Seam::NONE), frame); 29]);
+  assert_eq!(
+    lines(Layer::I, &frames, None),
+    [JoinHistory { samples: 29 * 384 }]
+  );
+  assert_eq!(
+    lines(Layer::I, &frames, Some(Gapless::new(4095, 4095).unwrap())),
+    [JoinHistory {
+      samples: 11520 - 2 * 4095
+    }]
   );
 
   assert_eq!(
