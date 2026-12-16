@@ -104,11 +104,17 @@
 //! # What it costs
 //!
 //! The writer reads the first two bytes after a layer III frame's header
-//! and CRC — its side information's first field — of the frames up to where
-//! no later one can start before the piece, about four of them; and holds
-//! a few counts, and the place of the first and the last eleven joins, the
-//! only ones the stream's delay and padding can reach: 704 bytes. Nothing
-//! is allocated.
+//! and CRC — its side information's first field — of the frames of each
+//! piece stated up to where no later one can start before it, and of the
+//! stream's first frames up to where no later one can start before the
+//! stream or before a byte libmpg123 blanks: a few frames of each — two of
+//! 128 kbit/s at 44.1 kHz — and of the frames after them none, as no frame
+//! may change the stream's version or channels, which the reach and the
+//! side information's length are of
+//! ([`FrameRefusal::Stream`](crate::FrameRefusal::Stream)). It holds a few
+//! counts, and the place of the first and the last eleven joins, the only
+//! ones the stream's delay and padding can reach: 704 bytes. Nothing is
+//! allocated.
 
 use core::ops::Range;
 
@@ -338,6 +344,16 @@ impl Splices {
     self.samples = self.samples.saturating_add(u64::from(header.samples()));
     // The farthest back a frame's audio starts.
     let reach = if header.version().is_lsf() { 255 } else { 511 };
+    let learned = self.piece.is_none_or(|piece| piece.settled);
+    // No frame from here starts before the stream or before a blanked
+    // byte's end, nor before a piece being learned: nothing to read. Of
+    // the stream's one version and channel count, a frame's audio starts
+    // no more than `reach` back, so within what is held, and blanks
+    // nothing; and a piece begun later counts its frames' bytes from
+    // where `held` then stands, which it alone is held to.
+    if learned && self.held >= self.blanked + reach {
+      return;
+    }
     let Some(begins) = header.main_data_begin(frame) else {
       return;
     };
