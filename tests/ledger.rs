@@ -442,7 +442,7 @@ const LEDGER: [Row; 35] = [
              delay at a join among them",
     mpg123: "the samples, as of frames of one recording: the padding and \
              delay at a join among them",
-    same: &["W18", "S1", "S2"],
+    same: &["W18", "A10", "S1", "S2"],
     refused: &[],
     reported: &[
       ("Uncarried::CutHistory", "S2"),

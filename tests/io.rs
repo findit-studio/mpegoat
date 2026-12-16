@@ -15,7 +15,7 @@ use std::{
 
 use mpegoat::{
   BitRateKind, ChannelMode, Encoder, Finished, FrameId, FrameRefusal, Gapless, Id3v1, Id3v2,
-  Id3v2Refusal, Layer, OpenError, Options, Picture, Sink, TextFrame, Uncarried, Version,
+  Id3v2Refusal, Layer, OpenError, Options, Picture, Sink, TextFrame, Uncarried, Version, Writer,
   io::{SinkFault, SinkOpenError, SinkWriter, Stage, WriteError},
 };
 use support::{Parsed, filled, header, write};
@@ -1124,5 +1124,91 @@ fn a9_finish_hands_over_the_error_of_the_write_that_failed() {
       }
       assert_eq!(first.to_string(), last.to_string(), "{what}");
     }
+  }
+}
+
+/// **A10 — a cut and a join stated to the adapter are the writer's, and
+/// what is stated before them stays.** Layer III frames of 128 kbit/s, the
+/// first's audio 100 bytes before it, stated a cut, and the fourth a join
+/// of a padding of 1000 and a delay of 576 ([`SinkWriter::splice`]), the
+/// delay and padding of the stream, 576 and 1000, and a replay gain stated
+/// before the first frame: over a sink that seeks and one said not to,
+/// the stream and the report are the writer's of the same frames and
+/// seams, stated so after the last frame — the Xing frame's delay and gain
+/// the ones stated, and of the sound from 1105 to 8745, the cut's first
+/// frame and the 1056 after it, 1103 samples, and the 1576 at the join.
+#[test]
+fn a10_a_cut_and_a_join_stated_to_the_adapter_are_the_writers() {
+  use mpegoat::{Gain, ReplayGain, Seam};
+
+  let coded = header(
+    Version::Mpeg1,
+    Layer::III,
+    9,
+    0,
+    false,
+    ChannelMode::JointStereo,
+  );
+  // A frame whose audio starts `back` bytes before it.
+  let frame = |back: u16| {
+    let mut frame = filled(coded, u64::from(back) + 1);
+    let field = back << 7 | u16::from_be_bytes([frame[4], frame[5]]) & 0x7F;
+    frame[4..6].copy_from_slice(&field.to_be_bytes());
+    frame
+  };
+  let mut frames = vec![(Some(Seam::NONE), frame(100))];
+  frames.extend([(None, frame(0)), (None, frame(0))]);
+  frames.push((Some(Seam::new(1000, 576)), frame(0)));
+  frames.extend(vec![(None, frame(0)); 4]);
+  let gapless = Gapless::new(576, 1000).unwrap();
+  let gain = ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap());
+  let seekable = Options::new(Layer::III).with_encoder(Encoder::LAVF);
+  for options in [seekable, seekable.with_sink(Sink::Unseekable)] {
+    let what = format!("{:?}", options.sink());
+    let (mut writer, mut head) = Writer::open(&options).unwrap();
+    let mut expected = Vec::new();
+    while let Some(run) = head.next() {
+      expected.extend_from_slice(run);
+    }
+    for (seam, frame) in &frames {
+      if let Some(seam) = seam {
+        writer.splice(*seam);
+      }
+      for slice in writer.frame(frame).unwrap().slices() {
+        expected.extend_from_slice(slice);
+      }
+    }
+    writer.set_gapless(gapless);
+    writer.set_replay_gain(gain);
+    let model = writer.finish();
+    expected.extend_from_slice(model.tail());
+    if let Some(patch) = model.patch() {
+      let at = patch.offset() as usize;
+      expected[at..at + patch.bytes().len()].copy_from_slice(patch.bytes());
+    }
+    let lines = model.report().uncarried();
+    assert!(
+      lines.contains(&Uncarried::CutHistory { samples: 1103 })
+        && lines.contains(&Uncarried::JoinTrim { samples: 1576 }),
+      "{what}: {lines:?}"
+    );
+    if options.sink() == Sink::Seekable {
+      let xing = Parsed::read(&expected).xing().expect("a Xing frame");
+      assert_eq!((xing.delay, xing.padding), (576, 1000), "{what}");
+    }
+
+    let mut adapter = SinkWriter::open(Cursor::new(Vec::new()), &options).unwrap();
+    adapter.set_gapless(gapless);
+    adapter.set_replay_gain(gain);
+    for (seam, frame) in &frames {
+      if let Some(seam) = seam {
+        adapter.splice(*seam);
+      }
+      adapter.write_frame(frame).unwrap();
+    }
+    let (sink, finished) = adapter.finish().unwrap();
+    assert!(sink.get_ref() == &expected, "{what}: the stream");
+    assert_eq!(finished.report().uncarried(), lines, "{what}");
+    assert_eq!(stated(&finished), stated(&model), "{what}");
   }
 }

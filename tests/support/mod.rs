@@ -11,9 +11,9 @@ use std::{
 };
 
 use mpegoat::{
-  ChannelMode, Chapter, Encoder, Finished, FrameHeader, FrameId, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, Reader, Report, Seam, Sink, Step, TextFrame, Uncarried, Version,
-  Writer,
+  ChannelMode, Chapter, Encoder, Finished, FrameHeader, FrameId, Gapless, Id3v1, Id3v2,
+  Id3v2Version, Layer, Options, Picture, PictureType, Reader, ReplayGain, Report, Seam, Sink, Step,
+  TextFrame, Uncarried, Version, Writer,
 };
 
 /// The header of a frame of `version` and `layer`, at the bit rate and
@@ -160,18 +160,78 @@ pub fn write<'a>(
   frames: impl IntoIterator<Item = &'a [u8]>,
   settle: impl FnOnce(&mut Writer),
 ) -> (Vec<u8>, Finished) {
-  write_spliced(
+  written(
     options,
     frames.into_iter().map(|frame| (None, frame)),
     settle,
   )
 }
 
+/// What a law states of a stream but its frames, to the writer or to the
+/// adapter over a sink alike.
+pub trait Settle {
+  fn set_gapless(&mut self, gapless: Gapless);
+  fn set_replay_gain(&mut self, replay_gain: ReplayGain);
+}
+
+impl Settle for Writer {
+  fn set_gapless(&mut self, gapless: Gapless) {
+    Writer::set_gapless(self, gapless);
+  }
+
+  fn set_replay_gain(&mut self, replay_gain: ReplayGain) {
+    Writer::set_replay_gain(self, replay_gain);
+  }
+}
+
+#[cfg(feature = "std")]
+impl<W: std::io::Write> Settle for mpegoat::io::SinkWriter<W> {
+  fn set_gapless(&mut self, gapless: Gapless) {
+    mpegoat::io::SinkWriter::set_gapless(self, gapless);
+  }
+
+  fn set_replay_gain(&mut self, replay_gain: ReplayGain) {
+    mpegoat::io::SinkWriter::set_replay_gain(self, replay_gain);
+  }
+}
+
 /// The same, of frames each with the seam stated before it, if one is
-/// ([`Writer::splice`]). Every step adds no more lines to the report than
-/// the most it may ([`Report::most_added`]).
+/// ([`Writer::splice`]). Where one is, the adapter over a sink, as an
+/// application calls it, writes the same stream and reports the same of
+/// the same frames and seams ([`mpegoat::io::SinkWriter::splice`]),
+/// `settle` run before its first frame: of the crate built with `std`.
 #[allow(single_use_lifetimes)]
 pub fn write_spliced<'a>(
+  options: &Options<'_>,
+  frames: impl IntoIterator<Item = (Option<Seam>, &'a [u8])>,
+  settle: impl Fn(&mut dyn Settle),
+) -> (Vec<u8>, Finished) {
+  let frames: Vec<_> = frames.into_iter().collect();
+  let (stream, finished) = written(options, frames.iter().copied(), |writer| settle(writer));
+  #[cfg(feature = "std")]
+  if frames.iter().any(|(seam, _)| seam.is_some()) {
+    let sink = std::io::Cursor::new(Vec::new());
+    let mut adapter = mpegoat::io::SinkWriter::open(sink, options).expect("the stream opens");
+    settle(&mut adapter);
+    for (seam, frame) in &frames {
+      if let Some(seam) = seam {
+        adapter.splice(*seam);
+      }
+      adapter.write_frame(frame).expect("the frame is taken");
+    }
+    let (sink, sunk) = adapter.finish().expect("the stream is finished");
+    assert!(sink.get_ref() == &stream, "the adapter's stream");
+    assert_eq!(sunk.report().uncarried(), finished.report().uncarried());
+    assert_eq!(sunk.len(), finished.len());
+  }
+  (stream, finished)
+}
+
+/// The stream the writer makes of `frames`, each with the seam stated
+/// before it, if one is. Every step adds no more lines to the report than
+/// the most it may ([`Report::most_added`]).
+#[allow(single_use_lifetimes)]
+fn written<'a>(
   options: &Options<'_>,
   frames: impl IntoIterator<Item = (Option<Seam>, &'a [u8])>,
   settle: impl FnOnce(&mut Writer),
