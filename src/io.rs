@@ -69,6 +69,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 
 use crate::{
   report::Report,
+  seam::Seam,
   writer::{Finished, FrameRefusal, OpenError, Options, Sink, Writer},
   xing::{Gapless, ReplayGain},
 };
@@ -384,6 +385,12 @@ impl<W: Write> SinkWriter<W> {
   /// States the replay gain ([`Writer::set_replay_gain`]).
   pub const fn set_replay_gain(&mut self, replay_gain: ReplayGain) {
     self.writer.set_replay_gain(replay_gain);
+  }
+
+  /// States that the next frame written begins a piece: a cut, of the
+  /// stream's first, and a join, of a later one ([`Writer::splice`]).
+  pub const fn splice(&mut self, seam: Seam) {
+    self.writer.splice(seam);
   }
 
   /// Writes one coded frame — before the stream's first, the reserved

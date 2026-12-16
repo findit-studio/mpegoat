@@ -12,7 +12,7 @@ use std::{
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, Finished, FrameHeader, FrameId, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, Reader, Sink, TextFrame, Uncarried, Version, Writer,
+  Options, Picture, PictureType, Reader, Seam, Sink, TextFrame, Uncarried, Version, Writer,
 };
 
 /// The header of a frame of `version` and `layer`, at the bit rate and
@@ -159,15 +159,33 @@ pub fn write<'a>(
   frames: impl IntoIterator<Item = &'a [u8]>,
   settle: impl FnOnce(&mut Writer),
 ) -> (Vec<u8>, Finished) {
+  write_spliced(
+    options,
+    frames.into_iter().map(|frame| (None, frame)),
+    settle,
+  )
+}
+
+/// The same, of frames each with the seam stated before it, if one is
+/// ([`Writer::splice`]).
+#[allow(single_use_lifetimes)]
+pub fn write_spliced<'a>(
+  options: &Options<'_>,
+  frames: impl IntoIterator<Item = (Option<Seam>, &'a [u8])>,
+  settle: impl FnOnce(&mut Writer),
+) -> (Vec<u8>, Finished) {
   let (mut writer, mut head) = Writer::open(options).expect("the stream opens");
   let mut stream = Vec::new();
   while let Some(run) = head.next() {
     stream.extend_from_slice(run);
   }
   assert_eq!(stream.len() as u64, head.len());
-  for frame in frames {
+  for (seam, frame) in frames {
     let before = writer.len();
     assert_eq!(before, stream.len() as u64);
+    if let Some(seam) = seam {
+      writer.splice(seam);
+    }
     let yielded = writer.frame(frame).expect("the frame is taken");
     for slice in yielded.slices() {
       stream.extend_from_slice(slice);

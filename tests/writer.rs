@@ -6,12 +6,13 @@ mod support;
 
 use mpegoat::{
   BitRateKind, ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head,
-  HeaderRefusal, Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Sink, TextFrame,
+  HeaderRefusal, Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Seam, Sink, TextFrame,
   Uncarried, Version, Writer,
 };
 use proptest::prelude::*;
 use support::{
   Parsed, TaggedEnd, beside_delay, crc16, filled, header, probe_report, silent, write,
+  write_spliced,
 };
 
 /// **W1 — a stream is the head, the reserved frame, the frames and the
@@ -580,13 +581,13 @@ proptest! {
 }
 
 /// **W4 — a stream of a hundred thousand frames is written in the memory
-/// of one.** The writer and the head are of a fixed size, under 10 KiB
+/// of one.** The writer and the head are of a fixed size, under 10.5 KiB
 /// together, whatever the stream's length; and a long stream's table of
 /// contents is still FFmpeg's, the bag halved eight times over.
 #[test]
 fn w4_a_long_stream_is_written_in_constant_memory() {
   let (writer, head) = (size_of::<Writer>(), size_of::<Head<'_>>());
-  assert!(writer + head <= 10 * 1024, "{writer} and {head}");
+  assert!(writer + head <= 21 * 512, "{writer} and {head}");
   assert!(
     size_of::<mpegoat::Finished>() <= 6 * 1024,
     "{}",
@@ -1149,11 +1150,14 @@ fn w9_a_count_ffmpeg_will_drop_is_reported() {
 /// a text frame FFmpeg takes at the tag's top level, where it would read
 /// the frame otherwise, keeps it from reading the ID3v1 tag — a `TXXX`
 /// of a replay gain among them — so the tag it does not read is named
-/// one line, where six fields it misreads are six; and a layer I or II
-/// stream, which leaves out both tags, judges neither. The most is 38 —
-/// a sink that cannot seek under a named encoder of a variable bit rate,
-/// a delay and a replay gain, one free format frame, which takes audio from before
-/// the stream, which mpg123 finds no frame after and FFmpeg's probe chains none of; a version 2.4 tag whose
+/// one line, where six fields it misreads are six; a layer I or II
+/// stream, which leaves out both tags, judges neither; and a cut stated
+/// takes the place of the line of audio taken from before the stream. The
+/// fullest this law knows is of 40 — a sink that cannot seek under a named
+/// encoder of a variable bit rate, a delay and a replay gain; two free
+/// format frames past 3460 bytes, of which mpg123 finds no spacing and
+/// FFmpeg's probe chains none, the first stated a cut, whose audio starts
+/// before it, the second a join after a padding; a version 2.4 tag whose
 /// text of its own is an empty value and a list that opens with one, a
 /// chapter of a frame of 128 bytes, of which no other line says anything,
 /// a chapter of a genre that opens with a number, a key two frames share
@@ -1166,9 +1170,12 @@ fn w10_the_fullest_report_holds_every_line() {
   use mpegoat::{Chapter, Id3v1Field, Id3v2Version, Place};
 
   let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
-  let mut frame = free_frame(first, 500, false, 1);
-  // Its audio starts 1 byte before it.
+  // Two free format frames past 3460 bytes, of which mpg123 finds no
+  // spacing: the first cut from a recording, its audio starting 1 byte
+  // before it; the second joined on, after a padding of 1000 samples.
+  let mut frame = free_frame(first, 3500, false, 1);
   frame[5] |= 0x80;
+  let next = free_frame(first, 3500, false, 2);
   // An empty first value, which FFmpeg does not take: FFmpeg takes no
   // text from the tag, and reads the ID3v1 tag. And a list opening with
   // one, which libmpg123 drops.
@@ -1220,7 +1227,11 @@ fn w10_the_fullest_report_holds_every_line() {
         .with_comment(&long)
         .with_genre(200),
     );
-  let (_, finished) = write(&options, [&frame[..]], |writer| {
+  let frames = [
+    (Some(Seam::NONE), &frame[..]),
+    (Some(Seam::new(1000, 0)), &next[..]),
+  ];
+  let (_, finished) = write_spliced(&options, frames, |writer| {
     writer.set_gapless(Gapless::new(576, 1000).unwrap());
     writer.set_replay_gain(ReplayGain::new().with_track(Gain::from_tenths(-65).unwrap()));
   });
@@ -1269,17 +1280,26 @@ fn w10_the_fullest_report_holds_every_line() {
       read: BitRateKind::Constant,
     },
     Uncarried::FreeFormat,
-    Uncarried::ReservoirCut { bytes: 1 },
+    Uncarried::Unsynced,
     Uncarried::Gapless {
       delay: 576,
       padding: 1000,
     },
     Uncarried::ReplayGain,
-    Uncarried::Unsynced,
     Uncarried::LowProbeScore { chained: 0 },
-    Uncarried::ShortStream { frames: 1 },
+    Uncarried::ShortStream { frames: 2 },
+    // The first frame, which lacks audio, the granule after it and the
+    // filterbank's 480, past the delay and the decoder's 529; and of the
+    // second, a granule and the 480, past the 529.
+    Uncarried::CutHistory {
+      samples: 1152 + 576 + 480 - (576 + 529),
+    },
+    Uncarried::JoinTrim { samples: 1000 },
+    Uncarried::JoinHistory {
+      samples: 576 + 480 - 529,
+    },
   ]);
-  assert_eq!(every.len(), 38);
+  assert_eq!(every.len(), 40);
   assert_eq!(finished.report().uncarried(), every);
 }
 
@@ -1371,6 +1391,265 @@ fn w17_audio_taken_from_before_the_stream_is_reported() {
     Uncarried::ReservoirCut { bytes: 489 }.to_string(),
     "the audio the first frames take from before the stream: the 489 bytes before it, which \
      they are decoded without"
+  );
+}
+
+/// **W18 — a cut and a join stated are reported as the frames show them,
+/// and none where none is stated.** Of layer III frames of 128 kbit/s at
+/// 44.1 kHz, with 381 bytes for audio each — 379 with a CRC — the bytes
+/// back each one's audio starts at set by hand, and of layer II frames.
+/// Past a cut, the frames whose audio starts before it, and after them a
+/// granule and the filterbank's 480 samples, are decoded without what was
+/// before it ([`mpegoat::seam`]) — and the frames whose audio holds the two
+/// bytes libmpg123 blanks of a frame with a CRC that lacks audio — of
+/// which the report counts those past the delay stated and the decoder's
+/// 529 ([`Uncarried::CutHistory`]), from the first sample where no delay
+/// is stated; of layer II, the 480 alone, past the delay. At a join it
+/// counts the padding and delay ([`Uncarried::JoinTrim`]), and the piece
+/// before's samples that its padding leaves within the decoder's 529, with
+/// the joined piece's decoded so past its delay and the 529
+/// ([`Uncarried::JoinHistory`]): of each join, summed. Not stated, a first
+/// frame's audio from before it is reported alone
+/// ([`Uncarried::ReservoirCut`]); a cut's padding and delay are not read; a
+/// statement before a frame refused is kept for the next, the last of two
+/// is taken, and one after the last frame states nothing.
+#[test]
+fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
+  use Uncarried::{CutHistory, JoinHistory, JoinTrim, ReservoirCut};
+
+  const FRAME: u64 = 1152;
+  // A granule and the filterbank's 480.
+  const CARRIED: u64 = 576 + 480;
+  assert_eq!(u64::from(mpegoat::seam::CARRIED), CARRIED);
+  assert_eq!(mpegoat::seam::FILTERBANK, 480);
+  let coded = header(
+    Version::Mpeg1,
+    Layer::III,
+    9,
+    0,
+    false,
+    ChannelMode::JointStereo,
+  );
+  // A frame whose audio starts `back` bytes before it, with a CRC or
+  // without.
+  let frame = |back: u16, crc: bool| {
+    let mut frame = filled(coded, u64::from(back) + 1);
+    let at = if crc { 6 } else { 4 };
+    if crc {
+      frame[1] &= !1;
+    }
+    let field = back << 7 | u16::from_be_bytes([frame[at], frame[at + 1]]) & 0x7F;
+    frame[at..at + 2].copy_from_slice(&field.to_be_bytes());
+    frame
+  };
+  let plain = |back| (None, frame(back, false));
+  let protected = |back| (None, frame(back, true));
+  // The lines of cuts and joins of `frames`, each with its statement.
+  let lines = |layer, frames: &[(Option<Seam>, Vec<u8>)], gapless: Option<Gapless>| {
+    let frames = frames.iter().map(|(seam, frame)| (*seam, frame.as_slice()));
+    let (_, finished) = write_spliced(&Options::new(layer), frames, |writer| {
+      if let Some(gapless) = gapless {
+        writer.set_gapless(gapless);
+      }
+    });
+    let lines = finished.report().uncarried().iter().copied();
+    let of = |line: &Uncarried| {
+      matches!(
+        line,
+        ReservoirCut { .. } | CutHistory { .. } | JoinTrim { .. } | JoinHistory { .. }
+      )
+    };
+    lines.filter(of).collect::<Vec<_>>()
+  };
+  let three = |frames: &[(Option<Seam>, Vec<u8>)], gapless| lines(Layer::III, frames, gapless);
+  let cut = Some(Seam::NONE);
+
+  // Not stated: the first frame's bytes from before it, alone.
+  assert_eq!(
+    three(&[plain(100), plain(0)], None),
+    [ReservoirCut { bytes: 100 }]
+  );
+  assert_eq!(three(&[plain(0), plain(0)], None), []);
+  // A cut that takes nothing from before it: a granule and the 480, from
+  // the first sample, or past the delay and the 529.
+  let whole = [(cut, frame(0, false)), plain(0)];
+  let skip = |samples| Some(Gapless::from_skip_samples(samples, 0).unwrap());
+  assert_eq!(three(&whole, None), [CutHistory { samples: CARRIED }]);
+  assert_eq!(
+    three(&whole, Some(Gapless::NONE)),
+    [CutHistory {
+      samples: CARRIED - 529
+    }]
+  );
+  assert_eq!(three(&whole, skip(1055)), [CutHistory { samples: 1 }]);
+  assert_eq!(three(&whole, skip(1056)), []);
+  // Its padding and delay, not read.
+  let stated = [(Some(Seam::new(100, 200)), frame(0, false)), plain(0)];
+  assert_eq!(three(&stated, None), [CutHistory { samples: CARRIED }]);
+  // The first frame's audio 100 bytes before it: that frame too, of one
+  // with a CRC or without, but not the second, whose audio starts at the
+  // first's for audio.
+  for crc in [false, true] {
+    let frames = [(cut, frame(100, crc)), (None, frame(0, crc))];
+    assert_eq!(
+      three(&frames, None),
+      [CutHistory {
+        samples: FRAME + CARRIED
+      }]
+    );
+  }
+  // The second frame's 450 back, of the first's 381: both.
+  assert_eq!(
+    three(&[(cut, frame(0, false)), plain(450), plain(0)], None),
+    [CutHistory {
+      samples: 2 * FRAME + CARRIED
+    }]
+  );
+  // Of 511 bytes held, no frame can start before the cut: the third's 511
+  // back, of 762, is within it.
+  assert_eq!(
+    three(&[(cut, frame(0, false)), plain(0), plain(511)], None),
+    [CutHistory { samples: CARRIED }]
+  );
+  // The two bytes libmpg123 blanks of a first frame with a CRC that lacks
+  // audio, the first of its 379: the second frame's audio, 379 back, holds
+  // them, and 377 back does not; without a CRC, none are blanked.
+  assert_eq!(
+    three(&[(cut, frame(100, true)), protected(379)], None),
+    [CutHistory {
+      samples: 2 * FRAME + CARRIED
+    }]
+  );
+  assert_eq!(
+    three(&[(cut, frame(100, true)), protected(377)], None),
+    [CutHistory {
+      samples: FRAME + CARRIED
+    }]
+  );
+  assert_eq!(
+    three(&[(cut, frame(100, false)), plain(381)], None),
+    [CutHistory {
+      samples: FRAME + CARRIED
+    }]
+  );
+
+  // A join after three frames, its first `back` bytes back.
+  let join = |seam, back| {
+    let frames = [
+      plain(0),
+      plain(0),
+      plain(0),
+      (Some(seam), frame(back, false)),
+      plain(0),
+    ];
+    three(&frames, None)
+  };
+  // A padding of 1000 and a delay of 576: played between; the piece
+  // before's sound out of the decoder within its padding, the joined
+  // one's history within its delay and the 529.
+  assert_eq!(join(Seam::new(1000, 576), 0), [JoinTrim { samples: 1576 }]);
+  // Of neither, as of two cuts joined: the piece before's last 529, and
+  // the joined one's granule and 480 past them.
+  assert_eq!(join(Seam::NONE, 0), [JoinHistory { samples: CARRIED }]);
+  // Its first frame's audio 200 bytes back, in the piece before: it too.
+  assert_eq!(
+    join(Seam::NONE, 200),
+    [JoinHistory {
+      samples: FRAME + CARRIED
+    }]
+  );
+  // A padding of 100: 429 of the piece before, and 527 of its own.
+  assert_eq!(
+    join(Seam::new(100, 0), 0),
+    [
+      JoinTrim { samples: 100 },
+      JoinHistory {
+        samples: 429 + CARRIED - 529
+      }
+    ]
+  );
+  // Two joins: their sums.
+  let frames = [
+    plain(0),
+    (Some(Seam::new(100, 0)), frame(0, false)),
+    plain(0),
+    (Some(Seam::NONE), frame(0, false)),
+    plain(0),
+  ];
+  assert_eq!(
+    three(&frames, None),
+    [
+      JoinTrim { samples: 100 },
+      JoinHistory {
+        samples: 429 + CARRIED - 529 + CARRIED
+      }
+    ]
+  );
+
+  // A statement before a frame refused, kept; of two, the last; after the
+  // last frame, none.
+  let layer_two = silent(header(
+    Version::Mpeg1,
+    Layer::II,
+    8,
+    0,
+    false,
+    ChannelMode::Stereo,
+  ));
+  let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+  writer.frame(&frame(0, false)).unwrap();
+  writer.splice(Seam::new(7, 0));
+  writer.splice(Seam::new(5, 600));
+  assert!(writer.frame(&layer_two).is_err());
+  writer.frame(&frame(0, false)).unwrap();
+  writer.splice(Seam::new(3000, 3000));
+  let finished = writer.finish();
+  let taken = finished.report().uncarried();
+  assert_eq!(
+    taken[taken.len() - 2..],
+    [JoinTrim { samples: 605 }, JoinHistory { samples: 529 - 5 }],
+    "{taken:?}"
+  );
+  assert!(!taken[..taken.len() - 2].iter().any(|line| matches!(
+    line,
+    JoinTrim { .. } | JoinHistory { .. } | CutHistory { .. }
+  )));
+
+  // Layer II: the filterbank's 480, past the delay; no decoder's delay.
+  let two = |seams: [Option<Seam>; 2], gapless| {
+    let frame = filled(
+      header(Version::Mpeg1, Layer::II, 8, 0, false, ChannelMode::Stereo),
+      1,
+    );
+    let frames = seams.map(|seam| (seam, frame.clone()));
+    lines(Layer::II, &frames, gapless)
+  };
+  assert_eq!(two([cut, None], None), [CutHistory { samples: 480 }]);
+  let delay = |delay| Some(Gapless::new(delay, 0).unwrap());
+  assert_eq!(two([cut, None], delay(100)), [CutHistory { samples: 380 }]);
+  assert_eq!(two([cut, None], delay(480)), []);
+  assert_eq!(
+    two([None, Some(Seam::NONE)], None),
+    [JoinHistory { samples: 480 }]
+  );
+  assert_eq!(
+    two([None, Some(Seam::new(0, 481))], None),
+    [JoinTrim { samples: 481 }]
+  );
+
+  assert_eq!(
+    CutHistory { samples: 1103 }.to_string(),
+    "the audio before the cut: the first 1103 samples of the sound are decoded without it, and \
+     are not the source's"
+  );
+  assert_eq!(
+    JoinTrim { samples: 1000 }.to_string(),
+    "the padding and delay at the joins: 1000 samples, played between the pieces' sounds"
+  );
+  assert_eq!(
+    JoinHistory { samples: 527 }.to_string(),
+    "the audio before the pieces joined on: 527 samples of the sound after the joins are \
+     decoded without it, and are not the source's"
   );
 }
 

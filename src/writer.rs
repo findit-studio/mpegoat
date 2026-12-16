@@ -29,8 +29,22 @@
 //!
 //! Of a layer III stream's first frame the writer reads one field more
 //! than its header: how far before it its audio starts. An encoder's first
-//! frame starts in itself; one cut from the middle of a stream lacks what
-//! came before, and is reported ([`Uncarried::ReservoirCut`]).
+//! frame starts in itself; one cut from the middle of a stream, where
+//! nobody said so, lacks what came before, and is reported
+//! ([`Uncarried::ReservoirCut`]). Where a cut or a join is stated, it reads
+//! the same field of the first frames of each piece (below).
+//!
+//! # Cuts and joins
+//!
+//! The writer takes the frames it is handed for one whole recording, from
+//! its start: a frame says nothing of the frames that were before it where
+//! it was coded. A caller that hands it a piece cut from the middle of a
+//! recording, or joins pieces, says so before the frame that begins one
+//! ([`Writer::splice`]), and `finish` reports what readers do there — the
+//! samples that are not the source's, as a decoder carries something of
+//! each frame into the next, and the samples played between two pieces'
+//! sounds ([the seam module](crate::seam)). Of a stream not told so, it
+//! reports nothing of cuts and joins but that first frame's lack.
 //!
 //! # The Xing frame, and the one seek back
 //!
@@ -146,12 +160,12 @@
 //!
 //! # Memory
 //!
-//! A [`Writer`] is about 9 KiB, a [`Head`] about 700 bytes, and neither
+//! A [`Writer`] is about 9.5 KiB, a [`Head`] about 700 bytes, and neither
 //! grows: the table of contents is made from a bag of 400 counts however
 //! long the stream ([`crate::xing::BAGS`]), and the pictures and strings
-//! are the caller's own, borrowed until the head is written. Of the 9
+//! are the caller's own, borrowed until the head is written. Of the 9.5
 //! KiB, 2880 bytes are the Xing frame — the longest a free format
-//! stream's may be, twice a stated bit rate's — about 2.5 KiB the report,
+//! stream's may be, twice a stated bit rate's — about 3 KiB the report,
 //! which holds every line it can have, and 128 bytes the frames' last,
 //! which readers may take for an ID3v1 tag
 //! ([`Uncarried::AudioReadAsId3v1`]). Nothing here allocates, so no
@@ -165,6 +179,7 @@ use crate::{
   id3v1::{ID3V1_LEN, Id3v1},
   id3v2::{Head, Id3v2, Id3v2Refusal, TagGain},
   report::{Reader, Report, Uncarried},
+  seam::{self, Seam, Splices},
   xing::{Bag, BitRateKind, Encoder, Fields, Gain, Gapless, ReplayGain, XingFrame, average_field},
 };
 
@@ -817,6 +832,9 @@ pub struct Writer {
   /// The replay gain readers take from the ID3v2 tag in place of the
   /// Xing frame's.
   tag_gain: TagGain,
+  /// The cuts and joins the caller stated, and what the frames show of
+  /// them.
+  splices: Splices,
 }
 
 impl fmt::Debug for Writer {
@@ -929,6 +947,7 @@ impl Writer {
       gapless: None,
       replay_gain: ReplayGain::new(),
       tag_gain,
+      splices: Splices::new(),
     };
     Ok((writer, head))
   }
@@ -1001,6 +1020,33 @@ impl Writer {
   /// ([`Uncarried::ReplayGain`]).
   pub const fn set_replay_gain(&mut self, replay_gain: ReplayGain) {
     self.replay_gain = replay_gain;
+  }
+
+  /// States that the next frame taken begins a piece of a recording taken
+  /// from its middle, or from another place than the frame before it: of
+  /// the stream's first frame, a **cut**; of a later one, a **join**, of
+  /// which `seam` says what is not the sound on either side. Only the
+  /// caller knows it: a frame says nothing of the frames that were before
+  /// it where it was coded ([the seam module](crate::seam)).
+  ///
+  /// Told so, the writer reports at `finish` what readers do there, as the
+  /// frames show it: at a cut, how many of the sound's first samples are
+  /// not the source's, where the delay stated does not skip them
+  /// ([`Uncarried::CutHistory`]); at a join, the samples readers play
+  /// between the pieces' sounds ([`Uncarried::JoinTrim`]), and those of the
+  /// sound after it that are not the source's ([`Uncarried::JoinHistory`]).
+  /// Not told, the writer takes the frames for one whole recording, from
+  /// its start, and reports nothing of cuts and joins: of a stream's first
+  /// frame whose audio starts before it, only that
+  /// ([`Uncarried::ReservoirCut`]).
+  ///
+  /// A cut's delay is the stream's ([`Self::set_gapless`]), which readers
+  /// skip: `seam` is of a join, and a cut is stated with [`Seam::NONE`] —
+  /// of any other, its padding and delay are not read. The last statement
+  /// before a frame is the one taken; one after the last frame states
+  /// nothing.
+  pub const fn splice(&mut self, seam: Seam) {
+    self.splices.state(seam);
   }
 
   /// Judges `frame` against the stream: its header, or the refusal. The
@@ -1099,6 +1145,8 @@ impl Writer {
     }
 
     // Judged: from here the frame is the stream's.
+    let cut = opens && self.splices.is_stated();
+    self.splices.take(header, frame, opens);
     if opens {
       self.first = Some(header);
       self.xing = reserved;
@@ -1111,8 +1159,9 @@ impl Writer {
       if header.bit_rate_index() == 0 {
         self.report.push(Uncarried::FreeFormat);
       }
-      // Audio the stream does not hold: a cut's first frame.
-      if let Some(bytes @ 1..) = header.main_data_begin(frame) {
+      // Audio the stream does not hold: the first frame of a cut nobody
+      // stated, which the writer has no more of to say.
+      if !cut && let Some(bytes @ 1..) = header.main_data_begin(frame) {
         self.report.push(Uncarried::ReservoirCut { bytes });
       }
     }
@@ -1212,6 +1261,7 @@ impl Writer {
       gapless,
       replay_gain,
       tag_gain,
+      splices,
       ..
     } = self;
     let mut len = head_len.saturating_add(audio_len);
@@ -1470,6 +1520,27 @@ impl Writer {
           reader: Reader::Mpg123,
         });
       }
+    }
+    // The cut and the joins stated: what readers play there that is not
+    // the source's, past where the delay stated says the sound starts — or
+    // from the first sample, where none was stated — and between the
+    // pieces' sounds.
+    let spliced = splices.finish(first);
+    if let (Some(wrong), Some(header)) = (spliced.cut, first) {
+      let start = gapless.map_or(0, |gapless| gapless.delay() as u64 + seam::late(header));
+      if let samples @ 1.. = wrong.saturating_sub(start) {
+        report.push(Uncarried::CutHistory { samples });
+      }
+    }
+    if spliced.between > 0 {
+      report.push(Uncarried::JoinTrim {
+        samples: spliced.between,
+      });
+    }
+    if spliced.history > 0 {
+      report.push(Uncarried::JoinHistory {
+        samples: spliced.history,
+      });
     }
     Finished {
       tail: id3v1,

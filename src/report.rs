@@ -41,9 +41,11 @@
 //! | [`Uncarried::FramesSkipped`] | at `finish` | the frames before the first two consecutive frames alike in channel mode, copyright, original and emphasis, which FFmpeg skips |
 //! | [`Uncarried::AudioReadAsId3v1`] | at `finish` | a stream of no ID3v1 tag whose last 128 bytes open with `TAG`, which FFmpeg and mpg123 take for one |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
-//! | [`Uncarried::ReservoirCut`] | at the first frame | a layer III stream whose first frame takes audio from before it, as one cut from the middle of another does: the first frames are decoded without it |
+//! | [`Uncarried::ReservoirCut`] | at the first frame | a layer III stream not stated a cut whose first frame takes audio from before it, as one cut from the middle of another does: the first frames are decoded without it |
+//! | [`Uncarried::CutHistory`] | at `finish` | a stream stated a cut ([`Writer::splice`](crate::Writer::splice)) whose delay does not skip every sample its first frames decode to without the audio before the cut |
+//! | [`Uncarried::JoinTrim`], [`Uncarried::JoinHistory`] | at `finish` | joins stated ([`Writer::splice`](crate::Writer::splice)): the padding and delay at them, which every reader plays, and the samples of the sound after them decoded without the audio before them in their recording |
 //! | [`Uncarried::AverageBitRate`] | at `finish` | an average bit rate stated that the LAME extension's byte does not hold: past 255 kbit/s, or of a part of a kbit/s |
-//! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short — named also where only the last frame is taken short, whose samples are its own where its audio ends before the bytes left |
+//! | [`Uncarried::Unsynced`] | at the first two frames, or a later layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short — named also where only the last frame is taken short, whose samples are its own where its audio ends before the bytes left |
 
 use core::fmt;
 
@@ -423,43 +425,106 @@ pub enum Uncarried {
     /// The stream's frames.
     frames: u64,
   },
-  /// The audio the stream's first frames take from before its start: the
-  /// last `bytes` of it, which the stream does not hold. A layer III frame
-  /// may hold its audio in the frames before it, the **bit reservoir**,
-  /// and says how far back its own starts (`main_data_begin`, ISO/IEC
-  /// 11172-3 2.4.1.7): an encoder's first frame nowhere before itself, and
-  /// the first frame of a stream cut from the middle of another, most
-  /// often, some way. The readers decode what it lacks as silence, and the
-  /// times stay right: of one of LAME's streams of 128 kbit/s, cut where
-  /// the first frame starts 489 bytes back, the first 2,784 samples of
-  /// each channel are not the source's in FFmpeg, 1,729 of them silence,
-  /// and the first 3,275 in libmpg123, 2,352 of them.
+  /// The audio the stream's first frames take from before its start, of
+  /// a stream not stated a cut: the last `bytes` of it, which the stream
+  /// does not hold. A layer III frame may hold its audio in the frames
+  /// before it, the **bit reservoir**, and says how far back its own starts
+  /// (`main_data_begin`, ISO/IEC 11172-3 2.4.1.7): an encoder's first frame
+  /// nowhere before itself, and the first frame of a stream cut from the
+  /// middle of another, most often, some way. The readers decode what it
+  /// lacks as silence, and the times stay right: of one of LAME's streams
+  /// of 128 kbit/s, cut where the first frame starts 489 bytes back, the
+  /// first 2,784 samples of each channel are not the source's in FFmpeg,
+  /// 1,729 of them silence, and the first 3,275 in libmpg123, 2,352 of
+  /// them.
   ///
-  /// Start the cut early, and state the frames it is early by as the delay
-  /// ([`Gapless`](crate::Gapless)): this line is there all the same, and
-  /// the readers leave the loss out. They need the frame before the cut
-  /// whole too, as a decoder carries some of each into the next: start by
-  /// that one, and by as many before it as hold 511 bytes of audio, the
-  /// farthest back a frame starts (255 at the lower sampling frequencies).
-  /// Of frames with a CRC start one more early, as libmpg123 blanks two
-  /// bytes past the side information of a frame it lacks audio of, which a
-  /// later one may hold (`layer3.c` 189 in mpg123 1.34.1). At 128 kbit/s
-  /// and 44.1 kHz that is three frames, and four with a CRC. The delay
-  /// states 4,095 samples at most, three frames and a part: where that is
-  /// too few, encode without a reservoir (`lame --nores`).
-  ///
-  /// The writer looks at the first frame alone, and once. **A join of two
-  /// cuts loses the same at the seam, and no line says so**: there too,
-  /// start the second piece early, so that the loss falls before what is
-  /// wanted of it, or encode it without a reservoir. A cut's first 1,057
-  /// samples, and a joined piece's, are not the source's even so, as a
-  /// decoder carries that much from each frame to the next; the writer
-  /// cannot tell such a stream from a whole one, and no line says that
-  /// either.
+  /// Told nothing of a cut, the writer takes the frames for a whole
+  /// recording, from its start ([the seam module](crate::seam)), of which
+  /// this frame cannot be the first; it says no more than that. State the
+  /// cut ([`Writer::splice`](crate::Writer::splice)), and the report says
+  /// in its place how many of the sound's first samples are not the
+  /// source's, of the reservoir's bytes and of what else the decoder
+  /// carries from frame to frame, and the cut is exact where it says
+  /// none ([`Self::CutHistory`]).
   ReservoirCut {
     /// The bytes before the stream its first frame's audio starts at: to
     /// 511 of MPEG-1, and to 255 of the lower sampling frequencies.
     bytes: u16,
+  },
+  /// The audio before the cut the caller stated
+  /// ([`Writer::splice`](crate::Writer::splice)), which a decoder needs to
+  /// decode the stream's first frames as the recording's: the first
+  /// `samples` samples of the sound, from where the delay says it starts,
+  /// are not the source's. A decoder carries its filterbank's history from
+  /// frame to frame and, of layer III, the transform's overlap and the bit
+  /// reservoir's bytes ([the seam module](crate::seam)); a cut has none of
+  /// them, so the samples its first frames decode to are not the
+  /// recording's up to a bound the writer reads off the frames, and where
+  /// the delay stated ([`Gapless`](crate::Gapless)) does not skip them all,
+  /// the rest are played. It is the most that are: the last may differ by
+  /// less than a sample's last bit, and FFmpeg decodes a frame's second
+  /// granule whose audio is there though its first's is not.
+  ///
+  /// **To cut exactly, begin the stream early, and state the samples it is
+  /// early by as the delay.** A reader skips the delay stated and its
+  /// decoder's own 529 samples ([`Gapless::DECODER_DELAY`](crate::Gapless::DECODER_DELAY))
+  /// of what the stream's frames decode to: to start at the `K`-th of them,
+  /// counted from naught at the stream's first frame, state the delay `K −
+  /// 529`, which `Gapless::from_skip_samples(K, discard)` states. Of a
+  /// recording whose encoder states a delay `d`, its sample `s`, as it
+  /// plays, is the `s + d + 529`-th its frames decode to: begun at its
+  /// frame `f`, of `n` samples each, `K` is `s + d + 529 − f × n`. Begin at
+  /// least one frame early, for the filterbank and the transform — two at
+  /// the lower sampling frequencies, whose frames are of 576 samples — and
+  /// more where the frames after the cut take audio from before it, up to
+  /// 511 bytes back, 255 at the lower frequencies; the line says whether it
+  /// was enough, and is not there where it was. The delay holds 4,095
+  /// samples, so `K` is at most 4,624, four frames of 1,152 and 16: where
+  /// the reservoir asks more, the line stays, or encode without one (`lame
+  /// --nores`), whose cuts ask a frame.
+  ///
+  /// Of layers I and II, whose streams have no place for a delay
+  /// ([`Self::Gapless`]), the filterbank's 480 samples are always played:
+  /// `samples` is 480 less the delay stated, from whose end the sound is
+  /// counted.
+  CutHistory {
+    /// The first samples of the sound that are not the source's, of each
+    /// channel.
+    samples: u64,
+  },
+  /// The padding and delay at the joins the caller stated
+  /// ([`Writer::splice`](crate::Writer::splice), [`Seam`](crate::Seam)):
+  /// `samples` in all, which every reader plays between the pieces'
+  /// sounds, and counts in the duration it states. A stream has one delay,
+  /// at its start, and one padding, at its end ([`Gapless`](crate::Gapless)),
+  /// and no place for these: of two recordings LAME made of three seconds
+  /// each, (576, 756) each, joined whole, FFmpeg and libmpg123 alike play
+  /// 1,332 samples more than the two one after the other. No join of
+  /// frames is exact ([the seam module](crate::seam)): to join without
+  /// them, decode the pieces, and encode them again.
+  JoinTrim {
+    /// The samples played between the pieces' sounds, of each channel.
+    samples: u64,
+  },
+  /// The audio before each piece joined on in its own recording, which a
+  /// decoder needs to decode its first frames as the recording's
+  /// ([`Writer::splice`](crate::Writer::splice)): `samples` of the sound
+  /// after the joins, in all, are not the source's. A reader decodes the
+  /// frames joined on with what it carries from the piece before — its
+  /// filterbank's history, and of layer III the transform's overlap and
+  /// the bit reservoir's bytes, which it takes for the piece's own audio
+  /// ([the seam module](crate::seam)) — up to a bound the writer reads off
+  /// the frames, and those past the piece's delay
+  /// ([`Seam::delay`](crate::Seam::delay)) are its sound. And of layer III
+  /// the piece before's last samples come out of the decoder 529 samples
+  /// late, with the next piece's first frame, and are mixed with it where
+  /// its padding does not cover them. It is the most that are, as of a cut
+  /// ([`Self::CutHistory`]); a piece begun early by its delay has fewer,
+  /// and as many more played between ([`Self::JoinTrim`]).
+  JoinHistory {
+    /// The samples of the sound after the joins that are not the source's,
+    /// of each channel.
+    samples: u64,
   },
   /// The average bit rate stated
   /// ([`Options::with_bit_rate`](crate::Options::with_bit_rate) beside
@@ -997,6 +1062,20 @@ impl fmt::Display for Uncarried {
         "the audio the first frames take from before the stream: the {bytes} bytes before it, \
          which they are decoded without"
       ),
+      Self::CutHistory { samples } => write!(
+        f,
+        "the audio before the cut: the first {samples} samples of the sound are decoded without \
+         it, and are not the source's"
+      ),
+      Self::JoinTrim { samples } => write!(
+        f,
+        "the padding and delay at the joins: {samples} samples, played between the pieces' sounds"
+      ),
+      Self::JoinHistory { samples } => write!(
+        f,
+        "the audio before the pieces joined on: {samples} samples of the sound after the joins \
+         are decoded without it, and are not the source's"
+      ),
       Self::AverageBitRate { stated } => write!(
         f,
         "the average bit rate of {stated} bits a second, to mpg123: written as {} kbit/s, the \
@@ -1108,9 +1187,9 @@ impl Report {
   /// heeded, the replay gain not carried, not heeded and raised, overridden
   /// and its peak unread to each of the two readers, and cut; the probe's
   /// low score, the short stream, the frames skipped, free format,
-  /// unsynced, the bit reservoir cut, the average bit rate cut, and the
-  /// audio's end read as an ID3v1 tag — twenty-eight; the ID3v2 tag not
-  /// carried, misread, skipped, its
+  /// unsynced, the bit reservoir cut, the cut's history, the joins' trim
+  /// and history, the average bit rate cut, and the audio's end read as an
+  /// ID3v1 tag — thirty-one; the ID3v2 tag not carried, misread, skipped, its
   /// empty text, its list, its genre, its shared key, its misread chapter,
   /// its untitled one, its string opening with a byte order mark's
   /// character, its list's empty values dropped, its chapters unread, its
@@ -1119,7 +1198,7 @@ impl Report {
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 60;
+  const LINES: usize = 63;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {

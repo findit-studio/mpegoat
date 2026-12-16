@@ -52,7 +52,7 @@ struct Row {
 }
 
 /// Every value a caller can supply.
-const LEDGER: [Row; 34] = [
+const LEDGER: [Row; 35] = [
   // The options.
   Row {
     value: "the layer",
@@ -132,7 +132,7 @@ const LEDGER: [Row; 34] = [
     ffmpeg: "nothing: the file is its own muxer's of that rate",
     mpg123: "beside an average kind and an encoder string, the average the \
              encoder was set to (`abr_rate`)",
-    same: &["F2", "X1", "B26", "P1"],
+    same: &["F2", "X1", "B26", "P1", "S1"],
     refused: &[],
     reported: &[("Uncarried::AverageBitRate", "B26")],
   },
@@ -429,6 +429,28 @@ const LEDGER: [Row; 34] = [
     ],
   },
   Row {
+    value: "a cut or a join",
+    by: &[
+      "Seam::new(padding)",
+      "Seam::new(delay)",
+      "Writer::splice(seam)",
+      "SinkWriter::splice(seam)",
+    ],
+    file: "nothing: the frames as given, and no field of where a piece \
+           begins",
+    ffmpeg: "the samples, as of frames of one recording: the padding and \
+             delay at a join among them",
+    mpg123: "the samples, as of frames of one recording: the padding and \
+             delay at a join among them",
+    same: &["W18", "S1", "S2"],
+    refused: &[],
+    reported: &[
+      ("Uncarried::CutHistory", "S2"),
+      ("Uncarried::JoinTrim", "S1"),
+      ("Uncarried::JoinHistory", "S1"),
+    ],
+  },
+  Row {
     value: "the track's and the album's gain",
     by: &[
       "Gain::from_tenths(tenths)",
@@ -608,13 +630,14 @@ const ASIDE: [(&str, &str); 10] = [
 ];
 
 /// The crate's modules that hold its public functions and names.
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 9] = [
   include_str!("../src/crc.rs"),
   include_str!("../src/header.rs"),
   include_str!("../src/id3v1.rs"),
   include_str!("../src/id3v2.rs"),
   include_str!("../src/io.rs"),
   include_str!("../src/report.rs"),
+  include_str!("../src/seam.rs"),
   include_str!("../src/writer.rs"),
   include_str!("../src/xing.rs"),
 ];
