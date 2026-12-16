@@ -1036,6 +1036,10 @@ impl Writer {
   /// ([`Uncarried::CutHistory`]); at a join, the samples readers play
   /// between the pieces' sounds ([`Uncarried::JoinTrim`]), and those of the
   /// sound after it that are not the source's ([`Uncarried::JoinHistory`]).
+  /// Each counts the sound as stated alone — what a reader plays that
+  /// takes the stream's delay and padding — and nothing they drop; a reader
+  /// that does not take them plays otherwise, from its first sample, and
+  /// the report says that of it.
   /// Not told, the writer takes the frames for one whole recording, from
   /// its start, and reports nothing of cuts and joins: of a stream's first
   /// frame whose audio starts before it, only that

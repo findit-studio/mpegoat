@@ -465,6 +465,19 @@ pub enum Uncarried {
   /// less than a sample's last bit, and FFmpeg decodes a frame's second
   /// granule whose audio is there though its first's is not.
   ///
+  /// **No line is an exact cut in a reader that takes the delay.** The
+  /// sound counted is what a reader plays that takes the delay and padding
+  /// stated, from the sample the delay was set to. One that does not —
+  /// beside an encoder named that it does not know, or of a stream with no
+  /// Xing frame, written into a sink that cannot seek — plays from its own
+  /// first sample, the samples begun early among them, and the report says
+  /// so of it ([`Self::GaplessUnheeded`], [`Self::Gapless`],
+  /// [`Self::DecoderDelayTrimmed`]), not here: of LAME's frames 37 to 76
+  /// of 128 kbit/s without a reservoir, a frame early, a delay of 623 and
+  /// no encoder named, FFmpeg plays the 1,152 samples before the one
+  /// wanted, the first 992 not the source's, and libmpg123, which skips its
+  /// decoder's 529, the 623, 456 of them not the source's.
+  ///
   /// **To cut exactly, begin the stream early, and state the samples it is
   /// early by as the delay.** A reader skips the delay stated and its
   /// decoder's own 529 samples ([`Gapless::DECODER_DELAY`](crate::Gapless::DECODER_DELAY))
@@ -481,7 +494,10 @@ pub enum Uncarried {
   /// was enough, and is not there where it was. The delay holds 4,095
   /// samples, so `K` is at most 4,624, four frames of 1,152 and 16: where
   /// the reservoir asks more, the line stays, or encode without one (`lame
-  /// --nores`), whose cuts ask a frame.
+  /// --nores`), whose cuts ask a frame, and two at the lower frequencies: of
+  /// LAME's 64 kbit/s at 16 kHz without one, a cut begun a frame early has
+  /// samples not the source's to the 392nd in FFmpeg and the 385th in
+  /// libmpg123, and begun two early none.
   ///
   /// Of layers I and II, whose streams have no place for a delay
   /// ([`Self::Gapless`]), the filterbank's 480 samples are always played:
