@@ -25,7 +25,7 @@ pub use id3v1::Id3v1;
 pub use id3v2::{
   Chapter, FrameId, Head, Id3v2, Id3v2Refusal, Id3v2Version, Picture, PictureType, Place, TextFrame,
 };
-pub use report::{Id3v1Field, Reader, Report, Uncarried};
+pub use report::{Id3v1Field, Reader, Report, Step, Uncarried};
 pub use seam::Seam;
 pub use writer::{Finished, FrameRefusal, OpenError, Options, Patch, Sink, Writer, Yielded};
 pub use xing::{BitRateKind, Encoder, Gain, Gapless, LameRefusal, Originator, ReplayGain};

@@ -12,7 +12,8 @@ use std::{
 
 use mpegoat::{
   ChannelMode, Chapter, Encoder, Finished, FrameHeader, FrameId, Id3v1, Id3v2, Id3v2Version, Layer,
-  Options, Picture, PictureType, Reader, Seam, Sink, TextFrame, Uncarried, Version, Writer,
+  Options, Picture, PictureType, Reader, Report, Seam, Sink, Step, TextFrame, Uncarried, Version,
+  Writer,
 };
 
 /// The header of a frame of `version` and `layer`, at the bit rate and
@@ -167,7 +168,8 @@ pub fn write<'a>(
 }
 
 /// The same, of frames each with the seam stated before it, if one is
-/// ([`Writer::splice`]).
+/// ([`Writer::splice`]). Every step adds no more lines to the report than
+/// the most it may ([`Report::most_added`]).
 #[allow(single_use_lifetimes)]
 pub fn write_spliced<'a>(
   options: &Options<'_>,
@@ -175,6 +177,14 @@ pub fn write_spliced<'a>(
   settle: impl FnOnce(&mut Writer),
 ) -> (Vec<u8>, Finished) {
   let (mut writer, mut head) = Writer::open(options).expect("the stream opens");
+  let added = |step, before: usize, report: &Report| {
+    let added = report.uncarried().len() - before;
+    assert!(
+      added <= Report::most_added(step),
+      "{step:?} added {added}: {report:?}"
+    );
+  };
+  added(Step::Open, 0, writer.report());
   let mut stream = Vec::new();
   while let Some(run) = head.next() {
     stream.extend_from_slice(run);
@@ -186,13 +196,17 @@ pub fn write_spliced<'a>(
     if let Some(seam) = seam {
       writer.splice(seam);
     }
+    let lines = writer.report().uncarried().len();
     let yielded = writer.frame(frame).expect("the frame is taken");
     for slice in yielded.slices() {
       stream.extend_from_slice(slice);
     }
+    added(Step::Frame, lines, writer.report());
   }
   settle(&mut writer);
+  let lines = writer.report().uncarried().len();
   let finished = writer.finish();
+  added(Step::Finish, lines, finished.report());
   stream.extend_from_slice(finished.tail());
   if let Some(patch) = finished.patch() {
     let at = patch.offset() as usize;

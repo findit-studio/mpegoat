@@ -6,8 +6,8 @@ mod support;
 
 use mpegoat::{
   BitRateKind, ChannelMode, Encoder, FrameHeader, FrameId, FrameRefusal, Gain, Gapless, Head,
-  HeaderRefusal, Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Seam, Sink, TextFrame,
-  Uncarried, Version, Writer,
+  HeaderRefusal, Id3v1, Id3v2, Layer, Options, Picture, Reader, ReplayGain, Report, Seam, Sink,
+  Step, TextFrame, Uncarried, Version, Writer,
 };
 use proptest::prelude::*;
 use support::{
@@ -1650,6 +1650,53 @@ fn w18_cuts_and_joins_are_reported_as_the_frames_show_them() {
     JoinHistory { samples: 527 }.to_string(),
     "the audio before the pieces joined on: 527 samples of the sound after the joins are \
      decoded without it, and are not the source's"
+  );
+}
+
+/// **W19 — no step adds more lines than the most the report says it may,
+/// and a frame other than the first may add one.** Every stream the laws
+/// write is written so, each step's lines counted
+/// ([`Report::most_added`](mpegoat::Report::most_added)). The stream's
+/// first frame adds all six a frame may — a free format frame past 3460
+/// bytes, too long for a Xing frame, whose audio starts a byte before it:
+/// the Xing frame's three, free format, the bit reservoir cut and unsynced
+/// — and a later layer I frame padded otherwise than the first adds
+/// unsynced.
+#[test]
+fn w19_no_step_adds_more_lines_than_the_most() {
+  let first = header(Version::Mpeg1, Layer::III, 9, 0, false, ChannelMode::Stereo);
+  let mut frame = free_frame(first, 3500, false, 1);
+  frame[5] |= 0x80;
+  let (mut writer, _) = Writer::open(&Options::new(Layer::III)).unwrap();
+  assert!(writer.report().is_empty());
+  writer.frame(&frame).unwrap();
+  assert_eq!(
+    writer.report().uncarried(),
+    [
+      Uncarried::FrameCount,
+      Uncarried::SeekTable,
+      Uncarried::AudioChecksum,
+      Uncarried::FreeFormat,
+      Uncarried::ReservoirCut { bytes: 1 },
+      Uncarried::Unsynced,
+    ]
+  );
+  assert_eq!(
+    writer.report().uncarried().len(),
+    Report::most_added(Step::Frame)
+  );
+
+  // Layer I, free format: the second frame padded, the first not.
+  let one = header(Version::Mpeg1, Layer::I, 9, 0, false, ChannelMode::Stereo);
+  let (mut writer, _) = Writer::open(&Options::new(Layer::I)).unwrap();
+  writer.frame(&free_frame(one, 400, false, 1)).unwrap();
+  let before = writer.report().uncarried().len();
+  writer.frame(&free_frame(one, 400, true, 2)).unwrap();
+  let added = &writer.report().uncarried()[before..];
+  assert_eq!(added, [Uncarried::Unsynced]);
+  assert_eq!(
+    [Step::Open, Step::Frame, Step::Finish].map(Report::most_added),
+    [34, 6, 20]
   );
 }
 

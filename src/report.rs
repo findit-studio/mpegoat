@@ -1222,8 +1222,9 @@ impl Report {
     }
   }
 
-  /// Each thing not carried: what was known at open first — the Xing
-  /// frame's fields, then the tags — then what `finish` learned.
+  /// Each thing not carried, in the order learned: what was known at open
+  /// first — the Xing frame's fields, then the tags — then what the frames
+  /// showed, then what `finish` learned.
   pub fn uncarried(&self) -> &[Uncarried] {
     &self.lines[..self.len]
   }
@@ -1232,6 +1233,53 @@ impl Report {
   pub const fn is_empty(&self) -> bool {
     self.len == 0
   }
+
+  /// The most lines one call of `step` adds to a report, so that a caller
+  /// that copies the lines each call adds, as it adds them, can hold room
+  /// for them and keep no count of its own. **Every frame taken may add a
+  /// line**, not the first alone, and `finish` adds its lines whether or
+  /// not the sink then takes the stream's end.
+  ///
+  /// - **Opening**, 34: of a stream with no Xing frame, the Xing frame's
+  ///   three, the encoder and the kind of bit rate; of the ID3v2 tag,
+  ///   unsynchronisation's two and its frames' eleven; of the ID3v1 tag,
+  ///   each of its five fields cut and respelled, and each of its six
+  ///   misread, or else the tag unread.
+  /// - **A frame**, 6: of the stream's first, the Xing frame's three, where
+  ///   a free format frame too short or too long for one leaves it out,
+  ///   free format, the bit reservoir cut, and unsynced; of a later one,
+  ///   unsynced — of the second, or a later layer I frame.
+  /// - **Finishing**, 20: of a stream with a Xing frame, the delay and
+  ///   padding past the stream or else the padding below the decoder's
+  ///   delay, the kind of bit rate, the average bit rate, unsynced, the
+  ///   count unheeded or else the audio's end read as an ID3v1 tag, the
+  ///   delay and padding unheeded, the replay gain's seven — unheeded,
+  ///   raised, overridden to each reader, its peak unread by each, and cut —
+  ///   the probe's low score, the frames skipped or else the short stream,
+  ///   the decoder's delay dropped by each reader, and the cut's history and
+  ///   the joins' trim and history; of a stream without, eleven at most.
+  ///
+  /// A line is held once, so a call adds no more than the lines it has;
+  /// some exclude others, and a stream need not reach these.
+  pub const fn most_added(step: Step) -> usize {
+    match step {
+      Step::Open => 34,
+      Step::Frame => 6,
+      Step::Finish => 20,
+    }
+  }
+}
+
+/// One of a writer's three steps, each of which adds lines to its report
+/// ([`Report::most_added`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Step {
+  /// Opening a stream ([`Writer::open`](crate::Writer::open)).
+  Open,
+  /// Taking a frame ([`Writer::frame`](crate::Writer::frame)).
+  Frame,
+  /// Finishing the stream ([`Writer::finish`](crate::Writer::finish)).
+  Finish,
 }
 
 impl Default for Report {

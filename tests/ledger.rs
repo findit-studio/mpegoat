@@ -604,7 +604,7 @@ const LEDGER: [Row; 35] = [
 
 /// The parameters of the public functions that take no value of a stream,
 /// and why.
-const ASIDE: [(&str, &str); 10] = [
+const ASIDE: [(&str, &str); 11] = [
   ("crc16(crc)", "a checksum, of bytes a caller has"),
   ("crc16(bytes)", "a checksum, of bytes a caller has"),
   ("bytewise(crc)", "the benchmark's baseline of it"),
@@ -626,6 +626,10 @@ const ASIDE: [(&str, &str); 10] = [
   (
     "SinkWriter::open_unseekable(options)",
     "takes the options, each a row",
+  ),
+  (
+    "Report::most_added(step)",
+    "the most lines a step adds; of no stream",
   ),
 ];
 
