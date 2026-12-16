@@ -1003,7 +1003,9 @@ fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
 ///
 /// Where the samples are to land is the recording's own file, as its
 /// encoder wrote it, as each reader plays it: from its sample `s`, to its
-/// last. Each reader states the stream's duration as many, and plays them
+/// last — of the sample its frames decode to wanted, less `d` and what the
+/// reader skips past it as it plays that file, found there, not the 529 of
+/// the rule. Each reader states the stream's duration as many, and plays them
 /// so: but for the first, of as many as the line says
 /// ([`Uncarried::CutHistory`]), each the sample of the recording's own file
 /// at its place — every one where there is no line, as there is none of
@@ -1047,7 +1049,6 @@ fn s2_a_cut_begun_early_plays_from_where_it_was_wanted() {
       // to, at another place of each, and at its first, of the cut of
       // LAME's own example.
       let coded = at * n + (at * 389) % n * usize::from(at != 15);
-      let wanted = coded - delay - Gapless::DECODER_DELAY as usize;
       for early in 0..=at {
         let first = at - early;
         let skip = coded - first * n;
@@ -1083,24 +1084,28 @@ fn s2_a_cut_begun_early_plays_from_where_it_was_wanted() {
           "{lines:?}"
         );
         let what = format!(
-          "{}: sample {wanted} wanted, of frame {at}, begun {early} early: {lines:?}",
+          "{}: sample {coded} its frames decode to wanted, of frame {at}, begun {early} early: \
+           {lines:?}",
           source.name
         );
         let file = corpus.put(&format!("cut{at}-{early}.mp3"), &bytes);
-        cases.push((file, (at, early, wanted, wrong.unwrap_or(0), what)));
+        cases.push((file, (at, early, coded, wrong.unwrap_or(0), what)));
       }
     }
     let (paths, cases): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
     let (mut exact, mut said, mut wrong_most, mut slack) = (0, 0, 0, (usize::MAX, 0));
     let mut example = false;
-    for (said_of, (at, early, wanted, wrong, what)) in open(&corpus, &paths).into_iter().zip(cases)
-    {
+    for (said_of, (at, early, coded, wrong, what)) in open(&corpus, &paths).into_iter().zip(cases) {
       let mut reach = 0;
       for (index, read) in said_of.iter().enumerate() {
         let (sample, own) = (played.alone[index].0, &played.own[index]);
         let what = format!("{what}: {}", read.reader);
         let all = sample.len * source.channels;
         let len = own.samples.len() / all;
+        // Where the reader plays that sample of the source's own file: past
+        // its delay and what the reader skips past it, as it does — of
+        // neither the recipe nor the library's 529.
+        let wanted = coded - delay - played.late[index];
         assert!(wanted < len, "{what}");
         let handed = read.samples.len() / all;
         assert_eq!(handed, len - wanted, "{what}");
