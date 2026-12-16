@@ -167,9 +167,34 @@ fn recording(file: Vec<u8>) -> Recording {
   }
 }
 
+/// The first `samples` of a sound of two channels, a file of its own.
+fn opening(sound: &[u8], samples: usize) -> Vec<u8> {
+  let data = samples * 4;
+  let mut file = sound[..44 + data].to_vec();
+  let len = |len: usize| u32::try_from(len).expect("a short sound").to_le_bytes();
+  file[4..8].copy_from_slice(&len(36 + data));
+  file[40..44].copy_from_slice(&len(data));
+  file
+}
+
+/// What LAME makes of `sound` as it is set by `args`: resampled to 44.1
+/// kHz, but where `args` say otherwise.
+fn encoded(lame: &Lame, sound: &[u8], args: &[&str]) -> Recording {
+  let resampled = args.contains(&"--resample");
+  let args = [
+    if resampled {
+      &[][..]
+    } else {
+      &["--resample", "44.1"]
+    },
+    args,
+  ]
+  .concat();
+  recording(lame.encode("source", sound, &args))
+}
+
 /// What LAME makes of the two sounds as it is set by `args`, and of the
-/// second as it is set by `lower`: resampled to 44.1 kHz, but where `args`
-/// say otherwise.
+/// second as it is set by `lower`.
 fn lames(
   lame: &Lame,
   name: &'static str,
@@ -177,19 +202,7 @@ fn lames(
   args: &[&str],
   lower: Option<&[&str]>,
 ) -> Source {
-  let made = |sound: &[u8], args: &[&str]| {
-    let resampled = args.contains(&"--resample");
-    let args = [
-      if resampled {
-        &[][..]
-      } else {
-        &["--resample", "44.1"]
-      },
-      args,
-    ]
-    .concat();
-    recording(lame.encode("source", sound, &args))
-  };
+  let made = |sound: &[u8], args: &[&str]| encoded(lame, sound, args);
   let sounds = sounds();
   let mut recordings = vec![made(&sounds[0], args), made(&sounds[1], args)];
   recordings.extend(lower.map(|args| made(&sounds[1], args)));
@@ -210,16 +223,28 @@ fn lames(
 }
 
 /// LAME at a constant, an average and a variable bit rate: the average of
-/// no frame header's rate.
+/// no frame header's rate. Of the constant, two more: of the first 320
+/// samples of the first sound, two frames — a delay of 576 and a padding of
+/// 1408 — and a sound of three seconds, of a padding of 756 (see
+/// [`made_of`]).
 fn rates(lame: &Lame) -> Vec<Source> {
   let lower = Some(&["-b", "64"][..]);
-  [
+  let mut sources: Vec<Source> = [
     ("LAME, constant", BitRateKind::Constant, ["-b", "128"]),
     ("LAME, average", BitRateKind::Average, ["--abr", "145"]),
     ("LAME, variable", BitRateKind::Variable, ["-V", "2"]),
   ]
   .map(|(name, kind, args)| lames(lame, name, kind, &args, lower))
-  .into()
+  .into();
+  let args = ["-b", "128"];
+  let short = encoded(lame, &opening(&sounds()[0], 320), &args);
+  let long = encoded(lame, &wave(44_100, 2, 3), &args);
+  assert_eq!(
+    (short.frames.len(), short.around, long.around),
+    (2, (576, 1408), (576, 756))
+  );
+  sources[0].recordings.extend([short, long]);
+  sources
 }
 
 /// The name of the one source FFmpeg decodes nothing of.
@@ -335,11 +360,16 @@ fn layer_one(index: u8, rate: usize, seed: u64) -> Vec<Vec<u8>> {
 }
 
 /// A stream made of the source: its pieces, each some frames of one of the
-/// recordings, and the kind of bit rate it has.
+/// recordings, and the kind of bit rate it has; the delay and padding it
+/// states, where they are not its first recording's and its last's; and
+/// the samples readers are then to play between the pieces' sounds, as
+/// Codex measured them.
 struct Made {
   name: &'static str,
   pieces: Vec<(usize, Range<usize>)>,
   kind: BitRateKind,
+  trim: Option<(u32, u32)>,
+  between: Option<usize>,
 }
 
 impl Made {
@@ -348,26 +378,29 @@ impl Made {
   /// where it starts past its recording's first frame; of each later one,
   /// a join, of the padding of the piece before where it ends at its
   /// recording's last frame, and of its own delay where it starts at its
-  /// first — the encoder's, as its file states them.
-  fn seams(&self, source: &Source) -> Vec<Option<Seam>> {
-    let recordings = &source.recordings;
+  /// first — of each recording's sound ([`Played::sounds`]): of LAME's, as
+  /// the readers play its own file, the delay and padding its tag states.
+  fn seams(&self, played: &Played<'_>) -> Vec<Option<Seam>> {
+    let frame = played.source.samples();
+    let sound = |recording: usize| &played.sounds[recording];
     let mut seams = vec![(self.pieces[0].1.start > 0).then_some(Seam::NONE)];
     for pair in self.pieces.windows(2) {
       let [(before, through), (recording, range)] = pair else {
         unreachable!()
       };
-      let before = &recordings[*before];
-      let padding = if through.end == before.frames.len() {
-        before.around.1
+      let frames = played.source.recordings[*before].frames.len();
+      let padding = if through.end == frames {
+        frames * frame - sound(*before).end
       } else {
         0
       };
       let delay = if range.start == 0 {
-        recordings[*recording].around.0
+        sound(*recording).start
       } else {
         0
       };
-      seams.push(Some(Seam::new(padding, delay)));
+      let samples = |samples: usize| u32::try_from(samples).expect("a recording's");
+      seams.push(Some(Seam::new(samples(padding), samples(delay))));
     }
     seams
   }
@@ -385,6 +418,8 @@ fn made_of(source: &Source) -> Vec<Made> {
     name,
     pieces: pieces.to_vec(),
     kind: source.kind,
+    trim: None,
+    between: None,
   };
   let mut all = vec![
     made("whole", &[(0, 0..lens[0])]),
@@ -402,6 +437,53 @@ fn made_of(source: &Source) -> Vec<Made> {
         &[(0, 0..lens[0]), (2, 0..len)],
       )
     });
+  }
+  // Codex's: the 320 samples' two frames, a padding of 1408, before the
+  // three seconds, of a delay of 576 — readers play 1984 samples between
+  // them, of a delay of the first's 576; of a delay to 115 before the
+  // join's end, 115; and of one to its end, 2880, none — and after them,
+  // of the three seconds' padding of 756: 1332, and of a padding to 115
+  // past the join's start, 2945, 115, and of one to it, 3060, none.
+  if let Some(&long) = lens.get(4) {
+    let frame = source.samples();
+    let (short, long_around) = (lens[3], source.recordings[4].around);
+    let crossed = |name, pieces, trim, between| Made {
+      trim,
+      between: Some(between),
+      ..made(name, pieces)
+    };
+    let lead = [(3, 0..short), (4, 0..long)];
+    let delay = u32::try_from(short * frame).expect("two frames") + long_around.0;
+    let padding = u32::try_from(short * frame).expect("two frames") + long_around.1;
+    let tail = [(4, 0..long), (3, 0..short)];
+    all.extend([
+      crossed("320 samples, then three seconds", &lead[..], None, 1984),
+      crossed(
+        "320 samples, then three seconds, the delay into the join",
+        &lead[..],
+        Some((delay - 115, long_around.1)),
+        115,
+      ),
+      crossed(
+        "320 samples, then three seconds, the delay past the join",
+        &lead[..],
+        Some((delay, long_around.1)),
+        0,
+      ),
+      crossed("three seconds, then 320 samples", &tail[..], None, 1332),
+      crossed(
+        "three seconds, then 320 samples, the padding into the join",
+        &tail[..],
+        Some((long_around.0, padding - 115)),
+        115,
+      ),
+      crossed(
+        "three seconds, then 320 samples, the padding past the join",
+        &tail[..],
+        Some((long_around.0, padding)),
+        0,
+      ),
+    ]);
   }
   all
 }
@@ -446,11 +528,15 @@ impl Sample {
 
   /// Where `handed`, of samples of `all` bytes each, starts in `source`:
   /// the one place among its first 4,608 samples where a thousand of the
-  /// samples handed over, five eighths in, are the source's. At more than
-  /// one, the place is not known, and the law fails rather than guess.
+  /// samples handed over, five eighths in, are the source's — or all of
+  /// them, of fewer than 1,600. At more than one, the place is not known,
+  /// and the law fails rather than guess.
   fn place(self, all: usize, handed: &[u8], source: &[u8], what: &str) -> usize {
     let len = handed.len() / all;
-    let window = len * 5 / 8 * all..(len * 5 / 8 + 1000) * all;
+    let window = match len {
+      ..1600 => 0..len * all,
+      _ => len * 5 / 8 * all..(len * 5 / 8 + 1000) * all,
+    };
     let handed = handed.get(window.clone()).unwrap_or_else(|| {
       panic!("{what}: {len} samples are too few to place");
     });
@@ -518,7 +604,7 @@ fn open(corpus: &Corpus, files: &[PathBuf]) -> Vec<[Said; 2]> {
 
 /// A source, and each of its recordings as each reader decodes it: of its
 /// frames and nothing else, from the first to the last; and as each reader
-/// plays the first one's own file, as its encoder wrote it.
+/// plays its own file, as its encoder wrote it.
 struct Played<'a> {
   source: &'a Source,
   suffix: &'static str,
@@ -530,6 +616,15 @@ struct Played<'a> {
   /// first recording's own file is in what it decodes of its frames
   /// alone; none of layers I and II, which have no such tag.
   late: [usize; 2],
+  /// Each recording's sound: of LAME's, the samples of its frames the
+  /// readers play of its own file, each where its frames' samples are
+  /// before the decoder hands them over — by where what each reader plays
+  /// of it is in what it decodes of its frames alone, less the samples it
+  /// skips past a delay; the same of each reader that decodes it. Of
+  /// layers I and II, whose files state no delay, so that the readers play
+  /// every sample, those past the delay its encoder has, as its maker
+  /// knows it: FFmpeg's, the filterbank's 481.
+  sounds: Vec<Range<usize>>,
 }
 
 impl<'a> Played<'a> {
@@ -553,8 +648,14 @@ impl<'a> Played<'a> {
       (INTEGER, mpg123.map(|read| read.samples).collect()),
     ];
     let first = &source.recordings[0];
-    let own = open(corpus, &[put("own", &first.file)]);
-    let own: [Said; 2] = own.into_iter().next().expect("the file");
+    let owns: Vec<PathBuf> = source
+      .recordings
+      .iter()
+      .enumerate()
+      .map(|(index, recording)| put(&format!("own{index}"), &recording.file))
+      .collect();
+    let owns = open(corpus, &owns);
+    let own = &owns[0];
     let late = [0, 1].map(|index| {
       let (sample, alone) = &alone[index];
       let handed = &own[index].samples;
@@ -573,12 +674,55 @@ impl<'a> Played<'a> {
         }
       }
     });
+    let frame = source.samples();
+    let sounds = owns
+      .iter()
+      .enumerate()
+      .map(|(recording, said)| {
+        let found = [0, 1].map(|index| {
+          let (sample, alone) = &alone[index];
+          let handed = &said[index].samples;
+          // Of a stream the reader decodes nothing of: none.
+          (!handed.is_empty()).then(|| {
+            let all = sample.len * source.channels;
+            let what = format!(
+              "{}: {}: recording {recording}'s own file",
+              source.name, said[index].reader
+            );
+            let start = sample.place(all, handed, &alone[recording], &what) - late[index];
+            start..start + handed.len() / all
+          })
+        });
+        let sound = match found {
+          [Some(one), Some(other)] => {
+            assert_eq!(one, other, "{}: recording {recording}", source.name);
+            one
+          }
+          [Some(one), None] | [None, Some(one)] => one,
+          [None, None] => panic!("{}: recording {recording}: decoded by none", source.name),
+        };
+        // Of LAME's, as its tag states. Of layers I and II, whose files
+        // state none, every sample: the sound is past the encoder's delay,
+        // as its maker knows it.
+        let recording = &source.recordings[recording];
+        let frames = recording.frames.len() * frame;
+        let (delay, padding) = (recording.around.0 as usize, recording.around.1 as usize);
+        if source.layer == Layer::III {
+          assert_eq!(sound, delay..frames - padding, "{}", source.name);
+          sound
+        } else {
+          assert_eq!(sound, 0..frames, "{}", source.name);
+          delay..frames - padding
+        }
+      })
+      .collect();
     Self {
       source,
       suffix,
       alone,
-      own,
+      own: owns.into_iter().next().expect("the file"),
       late,
+      sounds,
     }
   }
 
@@ -597,14 +741,18 @@ impl<'a> Played<'a> {
     frames
   }
 
-  /// What the source has of `made`, as each reader decodes it.
-  fn decoded(&self, made: &Made, seams: &[Option<Seam>]) -> Decoded {
+  /// What the source has of `made`, as each reader decodes it, the first
+  /// piece stated a cut or not.
+  fn decoded(&self, made: &Made, cut: bool) -> Decoded {
     let frame = self.source.samples();
     let mut len = 0;
     let mut pieces = Vec::new();
-    for ((_, range), seam) in made.pieces.iter().zip(seams) {
-      let seam = seam.map(|seam| (seam.padding() as usize, seam.delay() as usize));
-      pieces.push((len, seam));
+    for (recording, range) in &made.pieces {
+      pieces.push(Piece {
+        from: len,
+        at: range.start * frame,
+        sound: self.sounds[*recording].clone(),
+      });
       len += range.len() * frame;
     }
     let samples = self.alone.each_ref().map(|(sample, recordings)| {
@@ -622,6 +770,7 @@ impl<'a> Played<'a> {
       channels: self.source.channels,
       len,
       pieces,
+      cut,
       late: self.late,
     }
   }
@@ -634,9 +783,14 @@ impl<'a> Played<'a> {
 /// from its piece's, together.
 type Found = BTreeMap<Difference, usize>;
 
-/// Where a piece starts, and the seam stated before it: the padding
-/// before it and its delay.
-type Piece = (usize, Option<(usize, usize)>);
+/// A piece of a stream: where its frames' samples start, in the stream's
+/// and in its recording's, and its recording's sound, in its recording's
+/// ([`Played::sounds`]).
+struct Piece {
+  from: usize,
+  at: usize,
+  sound: Range<usize>,
+}
 
 /// What the source has of a stream's frames: every sample they decode to,
 /// in order, as each reader decodes the recordings they are from.
@@ -645,8 +799,9 @@ struct Decoded {
   channels: usize,
   /// The samples of each channel.
   len: usize,
-  /// Where each piece starts, and the seam stated before it.
   pieces: Vec<Piece>,
+  /// Whether the first piece was stated a cut.
+  cut: bool,
   /// The samples each reader skips past a delay stated.
   late: [usize; 2],
 }
@@ -668,9 +823,41 @@ impl Decoded {
     said.samples.len() / self.channels / self.samples[index].0.len
   }
 
+  /// Of the sample `at` that a decoder hands over `late` after its frame's
+  /// samples, the piece whose frames decode it, and the piece it is of:
+  /// the one before, of the first samples of a layer III piece. And
+  /// whether it is between two pieces' sounds: before its recording's
+  /// sound, of a piece joined on, or after it, of one another is joined on
+  /// after.
+  fn place_of(&self, at: usize, late: usize) -> (usize, usize, bool) {
+    let piece = |at: usize| {
+      let starts = |piece: &Piece| piece.from <= at;
+      self.pieces.iter().rposition(starts).expect("a piece")
+    };
+    let Some(of) = at.checked_sub(late) else {
+      // Before the first piece's frames' first sample: none's sound.
+      return (0, 0, false);
+    };
+    let owner = piece(of);
+    let Piece { from, at, sound } = &self.pieces[owner];
+    let there = of - from + at;
+    let between =
+      owner > 0 && there < sound.start || owner + 1 < self.pieces.len() && there >= sound.end;
+    (piece(of + late), owner, between)
+  }
+
+  /// The samples of `sound` the reader at `index` plays between the
+  /// pieces' sounds.
+  fn between(&self, index: usize, sound: &Range<usize>) -> usize {
+    let late = self.late[index];
+    (sound.start..sound.end.min(self.len))
+      .filter(|&at| self.place_of(at, late).2)
+      .count()
+  }
+
   /// What the reader at `index` says and hands over otherwise than the
-  /// source, whose samples of `sound` are the sound, but the padding and
-  /// delay at each join.
+  /// source, whose samples of `sound` are the sound, but those between
+  /// the pieces' sounds.
   fn differences(&self, index: usize, said: &Said, sound: &Range<usize>, what: &str) -> Found {
     let (sample, source) = &self.samples[index];
     let all = sample.len * self.channels;
@@ -689,52 +876,50 @@ impl Decoded {
     if start + len != sound.end {
       found.insert(End, 0);
     }
-    // The samples at each join that are not the sound, which come out of
-    // the decoder late as all do.
+    // Each sample of the sound against the source's at its place, but
+    // those between the pieces' sounds.
     let late = self.late[index];
-    let between: Vec<Range<usize>> = self.pieces[1..]
-      .iter()
-      .filter_map(|&(from, seam)| {
-        let (padding, delay) = seam?;
-        Some((from + late).saturating_sub(padding)..from + late + delay)
-      })
-      .collect();
-    // And each sample of the sound against the source's at its place.
     let held = source
       .get(start * all..(start + len) * all)
       .unwrap_or_else(|| panic!("{what}: past the source's {} samples", self.len));
     let pairs = said.samples.chunks_exact(all).zip(held.chunks_exact(all));
+    // Where a piece's sound starts, as the reader hands it over, of the
+    // sound as stated.
+    let sound_of = |piece: usize| {
+      let Piece {
+        from,
+        at,
+        sound: own,
+      } = &self.pieces[piece];
+      (from + late + own.start.saturating_sub(*at)).max(sound.start)
+    };
     let (mut cut, mut tails, mut afters) =
       (0, vec![0; self.pieces.len()], vec![0; self.pieces.len()]);
     for (at, (one, other)) in pairs.enumerate() {
       let at = start + at;
-      if sample.same(one, other)
-        || !sound.contains(&at)
-        || between.iter().any(|between| between.contains(&at))
-      {
+      if !sound.contains(&at) {
         continue;
       }
-      let of = |&(_, &(from, _)): &(usize, &Piece)| from <= at;
-      let (piece, &(from, seam)) = self.pieces.iter().enumerate().rfind(of).expect("a piece");
-      match (piece, seam) {
+      let (frames, owner, between) = self.place_of(at, late);
+      if between || sample.same(one, other) {
+        continue;
+      }
+      match (frames, owner) {
         // A cut: from the sound's first.
-        (0, Some(_)) => cut = cut.max(at - sound.start + 1),
-        // A join: the piece before's sound, which its padding does not
-        // cover, and this one's past its delay.
-        (_, Some((padding, delay))) => {
-          let past = at - from;
-          let tail = late.saturating_sub(padding);
-          if past < tail {
-            tails[piece] = tails[piece].max(past + 1);
-          } else {
-            afters[piece] = afters[piece].max(past - late - delay + 1);
-          }
-        }
+        (0, 0) if self.cut => cut = cut.max(at - sound.start + 1),
         // A recording's own start.
-        (_, None) => panic!(
-          "{what}: sample {} of piece {piece}, its recording's own first, is not the source's",
-          at - from
-        ),
+        (0, 0) => panic!("{what}: sample {at}, of its recording's own first, is not the source's"),
+        // A join: this piece's sound, from its first.
+        (piece, owner) if owner == piece => {
+          afters[piece] = afters[piece].max(at - sound_of(piece) + 1);
+        }
+        // The piece before's, out of the decoder with this one's first
+        // frame: from that frame's first, or its sound's.
+        (piece, owner) => {
+          assert_eq!(owner + 1, piece, "{what}: sample {at}");
+          let first = self.pieces[piece].from.max(sound_of(owner));
+          tails[piece] = tails[piece].max(at - first + 1);
+        }
       }
     }
     if cut > 0 {
@@ -754,32 +939,41 @@ impl Decoded {
 /// in free format, of FFmpeg's layer II and of layer I: whole; cut at the
 /// start, at the end, and at both; two recordings joined, two cuts joined,
 /// and two of different bit rates — each cut and join stated as it was
-/// made, with the encoders' delay and padding at a join; each with an
-/// encoder's name and without, its delay and padding stated and not, its
-/// kind of bit rate stated and not — and of an average kind its rate —,
-/// with an ID3v1 tag and without, into a sink that seeks and one that does
-/// not. FFmpeg's libavformat and libmpg123 open each file by its path,
-/// state its duration — libmpg123 the kind of bit rate with it, and the
-/// average rate — and decode it.
+/// made, with the encoders' delay and padding at a join; and of LAME's at a
+/// constant rate, Codex's: two frames of 320 samples before three seconds,
+/// and after them, of the stream's delay and padding their own, into the
+/// join, and past it — each with an encoder's name and without, its delay
+/// and padding stated and not, its kind of bit rate stated and not — and
+/// of an average kind its rate —, with an ID3v1 tag and without, into a
+/// sink that seeks and one that does not. FFmpeg's libavformat and
+/// libmpg123 open each file by its path, state its duration — libmpg123
+/// the kind of bit rate with it, and the average rate — and decode it.
 ///
 /// The source is the same frames as the reader decodes them of the
 /// recordings they are from, each whole and alone; of them the caller
-/// states which are the sound, by the delay and padding, or that all are,
-/// and at each join, which are not, by the seam. The duration stated is
-/// theirs; the first sample handed over is the first of them, the last the
-/// last, each the source's at its place — where the samples handed over
-/// are, is found of the samples alone, and must be one place —; the kind
-/// is the encoder's, a variable one of two bit rates joined, and the
-/// average rate what the reader states of the encoder's own file. Every
-/// difference has a line in the report that says so of that reader, and
-/// every line a difference it says ([`NAMES`]); and the samples of the
-/// sound that are not the source's are no more than the line says, of a
-/// cut ([`Uncarried::CutHistory`]) and of the joins
-/// ([`Uncarried::JoinHistory`]) — and of some file as many, but for up to
-/// 96, the filterbank's last three blocks, which differ by less than a
-/// sample's last bit — and the samples played between the pieces' sounds
-/// as many as it says ([`Uncarried::JoinTrim`]). The start of a recording
-/// is exempt from nothing. No cell of the table stands for nothing.
+/// states which are the sound, by the delay and padding, or that all are.
+/// Of each sample of that sound, a piece's frames decode it, and it is a
+/// piece's — of layer III the one before's, of a frame's first 529 — and
+/// it is between two pieces' sounds where it is not its recording's sound
+/// as each reader plays the recording's own file: before it, of a piece
+/// joined on, or after it, of one another is joined on after. Those
+/// samples are not held to the source, and the line says as many
+/// ([`Uncarried::JoinTrim`]), or there is none where there are none — of
+/// Codex's, 1984, 115 and none, and 1332, 115 and none, as it measured
+/// them. The duration stated is the sound's; the first sample handed over
+/// is its first, the last its last, each the source's at its place — where
+/// the samples handed over are, is found of the samples alone, and must be
+/// one place —; the kind is the encoder's, a variable one of two bit rates
+/// joined, and the average rate what the reader states of the encoder's
+/// own file. Every difference has a line in the report that says so of
+/// that reader, and every line a difference it says ([`NAMES`]); and the
+/// samples of the sound that are not the source's are no more than the
+/// line says, of a cut ([`Uncarried::CutHistory`]) and of the joins
+/// ([`Uncarried::JoinHistory`]) — each counted from the first sample of
+/// the sound it could be, and of some file as many, but for up to 96, the
+/// filterbank's last three blocks, which differ by less than a sample's
+/// last bit. The start of a recording is exempt from nothing. No cell of
+/// the table stands for nothing.
 #[test]
 #[ignore = "requires the ffmpeg and lame CLIs, avformat-tags and mpg123-tags"]
 fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
@@ -797,8 +991,8 @@ fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
       source.name, played.late, played.own[1].average
     );
     for made in made_of(&source) {
-      let seams = made.seams(&source);
-      let decoded = played.decoded(&made, &seams);
+      let seams = made.seams(&played);
+      let decoded = played.decoded(&made, seams[0].is_some());
       // The delay the first frame of a recording has, and the padding the
       // last has; a cut has neither.
       let (first, last) = (&made.pieces[0], &made.pieces[made.pieces.len() - 1]);
@@ -812,14 +1006,8 @@ fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
       } else {
         0
       };
+      let (delay, padding) = made.trim.unwrap_or((delay, padding));
       let gapless = Gapless::new(delay, padding).expect("twelve bits each");
-      // At each join, the padding before it and the delay after: no sound,
-      // each as the encoder states it of its recording.
-      let between: usize = seams[1..]
-        .iter()
-        .flatten()
-        .map(|seam| (seam.padding() + seam.delay()) as usize)
-        .sum();
       let frames = played.spliced(&made, &seams);
 
       let cases: Vec<_> = (0..1u32 << 5)
@@ -885,6 +1073,12 @@ fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
           let what = format!("{what}: {reader}");
           let sound = decoded.sound(index, trimmed.then_some(gapless));
           let mut found = decoded.differences(index, said, &sound, &what);
+          // The samples of the sound as stated between the pieces' sounds.
+          let decodes = !found.contains_key(&Undecoded);
+          let between = decoded.between(index, &sound);
+          if let (Some(control), true) = (made.between, trimmed) {
+            assert_eq!(between, control, "{what}");
+          }
           if said.kind.is_some_and(|kind| kind != made.kind) {
             found.insert(Kind, 0);
           }
@@ -892,7 +1086,7 @@ fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
           if said.kind == Some(BitRateKind::Average) && said.average != played.own[1].average {
             found.insert(Rate, 0);
           }
-          if between > 0 && !found.contains_key(&Undecoded) {
+          if between > 0 && decodes {
             found.insert(Between, between);
           }
           for line in &lines {
@@ -910,7 +1104,9 @@ fn s1_what_a_reader_says_and_hands_over_is_the_sources_or_named() {
           for line in &lines {
             let (difference, samples) = match *line {
               Uncarried::JoinTrim { samples } => {
-                assert_eq!(samples, between as u64, "{what}");
+                if decodes {
+                  assert_eq!(samples, between as u64, "{what}");
+                }
                 (Between, samples)
               }
               Uncarried::CutHistory { samples } => (Cut, samples),
@@ -1066,6 +1262,8 @@ fn s2_a_cut_begun_early_plays_from_where_it_was_wanted() {
             name: "a cut",
             pieces: vec![(0, first..frames)],
             kind: source.kind,
+            trim: None,
+            between: None,
           },
           &[Some(Seam::NONE)],
         );
