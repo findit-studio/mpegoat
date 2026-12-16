@@ -85,12 +85,15 @@
  * channels interleaved, to the file's name with `.mpg123` after it. For
  * each file, one line of JSON:
  *
- *   {"open": n, "length": n, "vbr": n, "end": n, "channels": n, "pcm": n}
+ *   {"open": n, "length": n, "vbr": n, "abr": n, "end": n, "channels": n,
+ *    "pcm": n}
  *
  * what opening answered; `mpg123_length64` once the format is known and
  * before anything is decoded, which an application shows as the track's
- * length; the kind of bit rate `mpg123_info2` states there; the code
- * decoding ended on; the channels; and the bytes of audio. */
+ * length; the kind of bit rate `mpg123_info2` states there, and the
+ * average rate it was set to, in kbit/s (`abr_rate`), zero where it states
+ * none; the code decoding ended on; the channels; and the bytes of
+ * audio. */
 #include <mpg123.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -276,7 +279,7 @@ static int played(const char *path) {
   if (!out || !mh)
     return 0;
   mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0);
-  int open = mpg123_open(mh, path), channels = 0, encoding, vbr = -1, end = open;
+  int open = mpg123_open(mh, path), channels = 0, encoding, vbr = -1, abr = 0, end = open;
   long rate;
   long long length = -1;
   size_t pcm = 0;
@@ -284,8 +287,10 @@ static int played(const char *path) {
   if (open == MPG123_OK && (end = mpg123_getformat(mh, &rate, &channels, &encoding)) == MPG123_OK) {
     struct mpg123_frameinfo2 info;
     length = (long long)mpg123_length64(mh);
-    if (mpg123_info2(mh, &info) == MPG123_OK)
+    if (mpg123_info2(mh, &info) == MPG123_OK) {
       vbr = (int)info.vbr;
+      abr = info.abr_rate;
+    }
     unsigned char buf[16384];
     size_t done;
     do {
@@ -293,8 +298,9 @@ static int played(const char *path) {
       pcm += fwrite(buf, 1, done, out);
     } while (end == MPG123_OK || end == MPG123_NEW_FORMAT);
   }
-  printf("{\"open\":%d,\"length\":%lld,\"vbr\":%d,\"end\":%d,\"channels\":%d,\"pcm\":%zu}\n", open,
-         length, vbr, end, channels, pcm);
+  printf("{\"open\":%d,\"length\":%lld,\"vbr\":%d,\"abr\":%d,\"end\":%d,\"channels\":%d,"
+         "\"pcm\":%zu}\n",
+         open, length, vbr, abr, end, channels, pcm);
   mpg123_close(mh);
   mpg123_delete(mh);
   return fclose(out) == 0;

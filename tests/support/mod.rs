@@ -1502,6 +1502,7 @@ impl Corpus {
           opened: number("open"),
           length: number("length"),
           vbr: number("vbr"),
+          abr: number("abr"),
           end: number("end"),
           samples,
         }
@@ -1759,6 +1760,9 @@ pub struct Mpg123Open {
   /// The kind of bit rate `mpg123_info2` states then (`vbr`): 0 constant,
   /// 1 variable, 2 average; -1 where it states none.
   pub vbr: i64,
+  /// The average bit rate it states then (`abr_rate`), in kbit/s; zero
+  /// where it states none.
+  pub abr: i64,
   /// The code decoding ended with: [`MPG123_DONE`] at the track's end.
   pub end: i64,
   /// The samples it hands over, the bytes of its 16-bit integers, the
