@@ -22,7 +22,7 @@
 //! | 135 | 2 | the radio (track) replay gain | [`ReplayGain::track`] |
 //! | 137 | 2 | the audiophile (album) replay gain | [`ReplayGain::album`] |
 //! | 139 | 1 | the encoding flags and the ATH type | zero |
-//! | 140 | 1 | the ABR or minimal bit rate, in kbit/s | of an average kind the bit rate the options state, at most 255; else zero: unknown |
+//! | 140 | 1 | the ABR or minimal bit rate, in kbit/s | of an average kind the bit rate the options state, in whole kbit/s and at most 255 — of any other, reported ([`Uncarried::AverageBitRate`](crate::Uncarried::AverageBitRate)); else zero: unknown |
 //! | 141 | 3 | the encoder delay and padding, twelve bits each | [`Gapless`] |
 //! | 144 | 1 | misc | zero |
 //! | 145 | 1 | the MP3 gain | zero |
@@ -775,6 +775,19 @@ impl ReplayGain {
   }
 }
 
+/// The byte the LAME extension holds an average bit rate of `bits` a
+/// second in: whole kbit/s, cut, and at most 255, as LAME writes it
+/// (`VbrTag.c` 806–809 in LAME 4.0). Of any other rate it is not the rate
+/// stated ([`Uncarried::AverageBitRate`](crate::Uncarried::AverageBitRate)).
+pub(crate) const fn average_field(bits: u32) -> u8 {
+  let kbits = bits / 1000;
+  if kbits > u8::MAX as u32 {
+    u8::MAX
+  } else {
+    kbits as u8
+  }
+}
+
 /// The bag the table of contents is made from: at most [`BAGS`] byte
 /// counts, one every `want` frames (see [the module](self)).
 #[derive(Debug, Clone)]
@@ -1072,9 +1085,8 @@ impl XingFrame {
     if let Some(gain) = fields.replay_gain.album {
       tag[137..139].copy_from_slice(&gain.field(2).to_be_bytes());
     }
-    // 139 stays zero, and 140 but for an average stated, which LAME writes
-    // at most 255 of (`VbrTag.c` 806–809 in LAME 4.0).
-    tag[140] = (fields.average.unwrap_or(0) / 1000).min(255) as u8;
+    // 139 stays zero, and 140 but for an average stated.
+    tag[140] = fields.average.map_or(0, average_field);
     let delays = ((fields.gapless.delay as u32) << 12) | fields.gapless.padding as u32;
     tag[141..144].copy_from_slice(&delays.to_be_bytes()[1..]);
     // 144 to 147 stay zero.
@@ -1559,8 +1571,29 @@ mod tests {
         (0x2000u16 | 0x0C00 | 0x200 | 65).to_be_bytes()
       );
       assert_eq!(tag[137..139], (0x4000u16 | 31).to_be_bytes());
-      // The average of 160 kbit/s.
+      // The average of 160 kbit/s; and of others, of no frame header's
+      // rate, the whole kbit/s, below a part of one, and 255 past it.
       assert_eq!(tag[139..141], [0, 160]);
+      for (stated, held) in [
+        (145_000, 145),
+        (145_500, 145),
+        (255_000, 255),
+        (280_000, 255),
+        (999, 0),
+      ] {
+        let mut other = frame.clone();
+        other.fill(&Fields {
+          average: Some(stated),
+          ..fields
+        });
+        assert_eq!(other.as_bytes()[tag_at + 140], held, "{stated}");
+        assert_eq!(average_field(stated), held, "{stated}");
+      }
+      assert_eq!(
+        std::format!("{}", crate::Uncarried::AverageBitRate { stated: 280_000 }),
+        "the average bit rate of 280000 bits a second, to mpg123: written as 255 kbit/s, the \
+         whole kbit/s to 255 LAME's field holds"
+      );
       // 576 = 0x240, 1200 = 0x4B0.
       assert_eq!(tag[141..144], [0x24, 0x04, 0xB0]);
       assert_eq!(tag[144..148], [0; 4]);

@@ -134,7 +134,7 @@ const LEDGER: [Row; 34] = [
              encoder was set to (`abr_rate`)",
     same: &["F2", "X1", "B26", "P1"],
     refused: &[],
-    reported: &[],
+    reported: &[("Uncarried::AverageBitRate", "B26")],
   },
   Row {
     value: "the kind of bit rate",

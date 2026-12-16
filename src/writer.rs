@@ -165,7 +165,7 @@ use crate::{
   id3v1::{ID3V1_LEN, Id3v1},
   id3v2::{Head, Id3v2, Id3v2Refusal, TagGain},
   report::{Reader, Report, Uncarried},
-  xing::{Bag, BitRateKind, Encoder, Fields, Gain, Gapless, ReplayGain, XingFrame},
+  xing::{Bag, BitRateKind, Encoder, Fields, Gain, Gapless, ReplayGain, XingFrame, average_field},
 };
 
 /// Whether the bytes a stream is written to can be written again.
@@ -303,9 +303,11 @@ impl<'a> Options<'a> {
   /// choice for a constant bit rate stream.
   ///
   /// Beside [`BitRateKind::Average`] it is the average the encoder was set
-  /// to as well, and written as LAME writes it, in kbit/s and at most 255:
-  /// libmpg123 hands it over (`mpg123_info2`'s `abr_rate`), and zero where
-  /// none was stated.
+  /// to as well, and written as LAME writes it, in whole kbit/s and at most
+  /// 255: libmpg123 hands it over (`mpg123_info2`'s `abr_rate`), and zero
+  /// where none was stated. A rate past 255 kbit/s, or of a part of a
+  /// kbit/s, is written otherwise than stated, and reported
+  /// ([`Uncarried::AverageBitRate`]).
   #[must_use]
   pub const fn with_bit_rate(mut self, bit_rate: u32) -> Self {
     self.bit_rate = Some(bit_rate);
@@ -1272,10 +1274,17 @@ impl Writer {
         if kind != Some(read) {
           report.push(Uncarried::BitRateKind { read });
         }
+        // The average stated, in the byte that holds whole kbit/s to 255.
+        let average = bit_rate.filter(|_| matches!(kind, Some(BitRateKind::Average)));
+        if let Some(stated) = average
+          && average_field(stated) as u32 * 1000 != stated
+        {
+          report.push(Uncarried::AverageBitRate { stated });
+        }
         frame.fill(&Fields {
           xing: signed_xing,
           kind,
-          average: bit_rate.filter(|_| matches!(kind, Some(BitRateKind::Average))),
+          average,
           frames: frames as u32,
           bytes: bytes as u32,
           toc: bag.toc(bytes),

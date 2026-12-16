@@ -4894,12 +4894,14 @@ fn b25_the_decoders_delay_a_reader_drops_unasked_is_reported() {
 }
 
 /// **B26 — the kind of bit rate libmpg123 states is the stream's, or the
-/// report names the one it states.** LAME's own three kinds — `-b 128`,
-/// `--abr 128` and `-V 2` — and its `-b 16` of 8 kHz, whose frames are too
-/// short for the tag, so that the Xing frame is of a higher rate; and
-/// LAME's frames of 128 kbit/s with those of 192 after them, whose kind
-/// nobody can state. Each beside no encoder string and `LAME4.0`, with a
-/// Xing frame and with none, with each kind stated and with none.
+/// report names the one it states; and so the average rate.** LAME's own
+/// three kinds — `-b 128`, `--abr 145`, of no frame header's rate, and `-V
+/// 2` — and its `-b 16` of 8 kHz, whose frames are too short for the tag,
+/// so that the Xing frame is of a higher rate; and LAME's frames of 128
+/// kbit/s with those of 192 after them, whose kind nobody can state. Each
+/// beside no encoder string and `LAME4.0`, with a Xing frame and with none,
+/// with each kind stated and with none, and with no bit rate stated, 145
+/// kbit/s, 145.5 and 280.
 ///
 /// The kind a stream is of: the one stated, but for a constant one of
 /// frames of more than one rate, which is none; a constant one of frames
@@ -4907,10 +4909,12 @@ fn b25_the_decoders_delay_a_reader_drops_unasked_is_reported() {
 /// file's path, and fed, libmpg123 states that kind (`mpg123_info2`'s
 /// `vbr`) exactly where the report does not name the one it states in its
 /// place ([`Uncarried::BitRateKind`]). Of LAME's own files it states 0, 2
-/// and 1, and so of this crate's beside `LAME4.0` with the kind stated;
-/// and the average LAME was set to, of LAME's file and of this crate's,
-/// where it was stated ([`Options::with_bit_rate`]), in kbit/s and at most
-/// LAME's 255.
+/// and 1, and so of this crate's beside `LAME4.0` with the kind stated.
+/// And it states the average LAME was set to, 145, of LAME's file; of this
+/// crate's beside `LAME4.0`, with an average kind, the rate stated
+/// ([`Options::with_bit_rate`]) exactly where the report does not name it
+/// ([`Uncarried::AverageBitRate`]), and where it does, the whole kbit/s
+/// below it, and at most LAME's 255; and none otherwise.
 #[test]
 #[ignore = "requires the lame CLI and mpg123-tags"]
 fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
@@ -4929,7 +4933,7 @@ fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
     (made.clone(), frames)
   };
   let constant = coded("constant", 44_100, 2, &["-b", "128"]);
-  let average = coded("average", 44_100, 2, &["--abr", "128"]);
+  let average = coded("average", 44_100, 2, &["--abr", "145"]);
   let variable = coded("variable", 44_100, 2, &["-V", "2"]);
   let short = coded("short", 8_000, 1, &["-b", "16"]);
   let other = coded("other", 44_100, 2, &["-b", "192"]);
@@ -4948,13 +4952,13 @@ fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
     assert_eq!(varied, !matches!(name, "constant" | "short"), "{name}");
     if let Some((file, _, kind)) = own {
       let read = corpus.mpg123_streams(&corpus.put("b26.mp3", file)).path;
-      let abr = if kind == 2 { 128 } else { 0 };
+      let abr = if kind == 2 { 145 } else { 0 };
       assert_eq!((read.vbr, read.abr), (kind, abr), "LAME's own {name}");
     }
     for encoder in [Encoder::NONE, Encoder::new(b"LAME4.0").unwrap()] {
       for sink in [Sink::Seekable, Sink::Unseekable] {
         for stated in [None, Some(Constant), Some(Average), Some(Variable)] {
-          for bit_rate in [None, Some(128_000), Some(320_000)] {
+          for bit_rate in [None, Some(145_000), Some(145_500), Some(280_000)] {
             let mut options = Options::new(Layer::III)
               .with_sink(sink)
               .with_encoder(encoder);
@@ -4981,6 +4985,21 @@ fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
                 _ => None,
               })
               .collect();
+            let unheld: Vec<u32> = finished
+              .report()
+              .uncarried()
+              .iter()
+              .filter_map(|line| match line {
+                Uncarried::AverageBitRate { stated } => Some(*stated),
+                _ => None,
+              })
+              .collect();
+            // The rate, where there is a Xing frame to hold it, of an
+            // average kind: named where it is no whole kbit/s to 255.
+            let written = bit_rate.filter(|_| sink == Sink::Seekable && stated == Some(Average));
+            let whole = |rate: u32| rate.is_multiple_of(1000) && rate / 1000 <= 255;
+            let unheld_expected = written.filter(|rate| !whole(*rate));
+            assert_eq!(unheld, Vec::from_iter(unheld_expected), "{what}");
             let read = corpus.mpg123_streams(&corpus.put("b26.mp3", &stream));
             for (how, read) in [("path", &read.path), ("feed", &read.feed)] {
               assert_eq!(read.frames.len(), frames.len(), "{what}, {how}");
@@ -4997,11 +5016,18 @@ fn b26_the_kind_of_bit_rate_is_handed_back_or_reported() {
               {
                 assert_eq!(read.vbr, code, "{what}, {how}");
               }
-              let average = match bit_rate {
-                Some(rate) if told && stated == Some(Average) => i64::from(rate / 1000).min(255),
-                _ => 0,
-              };
-              assert_eq!(read.abr, average, "{what}, {how}");
+              // The rate stated, but where it is named; and then what the
+              // byte holds of it.
+              match written.filter(|_| told) {
+                Some(rate) if whole(rate) => {
+                  assert_eq!(read.abr * 1000, i64::from(rate), "{what}, {how}")
+                }
+                Some(rate) => {
+                  assert_ne!(read.abr * 1000, i64::from(rate), "{what}, {how}");
+                  assert_eq!(read.abr, i64::from(rate / 1000).min(255), "{what}, {how}");
+                }
+                None => assert_eq!(read.abr, 0, "{what}, {how}"),
+              }
             }
           }
         }

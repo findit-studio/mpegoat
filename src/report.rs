@@ -42,6 +42,7 @@
 //! | [`Uncarried::AudioReadAsId3v1`] | at `finish` | a stream of no ID3v1 tag whose last 128 bytes open with `TAG`, which FFmpeg and mpg123 take for one |
 //! | [`Uncarried::FreeFormat`] | at the first frame | a free-format stream, which FFmpeg and symphonia do not decode |
 //! | [`Uncarried::ReservoirCut`] | at the first frame | a layer III stream whose first frame takes audio from before it, as one cut from the middle of another does: the first frames are decoded without it |
+//! | [`Uncarried::AverageBitRate`] | at `finish` | an average bit rate stated that the LAME extension's byte does not hold: past 255 kbit/s, or of a part of a kbit/s |
 //! | [`Uncarried::Unsynced`] | at the first two frames, or a layer I frame; at `finish` | a stream whose frames libmpg123 finds no spacing of from its first: of one frame and no Xing frame, of a free format frame past 3460 bytes, of a free format first frame whose header it finds alike before the next frame, or of a free format layer I frame padded otherwise than the first, which it reads three bytes long or short — named also where only the last frame is taken short, whose samples are its own where its audio ends before the bytes left |
 
 use core::fmt;
@@ -459,6 +460,20 @@ pub enum Uncarried {
     /// The bytes before the stream its first frame's audio starts at: to
     /// 511 of MPEG-1, and to 255 of the lower sampling frequencies.
     bytes: u16,
+  },
+  /// The average bit rate stated
+  /// ([`Options::with_bit_rate`](crate::Options::with_bit_rate) beside
+  /// [`BitRateKind::Average`](crate::BitRateKind::Average)), to mpg123:
+  /// the LAME extension holds it in one byte of whole kbit/s, as LAME
+  /// writes it (`VbrTag.c` 806–809 in LAME 4.0), and `stated` is no such.
+  /// Past 255 kbit/s it is written as 255, as LAME writes its own `--abr
+  /// 280` and `--abr 320`; of a part of a kbit/s, as the whole kbit/s
+  /// below, and below one as zero, which states none. libmpg123 hands
+  /// over what is written (`mpg123_info2`'s `abr_rate`, beside an encoder
+  /// string); FFmpeg reads none of it.
+  AverageBitRate {
+    /// The rate stated, in bits a second.
+    stated: u32,
   },
   /// The stream's first frames, to FFmpeg: `frames` of them, which its
   /// demuxer skips as junk. It opens a stream at the first two
@@ -982,6 +997,12 @@ impl fmt::Display for Uncarried {
         "the audio the first frames take from before the stream: the {bytes} bytes before it, \
          which they are decoded without"
       ),
+      Self::AverageBitRate { stated } => write!(
+        f,
+        "the average bit rate of {stated} bits a second, to mpg123: written as {} kbit/s, the \
+         whole kbit/s to 255 LAME's field holds",
+        crate::xing::average_field(*stated)
+      ),
       Self::Id3v2 => f.write_str("the ID3v2 tag"),
       Self::Id3v2Unsynchronised => f.write_str(
         "the ID3v2 tag, to FFmpeg: written as version 2.3 has it, with the zeros of \
@@ -1087,8 +1108,9 @@ impl Report {
   /// heeded, the replay gain not carried, not heeded and raised, overridden
   /// and its peak unread to each of the two readers, and cut; the probe's
   /// low score, the short stream, the frames skipped, free format,
-  /// unsynced, the bit reservoir cut, and the audio's end read as an ID3v1
-  /// tag — twenty-seven; the ID3v2 tag not carried, misread, skipped, its
+  /// unsynced, the bit reservoir cut, the average bit rate cut, and the
+  /// audio's end read as an ID3v1 tag — twenty-eight; the ID3v2 tag not
+  /// carried, misread, skipped, its
   /// empty text, its list, its genre, its shared key, its misread chapter,
   /// its untitled one, its string opening with a byte order mark's
   /// character, its list's empty values dropped, its chapters unread, its
@@ -1097,7 +1119,7 @@ impl Report {
   /// A line of the ID3v2 tag's frames names the first frame of its kind
   /// alone, and the replay gain's cut is made once, so each is held
   /// once. No stream has them all at once: some exclude others.
-  const LINES: usize = 59;
+  const LINES: usize = 60;
 
   /// A report of nothing.
   pub(crate) const fn new() -> Self {
